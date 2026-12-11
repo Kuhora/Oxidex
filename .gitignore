@@ -1,0 +1,45 @@
+# Rust, Node.js, and desktop builds. Keep dependency lockfiles tracked.
+target/
+node_modules/
+dist/
+dist-ssr/
+build/
+coverage/
+*.tsbuildinfo
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+.npmrc.local
+.aws/
+.ssh/
+credentials/
+credentials.json
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Logs, temporary files, and OS metadata
+*.log
+*.tmp
+*.swp
+*~
+tmp/
+.cache/
+.DS_Store
+Thumbs.db
+
+# Private AI tooling and local agent state
+/.agents/
+/.ai/
+/.claude/
+/.codex/
+/.cursor/
+/.weave/
+/CLAUDE.local.md
+/AGENTS.local.md
