@@ -34,7 +34,7 @@ tmp/
 .DS_Store
 Thumbs.db
 
-# Private AI tooling and local agent state
+# Local development files and tool state
 /.agents/
 /.ai/
 /.claude/

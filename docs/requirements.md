@@ -53,11 +53,13 @@ Validate these values before treating them as release defaults. Establish global
 - Support Windows first. Add Linux and macOS in future releases.
 - Keep core workflows local and connect directly to database servers. Oxidex requires no account, intermediary server, or paid service.
 - Collect no telemetry and never persist query results automatically. Explicit export is a future product capability.
+- Keep sensitive SQL text, query parameters, and result values out of logs by default. Persistent SQL history is outside v0.1 and may be enabled only through explicit configuration in a future release.
 
 ## Security
 
 - Use TLS with full certificate-chain and server hostname verification by default. Any alternative connection mode requires an explicit selection. Verification failures must end the connection attempt without a silent downgrade or fallback.
-- Provide a read-only mode and show a persistent production indicator for connections designated as production. Warn before identifiable destructive operations. Honor database permissions and surface database denials. Read-only mode must use database-enforced restrictions on writes, and the UI must distinguish warnings from permission enforcement.
+- Treat database roles and privileges as the primary data-access security boundary. Honor database permissions and surface database denials.
+- Provide a read-only mode with database-enforced restrictions on writes. Use restricted database roles even when read-only mode is enabled. Show a persistent indicator for connections designated as production and warn before identifiable destructive operations. Distinguish UI warnings from database permission enforcement.
 - Validate IPC requests at the Rust boundary, including command arguments and session ownership. Expose only the commands and capabilities required by the desktop interface.
 - Keep passwords in memory only for as long as needed in v0.1. Exclude them from persisted configuration, history, and logs. Future credential persistence must use the operating system's native credential vault. If the vault is unavailable, use credentials without persisting them.
 
@@ -78,4 +80,4 @@ Run the database checks against a real PostgreSQL instance on Windows. Use contr
 | Result and connection limits | Oversized results stay within 1,000 retained rows and 16 MiB per result, arrive in batches of at most 100 rows, and show truncation when data is omitted. The sixth concurrent editor connection for one profile cannot open until capacity becomes available. Before release, repeat the resource tests using the validated per-profile and global limits. |
 | Backpressure and data fidelity | With a paused result consumer, pending batches stay within the configured buffer bound. When consumption resumes, rows arrive without gaps or duplication up to any explicitly reported limit. Fixtures round-trip SQL `NULL`, exact numeric values, and type metadata, and unsupported types are identified explicitly. |
 | IPC | Malformed payloads, unauthorized commands, and requests using another editor's session ID are rejected before database work begins. A valid request reaches only the intended session. |
-| Privacy | With a local PostgreSQL server and internet access blocked, the core workflow works without an Oxidex account. Traffic inspection shows no telemetry or intermediary service. After restart, persisted application data contains neither test passwords nor query results. |
+| Privacy | With a local PostgreSQL server and internet access blocked, the core workflow works without an Oxidex account. Traffic inspection shows no telemetry or intermediary service. With default settings, check that controlled SQL text, parameter values, result values, and passwords are absent from diagnostic logs and persisted application data after restart. |

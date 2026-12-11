@@ -1,6 +1,6 @@
 # Oxidex roadmap
 
-The roadmap describes planned work. Sprint 00 is in progress. Task 0.1C has produced the initial requirements, quality standards, and roadmap. The local Git repository has been initialized on `main`. No proof of concept, CI run, or release has been verified.
+Sprint 00 is in progress. Task 0.1C produced the initial requirements, quality standards, and roadmap. Task 0.2 documented the architecture and dependency candidates. The local Git repository is on `main`, with `origin` configured for Kuhora/Oxidex. The proof of concept, CI, and releases remain unverified.
 
 ## Sprint milestones
 
@@ -27,8 +27,8 @@ The roadmap describes planned work. Sprint 00 is in progress. Task 0.1C has prod
 | Item | Scope | Completion criteria | Recorded progress |
 | --- | --- | --- | --- |
 | 0.1 | Requirements and scope | Document the product vision, MVP boundary, security and privacy requirements, acceptance criteria, quality standards, and sprint milestones. | Initial documentation created in task 0.1C. |
-| 0.2 | Architecture and dependencies | Record the application boundaries and dependency decisions with their rationale and risks. | Pending verification. |
+| 0.2 | Architecture and dependencies | Record the application boundaries and dependency decisions with their rationale and risks. | [Architecture consolidated](architecture.md). Driver selection and technical validation are pending. |
 | 0.3 | Development environment | Verify that a fresh Windows setup can run the documented toolchain and reach a disposable PostgreSQL instance. | Pending verification. |
 | 0.4 | Rust fundamentals | Demonstrate ownership, error handling, and asynchronous execution in reproducible Rust exercises. | Pending verification. |
 | 0.5 | PostgreSQL proof of concept | Demonstrate authentication, a query with returned rows, an explicit transaction, and cancellation against a real PostgreSQL instance. Record the observed outcomes. | Pending verification. |
-| 0.6 | Repository organization and CI | Verify the agreed repository layout and remote configuration. Record a passing CI run for the foundation checks. | Local repository initialized on `main`. Remote configuration and CI remain pending. |
+| 0.6 | Repository organization and CI | Verify the agreed repository layout and remote configuration. Record a passing CI run for the foundation checks. | Local `main` and the `origin` URL verified. The planned layout and CI remain pending. |
