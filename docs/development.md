@@ -1,0 +1,183 @@
+# Oxidex development environment
+
+This guide covers the initial Windows x64 setup. Run the examples in PowerShell. The Rust smoke test uses a temporary directory outside the Oxidex checkout. The PostgreSQL container is for local development.
+
+## Rust and the Windows toolchain
+
+1. Install **Build Tools for Visual Studio**. In Visual Studio Installer, select **Desktop development with C++**, the x64/x86 MSVC build tools, and a Windows SDK supported by that installer.
+2. Download and run the x64 Rustup installer for Windows. Choose the MSVC host if the installer prompts for a host, then reopen PowerShell.
+3. Install stable for the x64 MSVC host, set it as the default, and ensure the formatting and linting components are available.
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+rustup default stable-x86_64-pc-windows-msvc
+rustup component add rustfmt clippy --toolchain stable-x86_64-pc-windows-msvc
+rustup show active-toolchain
+rustc -vV
+```
+
+The active toolchain should be `stable-x86_64-pc-windows-msvc`, and `rustc -vV` should show `host: x86_64-pc-windows-msvc`. If Cargo runs but linking fails because `link.exe` or Windows SDK libraries are missing, verify the MSVC and SDK components in Visual Studio Installer. Retry from **Developer PowerShell for VS** to help isolate a build-tools environment issue.
+
+References: [Rust installation](https://rust-lang.org/tools/install/), [MSVC prerequisites](https://rust-lang.github.io/rustup/installation/windows-msvc.html), [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio).
+
+### Cargo PATH on Windows
+
+Rustup normally adds `%USERPROFILE%\.cargo\bin` to the user PATH. If you set `CARGO_HOME`, use the `bin` directory under that location. If `cargo` is missing or resolves to an unexpected executable, check the expected path and the executable PowerShell selects.
+
+```powershell
+$cargoBin = if ($env:CARGO_HOME) {
+    Join-Path $env:CARGO_HOME 'bin'
+} else {
+    Join-Path $env:USERPROFILE '.cargo\bin'
+}
+Test-Path -LiteralPath (Join-Path $cargoBin 'cargo.exe')
+Get-Command cargo -All
+where.exe cargo
+```
+
+If the executable exists but its directory is missing from PATH, add that directory as an entry under **Environment Variables → User variables → Path**, then reopen PowerShell and any IDE that was already running. For a temporary test in the current shell, run `$env:Path = "$cargoBin;$env:Path"` and then `cargo --version`. If the expected executable is absent, verify the Rustup installation and the value of `CARGO_HOME`.
+
+Reference: [Cargo Home](https://doc.rust-lang.org/cargo/guide/cargo-home.html).
+
+### Rust smoke test outside the repository
+
+Use a temporary directory outside the checkout. Stop if any Cargo command exits with an error.
+
+```powershell
+$smokePath = Join-Path ([System.IO.Path]::GetTempPath()) "oxidex-smoke-$([guid]::NewGuid())"
+$toolchain = '+stable-x86_64-pc-windows-msvc'
+cargo $toolchain new --bin --vcs none --name oxidex_smoke $smokePath
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the smoke-test project.' }
+
+Push-Location -LiteralPath $smokePath
+try {
+    @'
+fn main() {
+    println!("{}", greeting());
+}
+
+fn greeting() -> &'static str {
+    "Oxidex toolchain OK"
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn prints_expected_greeting() {
+        assert_eq!(super::greeting(), "Oxidex toolchain OK");
+    }
+}
+'@ | Set-Content -LiteralPath 'src/main.rs' -Encoding Ascii
+
+    cargo $toolchain run
+    if ($LASTEXITCODE -ne 0) { throw 'cargo run failed.' }
+    cargo $toolchain fmt --check
+    if ($LASTEXITCODE -ne 0) { throw 'cargo fmt --check failed.' }
+    cargo $toolchain clippy --all-targets -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
+    cargo $toolchain test
+    if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
+} finally {
+    Pop-Location
+}
+```
+
+Expected results: the program prints `Oxidex toolchain OK`, formatting and Clippy pass, and one test passes. The temporary project remains at `$smokePath` for inspection.
+
+Reference: [cargo new](https://doc.rust-lang.org/cargo/commands/cargo-new.html).
+
+## Docker Desktop
+
+Follow the Windows installation guide to install Docker Desktop with the WSL 2 backend and meet its virtualization and WSL prerequisites. Launch Docker Desktop and wait for the Linux container engine to be ready. Then run:
+
+```powershell
+wsl.exe --status
+docker version
+docker info --format '{{.OSType}}'
+docker compose version
+```
+
+Expect both **Client** and **Server** in `docker version`, `linux` from `docker info`, and a version from `docker compose version`. A client version alone does not establish that the engine is reachable. If the server is unavailable, check that Docker Desktop has finished starting and that the active Docker context points to its Linux engine.
+
+Reference: [Install Docker Desktop on Windows](https://docs.docker.com/desktop/setup/install/windows-install/).
+
+## Local PostgreSQL 17
+
+| Setting | Value |
+| --- | --- |
+| Image | `postgres:17` |
+| Container | `oxidex-postgres` |
+| Data volume | `oxidex-postgres-data` |
+| Host endpoint | `127.0.0.1:5433` |
+| Container port | `5432` |
+| Initial user | `oxidex` |
+| Initial database | `oxidex_dev` |
+
+The initial setup has no TLS, and the role created by `POSTGRES_USER` is a PostgreSQL superuser. Keep the port bound to loopback. This setup is for local development and does not exercise the application's default TLS verification or least-privilege behavior.
+
+### Create or reuse the container
+
+Check whether `oxidex-postgres` already exists, including stopped containers.
+
+```powershell
+docker ps -a --filter 'name=^/oxidex-postgres$'
+```
+
+If it exists, skip creation and use the start and verification commands below. Keep the existing container and volume intact. For a new container and fresh data volume, run:
+
+```powershell
+docker volume create oxidex-postgres-data
+$postgresArgs = @(
+    '--name', 'oxidex-postgres',
+    '--publish', '127.0.0.1:5433:5432',
+    '--mount', 'type=volume,source=oxidex-postgres-data,target=/var/lib/postgresql/data',
+    '--env', 'POSTGRES_USER=oxidex',
+    '--env', 'POSTGRES_DB=oxidex_dev',
+    '--env', 'POSTGRES_PASSWORD=oxidex-local-example-only',
+    'postgres:17'
+)
+docker create @postgresArgs
+```
+
+`oxidex-local-example-only` is a sample password exclusively for a fresh local development instance. Never put real credentials in these commands or in the repository. The image applies the initial user, database, and password only when the data directory is empty. Reusing an initialized volume preserves its existing roles and passwords.
+
+### Start, verify, and stop
+
+Start the container and check availability. If startup is still in progress, rerun `pg_isready` until it reports that the server is accepting connections.
+
+```powershell
+docker start oxidex-postgres
+docker exec oxidex-postgres pg_isready -h 127.0.0.1 -p 5432 -U oxidex -d oxidex_dev
+Test-NetConnection -ComputerName 127.0.0.1 -Port 5433
+```
+
+Expect `TcpTestSucceeded : True` for the Windows host port. Verify that login and SQL execution work separately. The following command connects to PostgreSQL over TCP inside the container and prompts for the password. Use the sample password only for an instance just initialized with the example above.
+
+```powershell
+docker exec -it oxidex-postgres psql -h 127.0.0.1 -p 5432 -U oxidex -d oxidex_dev -W -v ON_ERROR_STOP=1 -c 'SELECT current_user, current_database(), version();'
+```
+
+Expect user `oxidex`, database `oxidex_dev`, and a PostgreSQL 17 version. When finished, stop the container while preserving the named volume.
+
+```powershell
+docker stop oxidex-postgres
+```
+
+References: [Official PostgreSQL image](https://hub.docker.com/_/postgres), [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/), [pg_isready](https://www.postgresql.org/docs/17/app-pg-isready.html), [Test-NetConnection](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection).
+
+## Verification record
+
+The developer reported the following versions on the prepared Windows environment. These are observations from that machine. The setup instructions use the stable channel, so later installations may show newer versions.
+
+| Tool | Developer-reported version | Check command |
+| --- | --- | --- |
+| Git | 2.56.1 | `git --version` |
+| Rustup | 1.29.3 | `rustup --version` |
+| Rust | 1.100.1 | `rustc --version` |
+| Cargo | 1.100.1 | `cargo --version` |
+| Rustfmt | 1.11.0 | `rustfmt --version` |
+| Clippy | 0.1.100 | `cargo clippy --version` |
+| Docker Engine | 29.9.3 | `docker version` (Server) |
+| Docker Compose | 5.7.1 | `docker compose version` |
+
+For this documentation update, the agent checked repository status, relative links, Markdown whitespace, and PowerShell syntax in the examples. The agent did not install tooling, run the smoke test, or execute Docker or PostgreSQL commands. The example results are expected outcomes. The PostgreSQL proof of concept remains a separate task.

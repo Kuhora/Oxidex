@@ -8,6 +8,7 @@ The planned stack is Rust for the core, Tauri 2 for the desktop shell, and React
 
 - [Product requirements](docs/requirements.md)
 - [Architecture](docs/architecture.md)
+- [Development setup](docs/development.md)
 - [Quality standards](docs/quality.md)
 - [Roadmap](docs/roadmap.md)
 - [MIT License](LICENSE)
