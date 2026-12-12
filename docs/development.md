@@ -411,7 +411,7 @@ cargo test --locked -p oxidex-core --test privacy
 .\experiments\postgres-validation.ps1 -Core
 ```
 
-The last command requires Docker Desktop with Linux containers and permission to run local scripts. It checks all seven test names before creating the isolated PostgreSQL 17 server. The new `session::tests::execution::postgres_17_execution` test uses two TLS sessions, a new table, a temporary function and a restricted role inside a rolled-back transaction. It checks SELECT, DDL, DML, parameter round trips and rejection, empty results, script boundaries, partial failure, SQLSTATE, autocommit and explicit transactions. It also checks exclusivity, independent progress and consumer abandonment. The script removes the disposable container in its cleanup block. Never target the development database.
+The last command requires Docker Desktop with Linux containers and permission to run local scripts. It checks all eight test names before creating the isolated PostgreSQL 17 server. The new `session::tests::execution::postgres_17_execution` test uses two TLS sessions, a new table, a temporary function and a restricted role inside a rolled-back transaction. It checks SELECT, DDL, DML, parameter round trips and rejection, empty results, script boundaries, partial failure, SQLSTATE, autocommit and explicit transactions. It also checks exclusivity, independent progress and consumer abandonment. The script removes the disposable container in its cleanup block. Never target the development database.
 
 ### 2.2 verification record
 
@@ -471,7 +471,7 @@ cargo test --locked -p oxidex-core --lib ephemeral_tls -- --ignored
 .\experiments\postgres-validation.ps1 -Core
 ```
 
-The sixth disposable PostgreSQL 17 test, `session::tests::execution::cancellation::postgres_17_cancellation`, uses a separate observer and a target over verified TLS. It exercises explicit transaction boundaries, savepoints, server timeout, 25P02 and recovery via ROLLBACK TO SAVEPOINT. It expects Unknown from the transaction accessor throughout. It waits for PgSleep in pg_stat_activity before user cancellation and checks deadline cancellation on a script with earlier output. Expect original-response 57014, retired backends, preserved observer and capacity for a replacement. Run only with the disposable script.
+The sixth disposable PostgreSQL 17 test, `session::tests::execution::cancellation::postgres_17_cancellation`, uses a separate observer and a target over verified TLS. It exercises explicit transaction boundaries, savepoints, server timeout, 25P02 and recovery via ROLLBACK TO SAVEPOINT. As of 2.5B it expects Idle, InTransaction and FailedTransaction at synchronized boundaries. It waits for PgSleep in pg_stat_activity before user cancellation and checks deadline cancellation on a script with earlier output. Expect original-response 57014, retired backends, preserved observer and capacity for a replacement. Run only with the disposable script.
 
 ### 2.4 verification record
 
@@ -501,7 +501,7 @@ cargo test --locked -p oxidex-core --lib ephemeral_tls -- --ignored
 .\experiments\postgres-validation.ps1 -Benchmark
 ```
 
-Smoke mode runs without Docker. Core mode checks seven tests before provisioning, including `session::tests::execution::audit::postgres_17_audit`. The new test covers UTF-8 SQL, parameters, labels, arrays, JSON, JSONB, a temporary change to the outgoing encoding, empty zero-column results and unsupported COPY. Full benchmark mode uses a separate PostgreSQL 17 container with tmpfs data, a random loopback port and verified TLS. The script prints the server version and image ID. Credentials go through stdin and the container and temporary public CA are removed in cleanup. Do not target a persistent database. Keep measurements outside the repository.
+Smoke mode runs without Docker. Core mode checks eight tests before provisioning, including `session::tests::execution::audit::postgres_17_audit`. The new test covers UTF-8 SQL, parameters, labels, arrays, JSON, JSONB, a temporary change to the outgoing encoding, empty zero-column results and unsupported COPY. Full benchmark mode uses a separate PostgreSQL 17 container with tmpfs data, a random loopback port and verified TLS. The script prints the server version and image ID. Credentials go through stdin and the container and temporary public CA are removed in cleanup. Do not target a persistent database. Keep measurements outside the repository.
 
 ### Release methodology
 
@@ -510,7 +510,7 @@ The script builds the locked release library test executable and runs only `sess
 | Axis | Cases | Purpose |
 | --- | --- | --- |
 | Row count | 100, 1,000, 10,000, 100,000 and 1,000,000 with one immediate reader | Compare delivery below the cap, an exact fit and progressively longer drains. Check the full command count. |
-| Field size | One field of 64 KiB, 1 MiB or 16 MiB | Separate large decodable rows from a field above the batch budget. Expect zero displayed rows and truncation for 16 MiB. |
+| Field size | One field of 64 KiB, 1 MiB or 16 MiB | Separate large decodable rows from a field above the batch budget. Since 2.5B a 16 MiB field exceeds the frame limit. Expect zero displayed rows, Unknown and retirement. |
 | Concurrency | 1, 5, 10 and 20 sessions at 10,000 rows each | Reuse the single-session row case as baseline. Admit all streams in one loop, with concurrent consumers and a common clock. |
 | Consumer | 1,000 rows with immediate delivery, 20 ms after each batch or a 750 ms initial pause | Isolate queue pressure while staying below the five-second stall policy. |
 | Cancellation | During pg_sleep after an observer sees PgSleep, and on the first received batch of a query with a later sleep | Require a sent packet, 57014 and retirement. The observer runs on a separate connection only for the execution case. |
@@ -531,7 +531,11 @@ The agent ran the release measurement executable using the PowerShell harness fu
 
 ### 2.5 verification record
 
-The agent passed locked all-target builds, formatting and Clippy with warnings denied for both packages. The workspace passed 78 standard tests, with ten opt-in tests skipped by default. Both ephemeral TLS tests passed separately. Fourteen controlled audit and cancellation tests passed in 20 consecutive runs, excluding the two full confirmation waits. PowerShell parsing and discovery of seven PostgreSQL fixtures passed. The independent TLS package contains zero tests. The Docker API denied access. The seven-fixture run, PostgreSQL release matrix and 2.5 CI are unverified.
+The agent passed locked all-target builds, formatting and Clippy with warnings denied for both packages. The workspace passed 78 standard tests, with ten opt-in tests skipped by default. Both ephemeral TLS tests passed separately. Fourteen controlled audit and cancellation tests passed in 20 consecutive runs, excluding the two full confirmation waits. PowerShell parsing and discovery of seven PostgreSQL fixtures passed. The independent TLS package contains zero tests. The Docker API denied access. The agent could not run the database fixture or full release matrix.
+
+**2.5A checkpoint.** The developer reported 78 passing standard Windows tests, all seven disposable PostgreSQL 17 checks and nine release BenchmarkSmoke samples. The disposable container was removed and existing environments were preserved. The agent passed two ephemeral TLS tests separately. Both Windows jobs succeeded in [CI run 48941900263](https://github.com/Kuhora/Oxidex/actions/runs/48941900263) for `f2e093bf0d74e3afef2d2603d9152d2900e30aac`.
+
+The developer's loopback controls recorded 2,597–2,948 µs to the first batch and 2,778–3,117 µs to Terminal for 100 rows. The full 16 MiB field took 56,950–69,846 µs to Terminal, delivered zero rows and reached a peak of 42,336,256 bytes. Cancellation took 783–1,216 µs. These measurements used a controlled peer. The PostgreSQL benchmark matrix remains pending.
 
 Offline Cargo metadata for x86_64-pc-windows-msvc reported license expressions for all 86 external workspace packages and 83 in the independent package. Preserve notices for distribution and review the ring provider separately. The agent compared locked versions against selected RustSec fixes for [tokio-postgres](https://raw.githubusercontent.com/RustSec/advisory-db/main/crates/tokio-postgres/RUSTSEC-2026-0178.md), [SCRAM](https://raw.githubusercontent.com/RustSec/advisory-db/main/crates/postgres-protocol/RUSTSEC-2026-0179.md), [hstore](https://rustsec.org/advisories/RUSTSEC-2026-0180.html), [Tokio](https://rustsec.org/advisories/RUSTSEC-2026-0384.html), [rustls-webpki](https://rustsec.org/advisories/RUSTSEC-2026-0382.html) and [webpki-roots](https://rustsec.org/advisories/RUSTSEC-2026-0381.html). The applicable fixes are present in tokio-postgres 0.7.19, postgres-protocol 0.6.13, Tokio 1.54.2, rustls-webpki 0.103.17 and webpki-roots 1.0.12. This was a targeted review. A complete vulnerability scan remains pending because cargo-audit and cargo-deny were unavailable. With cargo-audit installed and an up-to-date advisory database, run both checks.
 
@@ -539,6 +543,43 @@ Offline Cargo metadata for x86_64-pc-windows-msvc reported license expressions f
 cargo audit --file Cargo.lock
 cargo audit --file experiments/postgres-tls/Cargo.lock
 ```
+
+## Driver architectural safeguards (2.5B)
+
+Read the [driver decision and patch inventory](architecture.md#driver-architectural-safeguards-25b). Keep the vendor directory with the root lockfile. After the [locked checks for both packages](#continuous-integration), run the following from the repository root in Windows PowerShell. The TLS tests need OpenSSL 3 on PATH. Only the final command needs Docker Desktop with Linux containers.
+
+```powershell
+cargo tree --locked -i tokio-postgres
+cargo test --locked -p oxidex-core --lib session::tests::execution::safeguards::
+cargo test --locked -p oxidex-core --lib ephemeral_tls -- --ignored
+.\experiments\postgres-validation.ps1 -BenchmarkSmoke
+.\experiments\postgres-validation.ps1 -Core
+```
+
+Expect one patched tokio-postgres 0.7.19 in the workspace tree shared by oxidex-core and tokio-postgres-rustls. The independent TLS package keeps its own registry lock. The workspace excludes the vendor package as a member. Check modified driver sources separately with Rustfmt edition 2024 on upgrades.
+
+The deterministic suite checks one-byte transport reads, malformed startup responses, grouped frames, and 65,535, 65,536 and 65,537 total bytes with the limit lowered to 65,536. Twenty simultaneous sessions each receive an in-limit row followed by a command completion and an excessive header. The test requires unknown write outcomes, closed peers and twenty available reservations after teardown. Weak references to the allocation shared by each driver and its session slot must also expire. This checks teardown and capacity release. It cannot prove that an allocator returned memory to the OS. The encrypted header test covers startup and submitted SQL without sending a body.
+
+Both protocols must distinguish I, T and E, including when command text stays constant. Check `transaction_observation` during execution and `stream.report()` at Terminal. Prior state is historical. A lost final Sync leaves current state Unknown even if SQL succeeded. Exercise both empty descriptions and NoData. The encoding tests include invalid bytes, NULL, empty fields, combining sequences, multiple scripts and a reported change followed by restoration before the final response. Only an explicit `AssumeUtf8` choice may display non-ASCII text as assumed UTF-8. Keep the original bytes.
+
+The eighth opt-in database test, `session::tests::execution::safeguards::postgres_17_safeguards`, checks verified TLS sessions, extended savepoint recovery, multilingual Script and Statement fields, and temporary client encoding changes via SET NAMES, a temporary function using set_config and SET LOCAL with rollback. It also exercises retirement on an oversized real DataRow. The updated cancellation fixture checks failed transactions on both server timeout and confirmed cancellation. Use only the disposable script. Successful discovery of these tests does not establish their runtime behavior.
+
+### Focused release controls
+
+The agent used the 2.5B working tree based on `f2e093b`, Windows x64 build 26300, PowerShell 5.1 and Rust 1.100.1. The local PowerShell execution policy was Restricted. The agent ran the smoke harness functions interactively using the locked release test binary, one plaintext loopback peer in the same process, four Tokio workers, one warmup and three fresh measured processes per case. The table records the final run after the encoding publication change. See the [measurement definitions](#release-methodology) above. These controls exercise protocol handling without a PostgreSQL server.
+
+| Control | First batch µs | Terminal µs | Rows / bytes delivered | Cancel µs | Cleanup µs | Baseline bytes | Peak working set bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 rows | 3,566–4,139 | 3,776–4,345 | 100 / 800 | NA | 193–251 | 7,593,984–7,663,616 | 8,024,064–8,085,504 |
+| Exact 4 MiB frame | NA | 16,591–24,314 | 0 / 0 | NA | 182–1,845 | 7,577,600–7,610,368 | 17,240,064–17,252,352 |
+| Header declaring a 16 MiB field | NA | 518–801 | 0 / 0 | NA | 28–32 | 7,593,984–7,602,176 | 7,946,240–7,954,432 |
+| Cancel during streaming | 3,231–4,189 | 3,918–5,141 | 100 / 800 | 687–971 | 118–426 | 7,598,080–7,622,656 | 8,118,272–8,167,424 |
+
+The exact-limit case sends a complete 4,194,304-byte DataRow, including 11 bytes of framing and field structure. It completes successfully with display truncation. The oversized peer sends only the five-byte header and waits for closure. The core reports Unknown, incomplete output and retirement. The earlier 2.5A control transmitted the entire field, so the two timings and peaks measure different workloads. No conclusion about PostgreSQL throughput, production latency or aggregate memory follows.
+
+### 2.5B verification record
+
+The agent passed locked all-target builds, Rustfmt, Clippy with warnings denied and tests in both packages. The workspace passed 87 standard tests with 12 opt-in tests skipped. The independent TLS package has zero tests. Three ephemeral TLS tests passed separately, including cancellation without downgrade. A subset of 23 controlled audit, cancellation and safeguard tests passed in 20 consecutive runs, excluding two full confirmation waits. PowerShell parsing and discovery of eight PostgreSQL test names passed. Docker API access was denied in the sandbox. The eight real PostgreSQL 17 tests and CI for 2.5B remain unverified. Reserve the full PostgreSQL release matrix, individual concurrent latency reporting (A22), aggregate memory review and final dependency audit for 2.5C.
 
 ## Verification record
 

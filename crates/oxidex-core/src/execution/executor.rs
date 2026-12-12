@@ -41,6 +41,7 @@ impl Finish {
                 delivery: CancelDelivery::NotAttempted,
                 sqlstate: None,
                 output_complete: false,
+                previous_transaction: TransactionState::Unknown,
                 transaction: TransactionState::Unknown,
                 session: SessionDisposition::Retired,
             },
@@ -73,7 +74,10 @@ impl Drop for Producer {
             finish.outcome,
             ExecutionOutcome::Unknown(UnknownReason::ProtocolLost)
         );
-        let (reusable, origin) = self.guard.release(self.safe, discard);
+        finish.report.previous_transaction = self.guard.previous_transaction;
+        let (reusable, origin) = self
+            .guard
+            .release(self.safe, discard, finish.report.transaction);
         if reusable {
             finish.report.session = SessionDisposition::Reusable;
         }
@@ -270,18 +274,17 @@ async fn phase<T>(
 
 // A Sync barrier observes driver progress and the encoding snapshot. No
 // cancellation is sent during synchronization. Never restart the grace period.
-async fn fence(guard: &ExecutionGuard) -> bool {
+async fn fence(guard: &ExecutionGuard) -> Option<TransactionState> {
     let mut sync = pin!(tokio::time::timeout(
         Duration::from_secs(5),
-        guard.client().check_connection()
+        guard.client().sync_status()
     ));
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        signal = guard.control.wait() => {
-            matches!(tokio::time::timeout_at(signal.confirm_by, sync).await, Ok(Ok(Ok(()))))
-        }
-        result = &mut sync => matches!(result, Ok(Ok(()))),
-    }
+        signal = guard.control.wait() => tokio::time::timeout_at(signal.confirm_by, sync).await.ok()?,
+        result = &mut sync => result,
+    };
+    Some(TransactionState::from_ready(result.ok()?.ok()?))
 }
 
 async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut Finish) -> bool {
@@ -376,8 +379,16 @@ async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut
         }
     };
     let _ = output.flush().await;
-    if sync && !fence(guard).await {
-        return false;
+    if sync {
+        let Some(state) = fence(guard).await else {
+            return false;
+        };
+        report.transaction = state;
+    } else if matches!(
+        finish.outcome,
+        ExecutionOutcome::TimedOutBeforeSubmission | ExecutionOutcome::CancelledBeforeSubmission
+    ) {
+        report.transaction = guard.previous_transaction;
     }
     if let Some(confirmed) = rejection {
         finish.outcome = confirmed;
@@ -437,7 +448,7 @@ async fn statement(
     if prepared.params().len() != parameters.len() {
         return Err(Failure::InvalidParameters);
     }
-    if !fence(guard).await || guard.encoding_changed() {
+    if fence(guard).await.is_none() || guard.encoding_changed() {
         return Err(Failure::Protocol);
     }
     phase(guard, report, Submission::Execute, async {
@@ -456,7 +467,7 @@ async fn statement(
                 }
             })?;
         let mut rows = pin!(rows);
-        if !prepared.columns().is_empty() {
+        if prepared.has_row_description() {
             describe_statement(output, &prepared).await?;
         }
         loop {
@@ -470,10 +481,6 @@ async fn statement(
                     return Err(error.into());
                 }
             };
-            // The driver collapses NoData and a zero-column RowDescription.
-            if !output.described() {
-                describe_statement(output, &prepared).await?;
-            }
             output
                 .row(row.len(), |i, remaining| {
                     match row.try_get::<_, Option<Raw<'_>>>(i) {
@@ -509,11 +516,11 @@ async fn script(client: &Client, sql: &str, output: &mut Output) -> Step {
             }
             SimpleQueryMessage::Row(row) => {
                 output
-                    .row(row.len(), |i, remaining| match row.try_get(i) {
+                    .row(row.len(), |i, remaining| match row.try_get_bytes(i) {
                         Ok(None) => Ok(Value::Null),
                         Ok(Some(text)) => {
                             codec::charge(remaining, text.len())?;
-                            codec::text(text.as_bytes(), TextFormat::Script)
+                            codec::text(text, TextFormat::Script)
                         }
                         Err(_) => Err(Fault::Invalid(DecodeIssue::InvalidEncoding)),
                     })

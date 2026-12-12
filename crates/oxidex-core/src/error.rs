@@ -3,6 +3,8 @@ use thiserror::Error;
 /// Validation errors for PostgreSQL connection settings.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
+    #[error("backend frame limit must be between 64 KiB and 4 MiB")]
+    InvalidFrameLimit,
     #[error("host must be a hostname or an IP address")]
     InvalidHost,
     #[error("port must be greater than zero")]

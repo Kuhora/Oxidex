@@ -135,6 +135,35 @@ pub enum ResultColumns {
 /// Driver-provided label bytes. Encoding changes inside a command can go unreported.
 pub struct ColumnName(pub Vec<u8>);
 
+/// Explicit display policy for unverified fields and driver-supplied labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInterpretation {
+    #[default]
+    PreserveBytes,
+    AssumeUtf8,
+}
+
+/// A borrowed display view. An assumption never changes the original value.
+#[derive(PartialEq, Eq)]
+pub enum TextView<'a> {
+    Ascii(&'a str),
+    AssumedUtf8(&'a str),
+    Uninterpreted(&'a [u8]),
+    InvalidUtf8(&'a [u8]),
+}
+
+impl TextInterpretation {
+    pub fn interpret(self, bytes: &[u8]) -> TextView<'_> {
+        match std::str::from_utf8(bytes) {
+            Err(_) => TextView::InvalidUtf8(bytes),
+            Ok(_) if bytes.contains(&0) => TextView::Uninterpreted(bytes),
+            Ok(text) if bytes.is_ascii() => TextView::Ascii(text),
+            Ok(text) if self == Self::AssumeUtf8 => TextView::AssumedUtf8(text),
+            Ok(_) => TextView::Uninterpreted(bytes),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct StatementColumn {
     pub name: ColumnName,
@@ -347,6 +376,17 @@ pub enum TransactionState {
     Unknown,
 }
 
+impl TransactionState {
+    pub(crate) fn from_ready(byte: u8) -> Self {
+        match byte {
+            b'I' => Self::Idle,
+            b'T' => Self::InTransaction,
+            b'E' => Self::FailedTransaction,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionDisposition {
     Reusable,
@@ -370,6 +410,9 @@ pub struct ExecutionReport {
     pub delivery: CancelDelivery,
     pub sqlstate: Option<SqlState>,
     pub output_complete: bool,
+    /// Last synchronized state when this execution was admitted.
+    pub previous_transaction: TransactionState,
+    /// State at the final synchronization boundary, independent of later session reuse.
     pub transaction: TransactionState,
     pub session: SessionDisposition,
 }

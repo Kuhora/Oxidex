@@ -59,7 +59,9 @@ async fn end(mut stream: ExecutionStream, expected: Outcome) -> (ExecutionReport
     assert!(stream.recv().await.is_none());
     let report = *stream.report().unwrap();
     assert!(!format!("{report:?}").contains(SECRET));
-    assert_eq!(report.transaction, TransactionState::Unknown);
+    if report.session == SessionDisposition::Reusable {
+        assert_ne!(report.transaction, TransactionState::Unknown);
+    }
     assert_eq!(
         events
             .iter()
@@ -506,24 +508,27 @@ async fn postgres_17_cancellation() {
         let id=manager.create_session(profile).unwrap();
         manager.connect(observer,config()).await.unwrap();
         manager.connect(id,config()).await.unwrap();
-        let state = || assert_eq!(manager.transaction_state(id),TransactionState::Unknown);
-        state();
-        for sql in ["BEGIN","SAVEPOINT point_a","SELECT 1","RELEASE SAVEPOINT point_a","COMMIT",
-                    "BEGIN","SAVEPOINT point_b","SET LOCAL statement_timeout = '100ms'"] {
+        use TransactionState::{Idle,InTransaction,FailedTransaction};
+        let state = |expected| assert_eq!(manager.transaction_state(id),expected);
+        state(Idle);
+        for (sql,expected) in [("BEGIN",InTransaction),("SAVEPOINT point_a",InTransaction),
+            ("SELECT 1",InTransaction),("RELEASE SAVEPOINT point_a",InTransaction),("COMMIT",Idle),
+            ("BEGIN",InTransaction),("SAVEPOINT point_b",InTransaction),("SET LOCAL statement_timeout = '100ms'",InTransaction)] {
             script_ok(&manager,id,sql).await;
-            state();
+            state(expected);
         }
         // Server-side timeout. No local CancelRequest can arrive after recovery.
         let stream=manager.execute(request(id,Sql::Script("SELECT pg_sleep(10)".into()))).unwrap();
         let (report,_)=end(stream,Outcome::Failed(ExecutionError::ServerRejected(SqlState::parse("57014")))).await;
         assert_eq!(report.cancellation,None);
         assert_eq!(report.session,SessionDisposition::Reusable);
-        state();
+        assert_eq!(report.transaction,FailedTransaction);
+        state(FailedTransaction);
         rejected(&manager,id,Sql::Script("SELECT 1".into()),"25P02").await;
-        state();
-        for sql in ["ROLLBACK TO SAVEPOINT point_b","SELECT 1","ROLLBACK","SELECT 1"] {
+        state(FailedTransaction);
+        for (sql,expected) in [("ROLLBACK TO SAVEPOINT point_b",InTransaction),("SELECT 1",InTransaction),("ROLLBACK",Idle),("SELECT 1",Idle)] {
             script_ok(&manager,id,sql).await;
-            state();
+            state(expected);
         }
         for user in [true,false] {
             let target = if user { id } else {
@@ -546,6 +551,7 @@ async fn postgres_17_cancellation() {
             }).await.unwrap();
             if user {cancel(&manager,target,stream.query_id());}
             let (report,events)=end(stream,Outcome::Cancelled).await;
+            assert_eq!(report.transaction,FailedTransaction);
             assert_eq!(report.cancellation,Some(if user {CancelOrigin::User}else{CancelOrigin::Timeout}));
             assert_eq!(report.delivery,CancelDelivery::Sent);
             assert_eq!(report.sqlstate.unwrap().code(),"57014");

@@ -60,7 +60,7 @@ function Invoke-BenchmarkMatrix {
     $cases = @('rows100','rows1000','rows10000','rows100000','rows1000000',
         'field64k','field1m','field16m','parallel5','parallel10','parallel20',
         'slow','pause','cancel-execute','cancel-stream')
-    if ($BenchmarkSmoke) { $cases = @('smoke-rows100','smoke-field16m','smoke-cancel-stream') }
+    if ($BenchmarkSmoke) { $cases = @('smoke-rows100','smoke-frame-limit','smoke-field16m','smoke-cancel-stream') }
     foreach ($case in $cases) {
         foreach ($iteration in 0..3) { Invoke-BenchmarkSample $case $iteration }
     }
@@ -100,6 +100,7 @@ if ($Core) {
         'session::tests::execution::streaming::postgres_17_streaming'
         'session::tests::execution::cancellation::postgres_17_cancellation'
         'session::tests::execution::audit::postgres_17_audit'
+        'session::tests::execution::safeguards::postgres_17_safeguards'
     )
     $tests = & $testBinary --list --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Core test discovery failed.' }

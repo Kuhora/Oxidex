@@ -1,3 +1,7 @@
 [workspace]
 members = ["crates/oxidex-core"]
+exclude = ["vendor/tokio-postgres"]
 resolver = "3"
+
+[patch.crates-io]
+tokio-postgres = { path = "vendor/tokio-postgres" }

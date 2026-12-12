@@ -2,10 +2,7 @@ use std::error::Error;
 use std::future::poll_fn;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -80,6 +77,7 @@ impl ConnectionParts {
         let roots = config.take_private_roots();
         let mut driver = Config::new();
         driver
+            .backend_frame_limit(config.backend_frame_limit())
             .host(config.host())
             .hostaddr(address)
             .port(config.port())
@@ -131,20 +129,10 @@ impl ConnectionParts {
         if connection.parameter("client_encoding") != Some("UTF8") {
             return Err(ConnectionError::Connection);
         }
-        let encoding_changed = Arc::new(AtomicBool::new(false));
-        let changed = encoding_changed.clone();
+        let encoding_changed = connection.non_utf8_seen();
         let io = Box::pin(async move {
             // The driver's Future implementation logs server notices verbatim.
-            while let Some(message) = poll_fn(|cx| {
-                // ParameterStatus is consumed internally, even on Pending.
-                let result = connection.poll_message(cx);
-                if connection.parameter("client_encoding") != Some("UTF8") {
-                    changed.store(true, Ordering::Release);
-                }
-                result
-            })
-            .await
-            {
+            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
                 message.map_err(|error| classify(error, false))?;
             }
             Ok(())

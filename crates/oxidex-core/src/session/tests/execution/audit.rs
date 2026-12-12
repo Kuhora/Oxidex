@@ -49,7 +49,7 @@ async fn prepare_empty(peer: &mut TcpStream, tag: u8) {
 }
 
 #[tokio::test]
-async fn identical_public_boundaries_hide_zero_columns_and_transaction_status() {
+async fn extended_boundaries_distinguish_zero_columns_and_transaction_status() {
     install_filter();
     timeout(DEADLINE, async {
         let manager = SessionManager::default();
@@ -60,6 +60,11 @@ async fn identical_public_boundaries_hide_zero_columns_and_transaction_status() 
                 .execute(request(id, statement("SELECT WHERE false", vec![])))
                 .unwrap();
             prepare_empty(&mut peer, tag).await;
+            assert_eq!(manager.transaction_state(id),TransactionState::Unknown);
+            assert!(matches!(stream.recv().await.unwrap().kind,Event::Started));
+            if tag==b'T' {
+                assert!(matches!(stream.recv().await.unwrap().kind,Event::Described{columns:ResultColumns::Statement(cols),..} if cols.is_empty()));
+            }
             send(&mut peer, b'C', b"SELECT 0\0").await;
             send(&mut peer, b'Z', &[status]).await;
             frame(&mut peer, b'C').await;
@@ -75,16 +80,15 @@ async fn identical_public_boundaries_hide_zero_columns_and_transaction_status() 
             assert!(matches!(
                 events.as_slice(),
                 [
-                    Event::Started,
                     Event::CommandComplete { .. },
                     Event::Terminal(Outcome::Succeeded)
                 ]
             ));
             assert_eq!(
                 stream.report().unwrap().transaction,
-                TransactionState::Unknown
+                TransactionState::from_ready(status)
             );
-            assert_eq!(manager.transaction_state(id), TransactionState::Unknown);
+            assert_eq!(manager.transaction_state(id), TransactionState::from_ready(status));
         }
         manager.shutdown().await.unwrap();
     })
@@ -102,7 +106,7 @@ async fn terminal_origin_is_frozen_before_late_reads() {
         let (mut guard, _) = manager
             .admit_execution(id, Duration::from_millis(100))
             .unwrap();
-        let (reusable, origin) = guard.release(true, false);
+        let (reusable, origin) = guard.release(true, false, TransactionState::Idle);
         assert!(reusable);
         assert_eq!(manager.cancel(id, guard.query), CancelStatus::NotActive);
         sleep(Duration::from_millis(120)).await;
@@ -199,7 +203,7 @@ async fn postgres_17_audit() {
         assert!(matches!(&events[2],Event::Batch{rows,..} if rows.rows()[0][0]==raw(TextFormat::Script,"雪")));
         assert!(matches!(&events[4],Event::Described{columns:ResultColumns::Script(cols),..} if cols.is_empty()));
         let events=success(&manager,id,statement("SELECT WHERE false",vec![])).await;
-        assert!(matches!(events.as_slice(),[Event::Started,Event::CommandComplete{..},Event::Terminal(Outcome::Succeeded)]));
+        assert!(matches!(events.as_slice(),[Event::Started,Event::Described{columns:ResultColumns::Statement(cols),..},Event::CommandComplete{..},Event::Terminal(Outcome::Succeeded)] if cols.is_empty()));
 
         // The driver exposes binary field bytes before UTF-8 conversion.
         let events=success(&manager,id,statement("SELECT chr(233), set_config('client_encoding','LATIN1',false)",vec![])).await;

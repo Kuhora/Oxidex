@@ -27,9 +27,26 @@ pub struct PostgresConfig {
     private_roots: Option<RootCertStore>,
     tls_policy: TlsPolicy,
     connect_timeout: Duration,
+    backend_frame_limit: usize,
 }
 
 impl PostgresConfig {
+    /// Maximum size of a single decrypted backend message, tag and length included.
+    pub const MAX_BACKEND_FRAME: usize = 4 * 1024 * 1024;
+
+    /// Lower the frame ceiling for this connection, including startup and authentication.
+    pub fn with_backend_frame_limit(mut self, bytes: usize) -> Result<Self, ConfigError> {
+        if !(64 * 1024..=Self::MAX_BACKEND_FRAME).contains(&bytes) {
+            return Err(ConfigError::InvalidFrameLimit);
+        }
+        self.backend_frame_limit = bytes;
+        Ok(self)
+    }
+
+    pub fn backend_frame_limit(&self) -> usize {
+        self.backend_frame_limit
+    }
+
     /// Takes ownership of the settings and optional password.
     ///
     /// Hostnames use ASCII DNS form, including A-labels for international names.
@@ -75,6 +92,7 @@ impl PostgresConfig {
             private_roots: None,
             tls_policy: TlsPolicy::default(),
             connect_timeout: Duration::from_secs(10),
+            backend_frame_limit: Self::MAX_BACKEND_FRAME,
         })
     }
 

@@ -562,7 +562,10 @@ async fn temporary_encoding_change_without_status_does_not_certify_utf8() {
         );
         assert_eq!(
             rows.rows()[1][0],
-            Value::Undecodable(DecodeIssue::InvalidEncoding)
+            Value::UnverifiedText {
+                format: TextFormat::Script,
+                bytes: vec![0xe9]
+            }
         );
         assert_eq!(manager.state(id), SessionState::Connected);
         manager.shutdown().await.unwrap();

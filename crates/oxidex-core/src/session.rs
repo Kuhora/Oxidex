@@ -74,6 +74,7 @@ struct ActiveQuery {
 }
 
 struct Active {
+    transaction: TransactionState,
     query: Option<ActiveQuery>,
     stop: Option<oneshot::Sender<()>>,
     done: Completion,
@@ -132,6 +133,7 @@ struct Slot {
 pub(crate) struct ExecutionGuard {
     slot: OwnedMutexGuard<Slot>,
     pub(crate) query: QueryId,
+    pub(crate) previous_transaction: TransactionState,
     pub(crate) control: Control,
     released: bool,
 }
@@ -161,6 +163,7 @@ impl ExecutionGuard {
         &mut self,
         synchronized: bool,
         discard_io: bool,
+        observed: TransactionState,
     ) -> (bool, Option<CancelOrigin>) {
         self.slot.discard_io = discard_io;
         self.released = true;
@@ -177,6 +180,9 @@ impl ExecutionGuard {
                             .is_none_or(|query| query.id == self.query)
                     );
                     active.query = None;
+                    if synchronized {
+                        active.transaction = observed;
+                    }
                 }
                 if synchronized
                     && session.observed_state() == SessionState::Connected
@@ -196,7 +202,7 @@ impl ExecutionGuard {
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         if !self.released {
-            self.release(false, true);
+            self.release(false, true, TransactionState::Unknown);
         }
     }
 }
@@ -292,13 +298,20 @@ impl SessionManager {
 
         // A caller dropped after authentication also drops the acknowledgement.
         let accept = result.await.map_err(|_| ConnectionError::Shutdown)??;
-        let _slot = self.operation(id, SessionState::Connecting)?;
+        let slot = self.operation(id, SessionState::Connecting)?;
         let mut registry = self.registry.lock().unwrap();
         let session = registry.sessions.get_mut(&id).ok_or(SessionError::Closed)?;
         if session.observed_state() != SessionState::Connecting {
             return Err(SessionError::Closed);
         }
         accept.send(()).map_err(|_| ConnectionError::Transport)?;
+        let startup = slot
+            .client
+            .as_ref()
+            .expect("connected client")
+            .startup_status();
+        let active = session.active.as_mut().expect("connecting session");
+        active.transaction = TransactionState::from_ready(startup);
         session.state = SessionState::Connected;
         Ok(())
     }
@@ -351,9 +364,28 @@ impl SessionManager {
         }
     }
 
-    /// tokio-postgres 0.7.19 hides the ReadyForQuery status byte.
-    pub fn transaction_state(&self, _id: SessionId) -> TransactionState {
-        TransactionState::Unknown
+    /// Current state is unknown while an operation owns the protocol.
+    pub fn transaction_state(&self, id: SessionId) -> TransactionState {
+        self.transaction_observation(id).0
+    }
+
+    /// Current and last synchronized state of the live connection, respectively.
+    pub fn transaction_observation(&self, id: SessionId) -> (TransactionState, TransactionState) {
+        let registry = self.registry.lock().unwrap();
+        let Some(active) = registry
+            .sessions
+            .get(&id)
+            .filter(|s| s.observed_state() == SessionState::Connected)
+            .and_then(|s| s.active.as_ref())
+        else {
+            return (TransactionState::Unknown, TransactionState::Unknown);
+        };
+        let current = if active.query.is_some() {
+            TransactionState::Unknown
+        } else {
+            active.transaction
+        };
+        (current, active.transaction)
     }
 
     pub(crate) fn admit_execution(
@@ -385,6 +417,7 @@ impl SessionManager {
         Ok((
             ExecutionGuard {
                 slot,
+                previous_transaction: active.transaction,
                 query,
                 control,
                 released: false,
@@ -433,6 +466,7 @@ impl SessionManager {
         let session = sessions.get_mut(&id).unwrap();
         session.state = SessionState::Connecting;
         session.active = Some(Active {
+            transaction: TransactionState::Unknown,
             query: None,
             stop: Some(stop),
             done,

@@ -24,11 +24,12 @@ impl Case {
             "rows10000" => case.rows = 10000,
             "rows100000" => case.rows = 100000,
             "rows1000000" => case.rows = 1000000,
-            "field64k" | "field1m" | "field16m" => {
+            "field64k" | "field1m" | "field16m" | "frame-limit" => {
                 case.rows = 1;
                 case.width = match name {
                     "field64k" => 65536,
                     "field1m" => 1 << 20,
+                    "frame-limit" => PostgresConfig::MAX_BACKEND_FRAME - 11,
                     _ => 16 << 20,
                 };
             }
@@ -107,6 +108,11 @@ async fn consume(
                     assert_eq!(outcome, Outcome::Cancelled);
                     assert_eq!(report.delivery, CancelDelivery::Sent);
                     assert_eq!(report.session, SessionDisposition::Retired);
+                } else if case.mode == "field16m" {
+                    assert!(matches!(outcome, Outcome::Unknown(_)));
+                    assert_eq!(report.session, SessionDisposition::Retired);
+                    assert!(!report.output_complete && !truncated);
+                    assert_eq!((stats.rows, stats.bytes), (0, 0));
                 } else {
                     assert_eq!(outcome, Outcome::Succeeded);
                     assert_eq!(count, Some(case.rows as u64));
@@ -181,15 +187,22 @@ async fn measure(
 async fn smoke(mut peer: TcpStream, server: TcpListener, case: Arc<Case>) {
     frame(&mut peer, b'Q').await;
     describe(&mut peer).await;
-    if case.mode == "field16m" {
-        // One large DataRow. Generate it with constant peer-side scratch space.
+    if matches!(case.mode.as_str(), "field16m" | "frame-limit") {
         peer.write_u8(b'D').await.unwrap();
         peer.write_u32(case.width as u32 + 10).await.unwrap();
+        if case.mode == "field16m" {
+            // A conforming client closes on the header alone.
+            timeout(DEADLINE, released(peer, false)).await.unwrap();
+            return;
+        }
         peer.write_u16(1).await.unwrap();
         peer.write_u32(case.width as u32).await.unwrap();
         for _ in 0..case.width / 8192 {
             peer.write_all(&[b'x'; 8192]).await.unwrap();
         }
+        peer.write_all(&[b'x'; 8192][..case.width % 8192])
+            .await
+            .unwrap();
         send(&mut peer, b'C', b"SELECT 1\0").await;
     } else {
         for _ in 0..100 {
