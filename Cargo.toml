@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/oxidex-core"]
+resolver = "3"

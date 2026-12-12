@@ -1,6 +1,6 @@
 # Oxidex roadmap
 
-Sprint 00 is in progress. Task 0.1C produced the initial requirements, quality standards, and roadmap. Task 0.2 documented the architecture and dependency candidates. The local Git repository is on `main`, with `origin` configured for Kuhora/Oxidex. The proof of concept, CI, and releases remain unverified.
+Sprint 00 is in progress. Task 0.1C produced the initial requirements, quality standards, and roadmap. Task 0.2 documented the architecture and dependency candidates. The local Git repository is on `main`, with `origin` configured for Kuhora/Oxidex. The developer verified the functional PostgreSQL PoC on Windows in task 0.5A. CI and releases remain unverified.
 
 ## Sprint milestones
 
@@ -29,6 +29,6 @@ Sprint 00 is in progress. Task 0.1C produced the initial requirements, quality s
 | 0.1 | Requirements and scope | Document the product vision, MVP boundary, security and privacy requirements, acceptance criteria, quality standards, and sprint milestones. | Initial documentation created in task 0.1C. |
 | 0.2 | Architecture and dependencies | Record the application boundaries and dependency decisions with their rationale and risks. | [Architecture consolidated](architecture.md). Driver selection and technical validation are pending. |
 | 0.3 | Development environment | Verify that a fresh Windows setup can run the documented toolchain and reach a disposable PostgreSQL instance. | Documentation complete. The [Windows development guide](development.md) records developer-reported tool versions and verification procedures. An independent fresh-setup check is pending. |
-| 0.4 | Rust fundamentals | Demonstrate ownership, error handling, and asynchronous execution in reproducible Rust exercises. | Pending verification. |
-| 0.5 | PostgreSQL proof of concept | Demonstrate authentication, a query with returned rows, an explicit transaction, and cancellation against a real PostgreSQL instance. Record the observed outcomes. | Pending verification. |
+| 0.4 | Rust fundamentals | Study ownership, error handling, and asynchronous execution during development and record demonstrated outcomes. | Study planned alongside implementation. Exercise evidence is pending. |
+| 0.5 | PostgreSQL proof of concept | Demonstrate authentication, a query with returned rows, an explicit transaction, and cancellation against a real PostgreSQL instance. Record the observed outcomes. | 0.5A complete. The developer passed the Windows build and live PostgreSQL checks, including cancellation confirmed by the original query. The agent independently passed the offline Cargo checks and negative input and authentication checks. See the [0.5A evidence](development.md#05a-verification-evidence). |
 | 0.6 | Repository organization and CI | Verify the agreed repository layout and remote configuration. Record a passing CI run for the foundation checks. | Local `main` and the `origin` URL verified. The planned layout and CI remain pending. |

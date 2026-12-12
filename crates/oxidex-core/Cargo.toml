@@ -1,0 +1,13 @@
+[package]
+name = "oxidex-core"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio-postgres = "0.7"
+
+[[example]]
+name = "postgres_poc"
+test = true

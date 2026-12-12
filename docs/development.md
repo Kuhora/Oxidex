@@ -165,6 +165,52 @@ docker stop oxidex-postgres
 
 References: [Official PostgreSQL image](https://hub.docker.com/_/postgres), [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/), [pg_isready](https://www.postgresql.org/docs/17/app-pg-isready.html), [Test-NetConnection](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection).
 
+## PostgreSQL functional PoC (0.5A)
+
+From the repository root, use the existing PostgreSQL 17 instance at `127.0.0.1:5433`, database `oxidex_dev`, and role `oxidex`. Enter its current password at the masked PowerShell prompt. The example reads one password line from stdin. Keep the password out of command-line arguments, files, and environment variables.
+
+Build the example, then run the executable directly from Cargo's default target directory:
+
+```powershell
+cargo build --workspace --all-targets --locked
+if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL PoC build failed.' }
+
+$pocExecutable = '.\target\debug\examples\postgres_poc.exe'
+$password = Read-Host 'Local PostgreSQL password' -AsSecureString
+$previousOutputEncoding = $OutputEncoding
+try {
+    if ($password.Length -eq 0) { throw 'Enter a non-empty PostgreSQL password.' }
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    ([System.Net.NetworkCredential]::new('', $password).Password) |
+        & $pocExecutable
+    if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL PoC failed.' }
+} finally {
+    $OutputEncoding = $previousOutputEncoding
+    $password.Dispose()
+}
+```
+
+The example requires password authentication. It checks acceptance of the supplied password and rejection of a differently constructed password with SQLSTATE `28P01`. It checks the PostgreSQL major version, opens two independent sessions, runs a SELECT, verifies temporary-table isolation and explicit `BEGIN`, `COMMIT`, and `ROLLBACK`, and requests cancellation after observing the sleeping query in `pg_stat_activity`. The original query must return SQLSTATE `57014` before the CLI reports confirmation. It then checks session reuse and closes both connections and their tasks. Temporary tables are removed when the sessions end.
+
+The loopback-only PoC uses `NoTls`, which is unsuitable for production. It exercises fixed fixture SQL and session-local tables. Shared-table isolation, TLS, editor SQL, streaming, and desktop integration remain outside this check. The example uses Tokio for asynchronous execution and tokio-postgres for connections, queries, and cancellation. Both are example-only dependencies. The core library exposes no PoC API.
+
+### 0.5A verification evidence
+
+The developer reported the following results on Windows:
+
+| Check | Result |
+| --- | --- |
+| `cargo fetch --locked` | Passed. Cargo downloaded 82 crates. |
+| `cargo build --workspace --all-targets --locked` | Passed. |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --workspace --all-targets --locked` | Two tests passed, with zero failures. |
+| Direct execution of `postgres_poc.exe` against PostgreSQL 17 | Valid authentication and rejection with `28P01`, two independent sessions, SELECT, explicit commit and rollback, temporary-table isolation, original-query cancellation with `57014`, session reuse, and closure of both connections and tasks all passed. |
+
+During final review, the agent independently passed the same Cargo checks using the local cache and `--offline` for fetch, build, Clippy, and tests. The agent also ran the binary with empty stdin and with a deliberately invalid password. It exited with status 1 in both cases and reported `28P01` for the invalid password without echoing the input. The authenticated end-to-end result above was verified by the developer.
+
+References: [PowerShell Read-Host](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/read-host?view=powershell-5.1), [tokio-postgres cancellation](https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/struct.CancelToken.html), [PostgreSQL temporary tables](https://www.postgresql.org/docs/17/sql-createtable.html).
+
 ## Verification record
 
 The developer reported the following versions on the prepared Windows environment. These are observations from that machine. The setup instructions use the stable channel, so later installations may show newer versions.
@@ -180,4 +226,4 @@ The developer reported the following versions on the prepared Windows environmen
 | Docker Engine | 29.9.3 | `docker version` (Server) |
 | Docker Compose | 5.7.1 | `docker compose version` |
 
-For this documentation update, the agent checked repository status, relative links, Markdown whitespace, and PowerShell syntax in the examples. The agent did not install tooling, run the smoke test, or execute Docker or PostgreSQL commands. The example results are expected outcomes. The PostgreSQL proof of concept remains a separate task.
+For task 0.3, the agent checked repository status, relative links, Markdown whitespace, and PowerShell syntax. The Windows setup and Rust smoke-test outcomes in this guide remain the expected results for an independent run.
