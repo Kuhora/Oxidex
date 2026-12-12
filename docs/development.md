@@ -211,6 +211,53 @@ During final review, the agent independently passed the same Cargo checks using 
 
 References: [PowerShell Read-Host](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/read-host?view=powershell-5.1), [tokio-postgres cancellation](https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/struct.CancelToken.html), [PostgreSQL temporary tables](https://www.postgresql.org/docs/17/sql-createtable.html).
 
+## PostgreSQL driver validation (0.5B)
+
+Run the following from the repository root on Windows with the default Cargo target directory. The [driver example](../crates/oxidex-core/examples/postgres_driver.rs) uses the existing Tokio and tokio-postgres versions. It imports `futures-util` 0.3.34 directly as a development dependency to poll fallible row streams. Tokio's network and I/O features support the SSL refusal test. The [TLS package](../experiments/postgres-tls/Cargo.toml) has a separate lockfile so the experimental trust store, ring provider, and TLS adapter stay outside the core dependency graph.
+
+```powershell
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --all-targets --locked
+cargo test --workspace --all-targets --locked
+
+$tlsManifest = 'experiments/postgres-tls/Cargo.toml'
+cargo fmt --manifest-path $tlsManifest --check
+cargo clippy --manifest-path $tlsManifest --locked --all-targets -- -D warnings
+cargo build --manifest-path $tlsManifest --locked
+cargo test --manifest-path $tlsManifest --locked
+```
+
+### Isolated database run
+
+Use a PowerShell session that permits local scripts and a running Docker Desktop Linux engine. The [fixture runner](../experiments/postgres-validation.ps1) builds both executables and starts a fresh `postgres:17-bookworm` container on a dynamically assigned loopback port. It generates a one-day certificate for `localhost`, a test CA, and a random password in container memory. The private keys and password files stay in tmpfs. The runner pipes the password into each executable and reads the public CA from tmpfs via `docker exec`. It decodes Base64 to DER bytes in PowerShell and removes the temporary CA file and the container by its returned ID in cleanup.
+
+```powershell
+.\experiments\postgres-validation.ps1
+```
+
+If TLS crates are unavailable, run `.\experiments\postgres-validation.ps1 -SkipTls` for the driver checks alone. Each invocation uses a new disposable database. The first executable uses plaintext on this isolated loopback endpoint. The TLS executable requires encryption, checks the server's `pg_stat_ssl` entry, and expects distinct certificate errors for an untrusted issuer and an incorrect hostname.
+
+| Check | Expected live evidence |
+| --- | --- |
+| SQL | The same script produces extended-protocol rejection `42601` and four simple-protocol completions. A single SELECT, an empty SELECT, and a session command are also checked individually. |
+| Values | Compare SQL NULL, maximum BIGINT, a 40-digit decimal, UTF-8 text, binary bytes, JSON containing a large integer, and both timestamp kinds. The fixture checks microseconds and sets UTC, ISO dates, and hex BYTEA output. |
+| Batches | A 25 ms delay per batch simulates a slow consumer. Check the ordered 1,000-row result, truncation at row 1,001, and a 257-row stream of 64 KiB values. Check session reuse after each stream. |
+| Transactions | The second connection sees no uncommitted rows, then sees the first committed row. Both sessions see only that row after rollback. The shared table exists solely in the disposable database. |
+| Failure paths | A 100 ms client deadline expires during a 30-second sleep. The observer checks server activity before cancellation. Expect `57014`, then `25P02` until rollback. A separate write loses its client connection while the server is executing it. The result is unknown and the operation is never repeated. A late cancel follows a completed query on the observer, which is then retired. |
+
+### 0.5B evidence and pending checks
+
+The agent passed workspace formatting, offline locked Clippy and build, and six tests. Two cover the original password reader. Three cover batch and payload limits with synthetic input, including a pause after 100 rows and batches of 100, 100, and 56 rows at the byte limit. The sixth uses a loopback listener that rejects PostgreSQL's SSL request before the TLS handshake. With `SslMode::Require`, the driver closed the socket and made no second connection during the observation window. These checks cover application payload retention and protocol refusal. They do not measure total process memory or establish certificate verification by the Rust adapter.
+
+The developer's live Windows run verified dynamic SQL, result boundaries and metadata, and the precision of the tested types. It verified truncation by row and byte count with limits of 1,000 rows, 100 rows per batch, and 16,777,216 retained payload bytes. It also verified shared-table isolation, commit visibility, rollback, client timeout, original-query cancellation with `57014`, aborted transaction state `25P02`, and session reuse after rollback. The disconnect left the submitted write's result unknown and the experiment did not replay it. The developer also observed the late cancellation path. Total process memory and end-to-end backpressure remain unmeasured.
+
+After the Base64 extraction fix, the developer reported a complete Windows run of `postgres-validation.ps1` without errors. PostgreSQL confirmed TLS through `pg_stat_ssl` with a trusted CA and the correct hostname. The client returned the expected Rustls certificate errors for an untrusted issuer and an incorrect hostname.
+
+The Rust TLS client uses the locked ring provider and safe default protocol versions with the fixture CA and hostname verification. Rustls 0.23.49 deprecates the ring provider factory because ring lacks post-quantum algorithms. The experiment enables only ring, and `#[expect(deprecated)]` applies to that factory call. Reassess the provider when integrating TLS into the core. The fixture uses `SslMode::Require`, and connection errors propagate without a plaintext retry.
+
+In the final review, the agent ran formatting, offline locked Clippy with `-D warnings`, and the test commands in both packages. The workspace ran six tests and the TLS package has zero unit tests. By inspection, the runner removes the temporary CA file and removes only the container identified by the successful `docker create` call, along with its anonymous volumes. Both operations are in `finally` blocks. The agent could not rerun Docker because the sandbox denied API access.
+
 ## Verification record
 
 The developer reported the following versions on the prepared Windows environment. These are observations from that machine. The setup instructions use the stable channel, so later installations may show newer versions.

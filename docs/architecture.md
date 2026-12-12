@@ -21,7 +21,7 @@ References: [Cargo workspaces](https://doc.rust-lang.org/cargo/reference/workspa
 
 Open one dedicated connection per editor session on demand. Allow one in-flight query per session and concurrent execution across sessions within the configured connection limits. Keep autocommit and explicit transaction state on the same connection. Closing a session must stop accepting work and release its connection and tasks. Dedicated connections preserve session state and make cancellation ownership clear. They also consume server resources, so per-profile and global limits need validation.
 
-`tokio-postgres` is the first candidate for the proof of concept (PoC). Its PostgreSQL-specific API fits the initial scope and gives the team a direct path to evaluating lifecycle control. SQLx is the alternative. Compare its runtime SQL path and connection lifecycle against the same requirements if the first candidate falls short. Select the driver and TLS integration only after the PoC produces evidence.
+Use `tokio-postgres` for the PostgreSQL driver in the core and Rustls for TLS through `tokio-postgres-rustls`. The 0.5A and 0.5B proof of concept (PoC) established the session, query, and certificate verification behavior behind this decision.
 
 | PoC area | Evidence to collect against PostgreSQL |
 | --- | --- |
@@ -33,6 +33,21 @@ Open one dedicated connection per editor session on demand. Allow one in-flight 
 | Cancellation and shutdown | Distinguish a sent cancellation request from confirmed cancellation, timeout, and an unknown outcome after a connection failure. Verify cleanup after editor close, interrupted streaming, and application shutdown. |
 
 References: [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/), [SQLx](https://docs.rs/sqlx/latest/sqlx/), [PostgreSQL TLS](https://www.postgresql.org/docs/current/libpq-ssl.html).
+
+### Driver validation (0.5B)
+
+The developer's full 0.5B run on Windows validated tokio-postgres 0.7.19, Rustls 0.23.49, and tokio-postgres-rustls 0.14.0 against PostgreSQL 17. The [reproduction guide](development.md#postgresql-driver-validation-05b) records the results.
+
+| Area | Design implication and evidence |
+| --- | --- |
+| Dynamic SQL | A prepared statement exposes column names and PostgreSQL types before the first row. Use `query_raw` for one statement with typed results and parameters. PostgreSQL restricts an extended-protocol Parse to one statement. For an explicitly selected script path, `simple_query_raw` yields text or NULL and reports column names, rows, and command boundaries. An empty row set has a description followed by completion. A command can produce completion alone. The driver exposes the affected count but loses the full command tag and type metadata on this path. The live Windows comparison confirmed these boundaries and metadata. |
+| Value fidelity | Preserve typed `i64`, byte arrays, and nullable values. Keep the database type alongside timestamps to distinguish wall time from an instant. For arbitrary precision NUMERIC, evaluate a lossless binary decoder or retain exact server text on a text path. Preserve JSON as source text when its numbers can exceed JavaScript precision. An unsupported binary conversion must be explicit. Avoid automatic re-execution in another protocol, including after conversion errors. The live Windows fixture confirmed exact values with controlled session formatting. |
+| Streaming | A pull-based consumer pauses between batches and holds at most one batch under construction. The local test retained exactly 16 MiB of string payload across 256 rows and detected truncation on row 257. The byte budget excludes allocation overhead, the lookahead row, network and driver buffers, and other process memory. A single large field can already be allocated before admission. The live Windows run confirmed 1,000 rows, batches of up to 100, and 16,777,216 retained bytes. Total process memory and end-to-end backpressure remain unmeasured. |
+| Transactions | 0.5A established session-local temporary-table isolation. The shared-table experiment requires the reader to observe a committed write and the writer to lose a rolled-back write. The live Windows run confirmed both outcomes. |
+| Failures | A local timeout leaves the original future available for confirmation. Require `57014` from that future, verify the failed transaction state, and roll back before reuse. Retire a session after a late cancel to avoid affecting the next query. A lost response to a submitted write leaves its outcome unknown. The experiment never resubmits it. The live Windows run confirmed these failure paths, including SQLSTATE `25P02` until rollback. |
+| TLS | The developer's live run confirmed TLS in `pg_stat_ssl` with a trusted CA and matching hostname. The client rejected an untrusted issuer and a mismatched hostname. The driver ends the connection attempt on TLS refusal or a handshake error under `SslMode::Require` before sending PostgreSQL startup data. An agent-run loopback test verified socket closure on SSL refusal. |
+
+Sources include the locked crate sources and the [PostgreSQL 17 protocol flows](https://www.postgresql.org/docs/17/protocol-flow.html), [tokio-postgres client](https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/struct.Client.html), [simple-query messages](https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/enum.SimpleQueryMessage.html), [rustls certificate errors](https://github.com/rustls/rustls/blob/v/0.23.49/rustls/src/error.rs), and [tokio-postgres-rustls connector](https://docs.rs/tokio-postgres-rustls/0.14.0/tokio_postgres_rustls/struct.MakeRustlsConnect.html).
 
 ## IPC, result flow, and trust boundaries
 
@@ -62,4 +77,4 @@ References: [SQLite](https://www.sqlite.org/about.html), [rusqlite](https://docs
 
 ## Open validation
 
-The PoC must inform the driver choice, TLS integration, and connection shutdown behavior. The Windows desktop integration must validate flow control across IPC, memory use with slow consumers, and the frontend candidates. Local storage, native vault behavior, and distribution checks remain future work. Record the observed results before promoting candidates or claiming implementation milestones.
+Production integration still needs a Windows certificate trust-store policy, a production crypto-provider decision, and shutdown validation across editor close, interrupted streaming, and application exit. Measure total process memory with slow consumers and validate end-to-end backpressure across the driver and IPC. Local storage, native vault behavior, and distribution checks remain future work.

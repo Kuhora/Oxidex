@@ -5,9 +5,14 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-postgres = "0.7"
 
 [[example]]
 name = "postgres_poc"
+test = true
+
+[[example]]
+name = "postgres_driver"
 test = true

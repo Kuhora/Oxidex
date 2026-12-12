@@ -1,0 +1,69 @@
+# Run from the repository root with Docker Desktop using Linux containers.
+param([switch]$SkipTls)
+
+$ErrorActionPreference = 'Stop'
+cargo build --locked --example postgres_driver
+if ($LASTEXITCODE -ne 0) { throw 'Driver example build failed.' }
+if (!$SkipTls) {
+    cargo build --locked --manifest-path experiments/postgres-tls/Cargo.toml
+    if ($LASTEXITCODE -ne 0) { throw 'TLS experiment build failed.' }
+}
+
+# The image's entrypoint starts PostgreSQL after creating the private fixture.
+$bootstrap = @'
+set -eu
+umask 077
+cd /run/oxidex
+openssl rand -hex 32 > password
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=OxidexTestCA -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt
+openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
+printf '%s\n' subjectAltName=DNS:localhost extendedKeyUsage=serverAuth basicConstraints=CA:FALSE > extensions
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile extensions -out server.crt
+openssl x509 -in ca.crt -outform DER -out ca.der
+chown postgres:postgres server.crt server.key password
+export POSTGRES_USER=oxidex_probe POSTGRES_DB=oxidex_probe POSTGRES_PASSWORD_FILE=/run/oxidex/password
+exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/run/oxidex/server.crt -c ssl_key_file=/run/oxidex/server.key
+'@
+
+$fixture = docker create --publish 127.0.0.1::5432 --tmpfs /var/lib/postgresql/data --tmpfs /run/oxidex:mode=755 --entrypoint bash postgres:17-bookworm -c ($bootstrap.Replace("`r", ''))
+if ($LASTEXITCODE -ne 0 -or $fixture -notmatch '^[a-f0-9]{64}$') {
+    throw 'Could not create an isolated PostgreSQL 17 container.'
+}
+try {
+    docker start $fixture | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not start the fixture.' }
+    $ready = $false
+    foreach ($attempt in 1..60) {
+        docker exec $fixture pg_isready -q -h 127.0.0.1 -U oxidex_probe -d oxidex_probe
+        if ($LASTEXITCODE -eq 0) {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
+    if (!$ready) { throw 'The isolated database did not become ready.' }
+    $address = docker port $fixture 5432/tcp
+    if ($LASTEXITCODE -ne 0 -or $address -notmatch '^127\.0\.0\.1:(\d+)$') {
+        throw 'Expected a loopback port mapping.'
+    }
+    $port = $Matches[1]
+    docker exec $fixture cat /run/oxidex/password | & .\target\debug\examples\postgres_driver.exe $port
+    if ($LASTEXITCODE -ne 0) { throw 'Driver validation failed.' }
+    if (!$SkipTls) {
+        $caPath = [System.IO.Path]::GetTempFileName()
+        try {
+            $encodedCa = docker exec $fixture base64 /run/oxidex/ca.der
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read the public test CA.' }
+            $caBytes = [Convert]::FromBase64String(($encodedCa -join ''))
+            if ($caBytes.Length -eq 0) { throw 'The public test CA is empty.' }
+            [IO.File]::WriteAllBytes($caPath, $caBytes)
+            docker exec $fixture cat /run/oxidex/password | & .\experiments\postgres-tls\target\debug\postgres-tls.exe $port $caPath
+            if ($LASTEXITCODE -ne 0) { throw 'TLS validation failed.' }
+        } finally {
+            Remove-Item -LiteralPath $caPath -Force
+        }
+    }
+} finally {
+    docker rm --force --volumes $fixture | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Failed to remove fixture $fixture." }
+}
