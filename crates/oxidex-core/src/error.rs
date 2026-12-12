@@ -39,6 +39,8 @@ pub enum ConnectionError {
 /// Failures at the logical session boundary. No credentials or driver details.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SessionError {
+    #[error("session manager is shutting down")]
+    ShuttingDown,
     #[error("session connection requires a running Tokio runtime")]
     RuntimeUnavailable,
     #[error("connection limits must be positive")]

@@ -254,12 +254,13 @@ async fn ephemeral_tls_identity_and_trust() {
         }
         let client = async {
             // Pin the test endpoint independently of the identity under test.
-            let result = PostgresConnection::connect_at(
+            let result = ConnectionParts::connect_at(
                 config,
                 Ipv4Addr::LOCALHOST.into(),
                 Instant::now() + DEADLINE,
             )
-            .await;
+            .await
+            .map(PostgresConnection::spawn);
             if valid {
                 result.unwrap().close().await.unwrap();
             } else {
@@ -308,6 +309,11 @@ pub(crate) fn fixture_input() -> (u16, Vec<u8>, zeroize::Zeroizing<String>) {
     (port, ca, password)
 }
 
+// Observe session shutdown independently of the manager under test.
+pub(crate) fn observer_client(connection: &PostgresConnection) -> &Client {
+    connection.client.as_ref().unwrap()
+}
+
 #[tokio::test]
 #[ignore = "run via experiments/postgres-validation.ps1 -Core"]
 async fn postgres_17_fixture() {
@@ -337,14 +343,11 @@ async fn postgres_17_fixture() {
     let wrong = tls("wrong.invalid", password.to_string());
     let result = timeout(
         DEADLINE,
-        PostgresConnection::connect_at(
-            wrong,
-            Ipv4Addr::LOCALHOST.into(),
-            Instant::now() + DEADLINE,
-        ),
+        ConnectionParts::connect_at(wrong, Ipv4Addr::LOCALHOST.into(), Instant::now() + DEADLINE),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .map(PostgresConnection::spawn);
     assert_eq!(result.unwrap_err(), ConnectionError::Tls);
     let plaintext = config("127.0.0.1", password.to_string()).with_tls_policy(TlsPolicy::Disable);
     PostgresConnection::connect(plaintext)

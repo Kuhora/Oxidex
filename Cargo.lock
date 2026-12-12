@@ -342,6 +342,7 @@ name = "oxidex-core"
 version = "0.0.0"
 dependencies = [
  "futures-util",
+ "log",
  "rustls",
  "thiserror",
  "tokio",

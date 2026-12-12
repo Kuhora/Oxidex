@@ -281,7 +281,7 @@ Use a Tokio runtime with I/O and timers enabled. Pass the owned configuration to
 
 The default verifies the chain and identity against bundled Mozilla roots. For a private deployment, obtain the CA through a trusted channel and pass its DER bytes to `config.with_private_ca_der(&der)?` before connecting. This replaces the trust set for this attempt only. Do not combine it with `Disable`. See the [trust and provider decisions](architecture.md#postgresql-connectivity-and-tls-12).
 
-Run the [locked checks](#continuous-integration) first. The default suite uses loopback listeners and requires no database. Three tests are opt-in, including the [session fixture](#postgresql-session-management-13). For a TLS wire test with an ephemeral self-signed endpoint, use OpenSSL 3 on PATH. If needed, prepend Git for Windows' OpenSSL directory in the current shell.
+Run the [locked checks](#continuous-integration) first. The default suite uses loopback listeners and requires no database. Four tests are opt-in, including the [lifecycle fixture](#lifecycle-and-integration-audit-14). For a TLS wire test with an ephemeral self-signed endpoint, use OpenSSL 3 on PATH. If needed, prepend Git for Windows' OpenSSL directory in the current shell.
 
 ```powershell
 $env:Path = "C:\Program Files\Git\usr\bin;$env:Path"
@@ -314,31 +314,69 @@ Share one `SessionManager` across editors. Use `SessionManager::default()` for f
 ```rust
 let sessions = SessionManager::default();
 let profile = ProfileId::new();
-let id = sessions.create_session(profile);
+let id = sessions.create_session(profile)?;
 assert_eq!(sessions.state(id), SessionState::Disconnected);
 
 // Obtain the password only when the editor first needs the database.
 let config = PostgresConfig::new(host, database, username, password)?;
 sessions.connect(id, config).await?;
 sessions.close(id).await?;
+
+// At application exit, before stopping Tokio.
+sessions.shutdown().await?;
 ```
 
 Use a live Tokio runtime with networking and timers enabled. Registration performs no network I/O. Each explicit connection request consumes its settings, including rejected requests. Supply a fresh configuration if the user chooses to reconnect after a failure. No automatic reconnect occurs. After abandoning an open, cleanup can still be in progress. Await `close` to retire that session permanently. See the [state transitions](architecture.md#postgresql-session-management-13).
 
-Run the local tests from the repository root. Then use Docker Desktop with Linux containers and a PowerShell session that permits local scripts for the two live tests.
+Run the local tests from the repository root. Then use Docker Desktop with Linux containers and a PowerShell session that permits local scripts for the live tests.
 
 ```powershell
 cargo test --locked -p oxidex-core --lib session::tests::
 .\experiments\postgres-validation.ps1 -Core
 ```
 
-The runner checks both test names before provisioning a new fixture. Expect `connection::tests::postgres_17_fixture` and `session::tests::postgres_17_sessions` to pass separately. The latter opens two TLS sessions, compares backend PIDs, changes only the first session's `application_name`, and verifies the second session's original PID and setting after closing the first. An observer uses the released slot to check that both original PIDs disappear from `pg_stat_activity`. All SQL is fixed test input. No tables or persistent settings are changed.
+The runner checks the test names before provisioning a new fixture. Expect `connection::tests::postgres_17_fixture` and `session::tests::postgres_17_sessions` to pass separately. The latter opens two TLS sessions, compares backend PIDs, changes only the first session's `application_name`, and verifies the second session's original PID and setting after closing the first. An observer uses the released slot to check that both original PIDs disappear from `pg_stat_activity`. The [1.4 audit](#lifecycle-and-integration-audit-14) adds a third test.
 
 ### 1.3 verification record
 
 On Windows the agent passed locked fetch and build, formatting, Clippy with warnings denied and the standard tests using the normal Cargo cache. The workspace passed 24 tests and skipped three opt-in tests. The independent TLS package passed its checks with zero tests. The separate OpenSSL TLS test passed. The eight local session tests passed in 30 consecutive runs, including simultaneous admissions on four runtime threads, failed authentication, driver loss, cancellation on either side of authentication and close during startup.
 
-PowerShell parsing and discovery of both PostgreSQL test names passed. Docker API access was denied and local script execution was restricted. The updated live run and GitHub CI remain pending.
+PowerShell parsing and discovery of both PostgreSQL test names passed. Docker API access was denied and local script execution was restricted for the agent.
+
+The developer subsequently reported 24 standard tests passing on Windows and successful runs of `postgres_17_fixture` and `postgres_17_sessions`. The run confirmed independent PostgreSQL backends, isolation of session settings, capacity reuse, backend release and fixture cleanup. This evidence predates the 1.4 changes.
+
+## Lifecycle and integration audit (1.4)
+
+Use a single manager for all editors. Registration now returns a `Result`. On application exit, stop initiating work, release operation guards and await `sessions.shutdown()` while the Tokio runtime is running. Once shutdown starts, both registration and connection requests return `SessionError::ShuttingDown`. The manager cannot be restarted. A cancelled waiter can call shutdown again. See the [ownership and timeout rules](architecture.md#lifecycle-and-integration-audit-14).
+
+Run the [locked checks](#continuous-integration) in both packages. The following focused commands run from the repository root.
+
+```powershell
+cargo test --locked -p oxidex-core --lib a01_
+cargo test --locked -p oxidex-core --lib session::tests::
+cargo test --locked -p oxidex-core --test privacy
+.\experiments\postgres-validation.ps1 -Core
+```
+
+The last command requires Docker Desktop and permission to run local PowerShell scripts. Expect the two previous tests and `session::tests::postgres_17_lifecycle` to pass in the temporary container. The new test uses a separate observer outside the manager's limits. It checks the following conditions with fixed SQL.
+
+- Both managed sessions negotiate TLS according to [pg_stat_ssl](https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-SSL-VIEW). A third admission exceeds the two-slot test limit.
+- A temporary effective role selected with [SET LOCAL ROLE](https://www.postgresql.org/docs/17/sql-set-role.html) can read the fixture table and receives SQLSTATE `42501` on insert. Rolling back removes the role and grants. This checks authorization under a restricted role, without a separate restricted login.
+- The writer sees its uncommitted insert. The reader does not. After writer close and backend removal, the observer still sees an empty table.
+- The freed slot supports a replacement. The observer terminates only that labelled backend, verifies disconnection and checks the remaining client count after 200 ms. The test then reconnects explicitly and confirms the other session still has its original PID.
+- Shutdown retires both managed sessions. The observer waits for their PIDs to disappear. Container removal discards the fixture table and generated credentials.
+
+### 1.4 verification record
+
+Before the fix, two local regression tests reproduced A01 against the 1.3 implementation. Dropping a reserved worker left `Connecting`. Dropping a runtime with a live connection left `Connected` after the peer had observed EOF. Both tests passed after the fix. Additional tests cover explicit task abortion, shutdown during startup and after authentication, cancelled waiters, concurrent close, runtime loss and a retained exclusive guard.
+
+During review, a retained operation after runtime loss still reported Connected even though the socket had closed. Its regression test now observes Closing, checks that capacity remains occupied and verifies a transition to Disconnected when the guard drops.
+
+The agent passed locked fetch, build, formatting, Clippy with warnings denied and standard tests on Windows. The workspace passed 33 tests with four opt-in tests skipped. The independent TLS package has zero tests. The OpenSSL test passed separately. Fifteen session tests passed in 30 consecutive runs. The test that deliberately holds a guard beyond the drain deadline ran in the standard suite and was excluded from the repetition loop.
+
+The isolated privacy test enabled TRACE, observed driver logging and detected no synthetic marker in formatted log messages during a loopback password challenge and server notice. This test does not exercise SQL logging or production diagnostics.
+
+The sandbox denied Docker API access and the local execution policy was restricted. The new PostgreSQL 17 lifecycle run and corresponding GitHub CI remain pending.
 
 ## Verification record
 

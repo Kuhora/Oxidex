@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
+use tokio::time::timeout;
 use tokio_postgres::Client;
 
-use crate::{ConnectionError, PostgresConfig, PostgresConnection, SessionError};
+use crate::connection::ConnectionParts;
+use crate::{ConnectionError, PostgresConfig, SessionError};
 
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -42,47 +45,99 @@ pub enum SessionState {
     Closed,
 }
 
-type Registry = Mutex<HashMap<SessionId, Session>>;
-type ClientSlot = Arc<AsyncMutex<Option<Client>>>;
 type Shutdown = Result<(), ConnectionError>;
+type Completion = watch::Receiver<Option<Shutdown>>;
 type Ready = oneshot::Sender<Result<oneshot::Sender<()>, SessionError>>;
+
+const DRAIN: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Registry {
+    sessions: HashMap<SessionId, Session>,
+    // Frozen on the first shutdown poll. All waiters see the same outcomes.
+    shutdown: Option<Vec<Completion>>,
+}
 
 struct Session {
     profile: ProfileId,
     state: SessionState,
-    client: ClientSlot,
-    // Presence reserves one global slot and one slot for this profile.
     active: Option<Active>,
 }
 
 struct Active {
     stop: Option<oneshot::Sender<()>>,
-    done: watch::Receiver<Option<Shutdown>>,
+    done: Completion,
+    slot: Weak<AsyncMutex<Slot>>,
 }
 
 impl Session {
-    // Opening and future operations share this exclusive, non-queuing gate.
-    fn try_operation(&self) -> Result<OwnedMutexGuard<Option<Client>>, SessionError> {
-        match self.state {
-            SessionState::Closing | SessionState::Closed => return Err(SessionError::Closed),
-            SessionState::Connecting => return Err(SessionError::Busy),
-            SessionState::Disconnected | SessionState::Connected => {}
+    fn observed_state(&self) -> SessionState {
+        // A retained operation can outlive the worker and its socket. Keep
+        // counting that slot, but never present it as a usable connection.
+        if self
+            .active
+            .as_ref()
+            .and_then(|a| a.stop.as_ref())
+            .is_some_and(oneshot::Sender::is_closed)
+        {
+            SessionState::Closing
+        } else {
+            self.state
         }
-        let slot = self
-            .client
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| SessionError::Busy)?;
-        if self.state == SessionState::Connected && slot.as_ref().is_none_or(Client::is_closed) {
-            return Err(ConnectionError::Transport.into());
+    }
+
+    fn stop(&mut self) -> Option<Completion> {
+        let active = self.active.as_mut()?;
+        self.state = SessionState::Closing;
+        if let Some(stop) = active.stop.take() {
+            let _ = stop.send(());
         }
-        Ok(slot)
+        Some(active.done.clone())
+    }
+
+    fn check_admission(&self) -> Result<(), SessionError> {
+        match self.observed_state() {
+            SessionState::Closing | SessionState::Closed => Err(SessionError::Closed),
+            SessionState::Connecting => Err(SessionError::Busy),
+            SessionState::Disconnected | SessionState::Connected => Ok(()),
+        }
     }
 }
 
-/// One registry per application. Idle registrations hold no credentials or sockets.
+// Fields drop in declaration order. An exclusive guard keeps both alive even
+// when Tokio discards its worker. The registry holds only a weak slot reference.
+struct Slot {
+    client: Option<Client>,
+    reservation: Reservation,
+}
+
+struct Reservation {
+    registry: Weak<Mutex<Registry>>,
+    id: SessionId,
+    finished: watch::Sender<Option<Shutdown>>,
+    result: Shutdown,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut registry = registry.lock().unwrap();
+            if let Some(session) = registry.sessions.get_mut(&self.id) {
+                if session.state == SessionState::Closing {
+                    registry.sessions.remove(&self.id);
+                } else {
+                    session.active = None;
+                    session.state = SessionState::Disconnected;
+                }
+            }
+            self.finished.send_replace(Some(self.result));
+        }
+    }
+}
+
+/// Share one registry across the application. Idle registrations hold no credentials or sockets.
 pub struct SessionManager {
-    sessions: Arc<Registry>,
+    registry: Arc<Mutex<Registry>>,
     per_profile: usize,
     global: usize,
 }
@@ -90,7 +145,7 @@ pub struct SessionManager {
 impl Default for SessionManager {
     fn default() -> Self {
         Self {
-            sessions: Arc::default(),
+            registry: Arc::default(),
             per_profile: 5,
             global: 20,
         }
@@ -103,33 +158,38 @@ impl SessionManager {
             return Err(SessionError::InvalidLimits);
         }
         Ok(Self {
-            sessions: Arc::default(),
+            registry: Arc::default(),
             per_profile,
             global,
         })
     }
 
-    pub fn create_session(&self, profile: ProfileId) -> SessionId {
+    /// Register without opening a socket. Shutdown permanently closes admission.
+    pub fn create_session(&self, profile: ProfileId) -> Result<SessionId, SessionError> {
+        let mut registry = self.registry.lock().unwrap();
+        if registry.shutdown.is_some() {
+            return Err(SessionError::ShuttingDown);
+        }
         let id = SessionId(next_id());
-        self.sessions.lock().unwrap().insert(
+        registry.sessions.insert(
             id,
             Session {
                 profile,
                 state: SessionState::Disconnected,
-                client: Arc::default(),
                 active: None,
             },
         );
-        id
+        Ok(id)
     }
 
-    /// Closed entries are removed. IDs absent from this registry are closed here.
+    /// IDs absent from this registry are closed here.
     pub fn state(&self, id: SessionId) -> SessionState {
-        self.sessions
+        self.registry
             .lock()
             .unwrap()
+            .sessions
             .get(&id)
-            .map_or(SessionState::Closed, |session| session.state)
+            .map_or(SessionState::Closed, Session::observed_state)
     }
 
     /// Supply fresh settings only on explicit demand. No retries or credential cache.
@@ -140,12 +200,12 @@ impl SessionManager {
         let worker = self.reserve(id)?;
         runtime.spawn(worker.run(config, ready));
 
-        // The worker owns cleanup. Dropping this future also drops the acknowledgement,
-        // even if authentication won the race and its reply is still in the channel.
+        // A caller dropped after authentication also drops the acknowledgement.
         let accept = result.await.map_err(|_| ConnectionError::Shutdown)??;
-        let mut sessions = self.sessions.lock().unwrap();
-        let session = sessions.get_mut(&id).ok_or(SessionError::Closed)?;
-        if session.state == SessionState::Closing {
+        let _slot = self.operation(id, SessionState::Connecting)?;
+        let mut registry = self.registry.lock().unwrap();
+        let session = registry.sessions.get_mut(&id).ok_or(SessionError::Closed)?;
+        if session.observed_state() != SessionState::Connecting {
             return Err(SessionError::Closed);
         }
         accept.send(()).map_err(|_| ConnectionError::Transport)?;
@@ -153,10 +213,47 @@ impl SessionManager {
         Ok(())
     }
 
+    // Take a strong reference only outside the registry lock. The final slot
+    // owner must be able to lock the registry in Reservation::drop.
+    fn operation(
+        &self,
+        id: SessionId,
+        expected: SessionState,
+    ) -> Result<OwnedMutexGuard<Slot>, SessionError> {
+        let weak = {
+            let registry = self.registry.lock().unwrap();
+            let session = registry.sessions.get(&id).ok_or(SessionError::Closed)?;
+            if session.observed_state() != expected {
+                session.check_admission()?;
+                return Err(SessionError::Closed);
+            }
+            session
+                .active
+                .as_ref()
+                .ok_or(SessionError::Closed)?
+                .slot
+                .clone()
+        };
+        let slot = weak.upgrade().ok_or(SessionError::Closed)?;
+        let guard = slot.try_lock_owned().map_err(|_| SessionError::Busy)?;
+        // Close may have won between looking up the slot and taking the guard.
+        if self.state(id) != expected {
+            return Err(SessionError::Closed);
+        }
+        if guard.client.as_ref().is_none_or(Client::is_closed) {
+            return Err(ConnectionError::Transport.into());
+        }
+        Ok(guard)
+    }
+
     fn reserve(&self, id: SessionId) -> Result<Worker, SessionError> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
+        if registry.shutdown.is_some() {
+            return Err(SessionError::ShuttingDown);
+        }
+        let sessions = &mut registry.sessions;
         let session = sessions.get(&id).ok_or(SessionError::Closed)?;
-        let slot = session.try_operation()?;
+        session.check_admission()?;
         if session.state == SessionState::Connected {
             return Err(SessionError::AlreadyConnected);
         }
@@ -174,54 +271,92 @@ impl SessionManager {
         }
         let (stop, stopped) = oneshot::channel();
         let (finished, done) = watch::channel(None);
+        let slot = Arc::new(AsyncMutex::new(Slot {
+            client: None,
+            reservation: Reservation {
+                registry: Arc::downgrade(&self.registry),
+                id,
+                finished,
+                result: Err(ConnectionError::Shutdown),
+            },
+        }));
         let session = sessions.get_mut(&id).unwrap();
         session.state = SessionState::Connecting;
         session.active = Some(Active {
             stop: Some(stop),
             done,
+            slot: Arc::downgrade(&slot),
         });
         Ok(Worker {
-            sessions: Arc::downgrade(&self.sessions),
-            id,
-            slot,
+            slot: slot.try_lock_owned().expect("new slot"),
             stopped,
-            finished,
         })
     }
 
-    /// Idempotent. Once signalled, shutdown continues if the caller stops waiting.
+    /// Once signalled, shutdown continues if the caller stops waiting.
     pub async fn close(&self, id: SessionId) -> Result<(), SessionError> {
-        let mut done = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let Some(session) = sessions.get_mut(&id) else {
+        let done = {
+            let mut registry = self.registry.lock().unwrap();
+            let Some(session) = registry.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            let Some(active) = &mut session.active else {
-                sessions.remove(&id);
+            let Some(done) = session.stop() else {
+                registry.sessions.remove(&id);
                 return Ok(());
             };
-            session.state = SessionState::Closing;
-            if let Some(stop) = active.stop.take() {
-                let _ = stop.send(());
-            }
-            active.done.clone()
+            done
         };
-        let result = *done
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| ConnectionError::Shutdown)?;
-        result.unwrap().map_err(SessionError::from)
+        wait_for_cleanup(vec![done]).await
+    }
+
+    /// Permanently stop admission and drain all sessions before stopping Tokio.
+    pub async fn shutdown(&self) -> Result<(), SessionError> {
+        let completions = {
+            let mut registry = self.registry.lock().unwrap();
+            if let Some(done) = &registry.shutdown {
+                done.clone()
+            } else {
+                let mut done = Vec::new();
+                registry.sessions.retain(|_, session| {
+                    if let Some(completion) = session.stop() {
+                        done.push(completion);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                registry.shutdown = Some(done.clone());
+                done
+            }
+        };
+        wait_for_cleanup(completions).await
     }
 }
 
-// One owner per reservation, independent of the lifetime of either caller.
-// A weak registry reference lets dropping the manager close all stop channels.
+async fn wait_for_cleanup(completions: Vec<Completion>) -> Result<(), SessionError> {
+    if completions.is_empty() {
+        return Ok(());
+    }
+    // All stop signals have already been sent. One deadline covers every waiter.
+    timeout(DRAIN + Duration::from_secs(1), async {
+        let mut failed = false;
+        for mut done in completions {
+            let result = done.wait_for(Option::is_some).await;
+            failed |= !matches!(result.as_deref(), Ok(Some(Ok(()))));
+        }
+        if failed {
+            Err(ConnectionError::Shutdown.into())
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|_| ConnectionError::Shutdown)?
+}
+
 struct Worker {
-    sessions: Weak<Registry>,
-    id: SessionId,
-    slot: OwnedMutexGuard<Option<Client>>,
+    slot: OwnedMutexGuard<Slot>,
     stopped: oneshot::Receiver<()>,
-    finished: watch::Sender<Option<Shutdown>>,
 }
 
 impl Worker {
@@ -230,54 +365,55 @@ impl Worker {
             biased;
             _ = &mut self.stopped => Err(SessionError::Closed),
             _ = ready.closed() => Err(SessionError::Closed),
-            result = PostgresConnection::connect(config) => result.map_err(SessionError::from),
+            result = ConnectionParts::connect(config) => result.map_err(SessionError::from),
         };
-        let mut driver = match attempt {
-            Ok(driver) => driver,
+        let parts = match attempt {
+            Ok(parts) => parts,
             Err(error) => {
+                self.slot.reservation.result = Ok(());
                 drop(self.slot);
-                finish(&self.sessions, self.id);
-                self.finished.send_replace(Some(Ok(())));
                 let _ = ready.send(Err(error));
                 return;
             }
         };
-        *self.slot = Some(driver.take_client());
-        let client = OwnedMutexGuard::mutex(&self.slot).clone();
+        self.slot.client = Some(parts.client);
+        let slot = OwnedMutexGuard::mutex(&self.slot).clone();
         drop(self.slot);
         let (accept, accepted) = oneshot::channel();
         let _ = ready.send(Ok(accept));
 
-        // Acknowledgement disables the cancellation branch for the rest of
-        // the connection lifetime. Only the owner ever joins the driver.
-        let exited = tokio::select! {
-            _ = &mut self.stopped => None,
-            Err(_) = accepted => None,
-            result = driver.wait_for_exit() => Some(result),
-        };
-        // Wait for any exclusive operation before relinquishing the final client.
-        client.lock().await.take();
-        let result = match exited {
-            Some(result) => result,
-            None => driver.close().await,
-        };
-        finish(&self.sessions, self.id);
-        self.finished.send_replace(Some(result));
+        // The borrowed slot outlives the driver, including cancellation mid-poll.
+        let result = drive(&slot, parts.io, self.stopped, accepted).await;
+        if let Ok(mut guard) = slot.try_lock() {
+            guard.reservation.result = result;
+        }
     }
 }
 
-fn finish(sessions: &Weak<Registry>, id: SessionId) {
-    if let Some(sessions) = sessions.upgrade() {
-        let mut sessions = sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(&id) {
-            if session.state == SessionState::Closing {
-                sessions.remove(&id);
-            } else {
-                session.active = None;
-                session.state = SessionState::Disconnected;
-            }
-        }
+async fn drive(
+    slot: &AsyncMutex<Slot>,
+    io: impl Future<Output = Shutdown>,
+    stopped: oneshot::Receiver<()>,
+    accepted: oneshot::Receiver<()>,
+) -> Shutdown {
+    tokio::pin!(io);
+    tokio::select! {
+        _ = stopped => {},
+        Err(_) = accepted => {},
+        result = &mut io => return result,
     }
+    // Keep driving I/O while an outstanding operation is releasing its guard.
+    // If it stalls, dropping the driver closes the socket. The guard still
+    // owns the client and reservation until its own destruction.
+    timeout(DRAIN, async {
+        tokio::select! {
+            mut guard = slot.lock() => { drop(guard.client.take()); },
+            result = &mut io => return result,
+        }
+        io.await
+    })
+    .await
+    .map_err(|_| ConnectionError::Shutdown)?
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::future::poll_fn;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -14,6 +15,12 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::{ConnectionError, PostgresConfig, TlsPolicy};
 
+/// Managed sessions poll the I/O future directly so it cannot outlive the owner.
+pub(crate) struct ConnectionParts {
+    pub(crate) client: Client,
+    pub(crate) io: Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>>,
+}
+
 /// Owns one authenticated client and its I/O task. Prefer explicit shutdown.
 #[must_use = "dropping the connection aborts its I/O task"]
 pub struct PostgresConnection {
@@ -21,9 +28,8 @@ pub struct PostgresConnection {
     task: JoinHandle<Result<(), ConnectionError>>,
 }
 
-impl PostgresConnection {
-    /// Attempt one address under one deadline on a Tokio runtime with I/O and time enabled.
-    pub async fn connect(config: PostgresConfig) -> Result<Self, ConnectionError> {
+impl ConnectionParts {
+    pub(crate) async fn connect(config: PostgresConfig) -> Result<Self, ConnectionError> {
         let deadline = Instant::now()
             .checked_add(config.connect_timeout())
             .ok_or(ConnectionError::Timeout)?;
@@ -58,6 +64,7 @@ impl PostgresConnection {
         if let Some(password) = config.expose_password() {
             driver.password(password);
         }
+        let missing_password = driver.get_password().is_none();
         // Config::password copied the bytes. Release our copy before the first await.
         drop(config);
         match policy {
@@ -67,7 +74,7 @@ impl PostgresConnection {
                     .ssl_mode(SslMode::Require)
                     .connect(tls)
                     .await
-                    .map_err(classify)?;
+                    .map_err(|error| classify(error, missing_password))?;
                 Self::start(client, io, deadline)
             }
             TlsPolicy::Disable => {
@@ -78,7 +85,7 @@ impl PostgresConnection {
                     .ssl_mode(SslMode::Disable)
                     .connect(NoTls)
                     .await
-                    .map_err(classify)?;
+                    .map_err(|error| classify(error, missing_password))?;
                 Self::start(client, io, deadline)
             }
         }
@@ -92,33 +99,32 @@ impl PostgresConnection {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        // A synchronous startup poll can overrun the deadline. Reject before
-        // spawning so a timed-out attempt never leaves an unjoined I/O task.
+        // A synchronous startup poll can overrun the deadline.
         if Instant::now() >= deadline {
             return Err(ConnectionError::Timeout);
         }
-        let task = tokio::spawn(async move {
+        let io = Box::pin(async move {
             // The driver's Future implementation logs server notices verbatim.
             while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
-                message.map_err(classify)?;
+                message.map_err(|error| classify(error, false))?;
             }
             Ok(())
         });
-        Ok(Self {
-            client: Some(client),
-            task,
-        })
+        Ok(Self { client, io })
+    }
+}
+
+impl PostgresConnection {
+    /// Attempt one address under one deadline on a Tokio runtime with I/O and time enabled.
+    pub async fn connect(config: PostgresConfig) -> Result<Self, ConnectionError> {
+        ConnectionParts::connect(config).await.map(Self::spawn)
     }
 
-    pub(crate) fn take_client(&mut self) -> Client {
-        self.client.take().expect("client transferred only once")
-    }
-
-    /// A completed join must never be polled a second time.
-    pub(crate) async fn wait_for_exit(&mut self) -> Result<(), ConnectionError> {
-        (&mut self.task)
-            .await
-            .map_err(|_| ConnectionError::Shutdown)?
+    fn spawn(parts: ConnectionParts) -> Self {
+        Self {
+            client: Some(parts.client),
+            task: tokio::spawn(parts.io),
+        }
     }
 
     /// Release the client and join its task, aborting it if graceful shutdown stalls.
@@ -168,7 +174,7 @@ fn tls_connector(roots: Option<RootCertStore>) -> Result<MakeRustlsConnect, Conn
     Ok(MakeRustlsConnect::new(tls))
 }
 
-fn classify(error: tokio_postgres::Error) -> ConnectionError {
+fn classify(error: tokio_postgres::Error, missing_password: bool) -> ConnectionError {
     if let Some(code) = error.code() {
         return if code.code().starts_with("28") {
             ConnectionError::Authentication
@@ -198,7 +204,8 @@ fn classify(error: tokio_postgres::Error) -> ConnectionError {
     // unsupported auth and a missing password during startup. Never forward the cause.
     match error.to_string().as_str() {
         "error performing TLS handshake" => ConnectionError::Tls,
-        "authentication error" | "invalid configuration" => ConnectionError::Authentication,
+        "authentication error" => ConnectionError::Authentication,
+        "invalid configuration" if missing_password => ConnectionError::Authentication,
         _ => ConnectionError::Connection,
     }
 }

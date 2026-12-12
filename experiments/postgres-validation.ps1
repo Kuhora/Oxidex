@@ -12,7 +12,11 @@ if ($Core) {
             }
         }
     if ($LASTEXITCODE -ne 0 -or !$testBinary) { throw 'Core test build failed.' }
-    $testNames = 'connection::tests::postgres_17_fixture', 'session::tests::postgres_17_sessions'
+    $testNames = @(
+        'connection::tests::postgres_17_fixture'
+        'session::tests::postgres_17_sessions'
+        'session::tests::postgres_17_lifecycle'
+    )
     $tests = & $testBinary --list --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Core test discovery failed.' }
     foreach ($testName in $testNames) {
