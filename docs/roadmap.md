@@ -49,7 +49,7 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 | Item | Scope | Recorded progress |
 | --- | --- | --- |
 | 2.1 | Execution contracts and protocol strategy | PostgreSQL request, value, limit and event contracts implemented. The developer reported 37 standard tests passing. |
-| 2.2 | SQL execution and PostgreSQL value decoding | Implemented managed Statement and Script execution, binary decoding, parameter binding, driver log filtering and retirement on abandonment. The agent passed 46 standard tests. [PostgreSQL 17 integration](development.md#22-verification-record) and CI remain pending. |
-| 2.3 | Streaming, backpressure and result limits | Planned |
-| 2.4 | Cancellation, timeout and transaction state | Planned |
-| 2.5 | Integrated audit and performance validation | Planned |
+| 2.2 | SQL execution and PostgreSQL value decoding | Developer-approved on Windows with 46 standard tests and all four PostgreSQL 17 fixtures. The agent passed ephemeral TLS separately. The disposable container was removed and the existing environment preserved. See the [2.2 record](development.md#22-verification-record). |
+| 2.3 | Streaming, backpressure and result limits | Developer-approved on Windows with 59 standard tests and five PostgreSQL 17 checks covering connectivity, sessions, lifecycle, execution and streaming. The developer removed the fixture and preserved the existing environment. The agent passed ephemeral TLS separately. See the [2.3 record](development.md#23-verification-record). |
+| 2.4 | Cancellation, timeout and transaction state | Implemented ID-scoped cancellation, a single deadline, uncertain outcomes and independent delivery and session evidence (A07, A08, A13, A15). Transaction status remains Unknown with this driver. The agent passed 71 standard and two ephemeral TLS tests. [Six-test PostgreSQL 17 integration and CI are pending](development.md#24-verification-record). |
+| 2.5 | Integrated audit and performance validation | Planned. Retain A09, A10, A12 and A14 for review. |

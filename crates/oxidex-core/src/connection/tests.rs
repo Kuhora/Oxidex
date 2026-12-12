@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 const SECRET: &str = " test-only-e\u{301}🔑 ";
 const DEADLINE: Duration = Duration::from_secs(5);
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
-const READY: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+const READY: &[u8] = b"R\0\0\0\x08\0\0\0\0S\0\0\0\x19client_encoding\0UTF8\0Z\0\0\0\x05I";
 const TERMINATE: &[u8] = b"X\0\0\0\x04";
 
 async fn endpoint() -> (TcpListener, PostgresConfig) {
@@ -27,7 +27,7 @@ fn settings(host: &str, port: u16) -> PostgresConfig {
         .unwrap()
 }
 
-async fn ssl_request(server: &TcpListener) -> TcpStream {
+pub(crate) async fn ssl_request(server: &TcpListener) -> TcpStream {
     let (mut socket, _) = server.accept().await.unwrap();
     let mut bytes = [0; 8];
     socket.read_exact(&mut bytes).await.unwrap();
@@ -201,9 +201,7 @@ async fn sqlstate_and_transport_errors_discard_server_input() {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires OpenSSL 3 on PATH"]
-async fn ephemeral_tls_identity_and_trust() {
+pub(crate) fn ephemeral_server() -> (TlsAcceptor, CertificateDer<'static>) {
     // A fresh self-signed endpoint acts as its own explicit anchor in this wire test.
     let output = Command::new("openssl")
         .args([
@@ -239,6 +237,13 @@ async fn ephemeral_tls_identity_and_trust() {
         .with_single_cert(vec![cert.clone()], key)
         .unwrap();
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(tls));
+    (acceptor, cert)
+}
+
+#[tokio::test]
+#[ignore = "requires OpenSSL 3 on PATH"]
+async fn ephemeral_tls_identity_and_trust() {
+    let (acceptor, cert) = ephemeral_server();
     for (host, trust, valid) in [
         ("127.0.0.1", true, true),
         ("[::1]", true, true),

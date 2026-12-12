@@ -3,7 +3,9 @@ use std::{error::Error, ops::Range};
 use bytes::{BufMut, BytesMut};
 use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 
-use super::{ArrayDimension, ArrayValue, DecodeIssue, ExecutionError, Temporal, Value, numeric};
+use super::{
+    ArrayDimension, ArrayValue, DecodeIssue, ExecutionError, Temporal, TextFormat, Value, numeric,
+};
 
 // Finite PostgreSQL 17 ranges, excluding the two infinity sentinels.
 const DAYS: Range<i32> = -2_451_545..2_145_031_949;
@@ -154,11 +156,24 @@ fn fixed<const N: usize>(raw: &[u8]) -> Result<[u8; N], Fault> {
     raw.try_into().map_err(|_| INVALID)
 }
 
-fn text(raw: &[u8]) -> Result<String, Fault> {
+pub(super) fn text(raw: &[u8], format: TextFormat) -> Result<Value, Fault> {
     if raw.contains(&0) {
         return Err(INVALID);
     }
-    Ok(std::str::from_utf8(raw).map_err(|_| INVALID)?.to_owned())
+    let utf8 = std::str::from_utf8(raw).map_err(|_| INVALID)?;
+    if !raw.is_ascii() {
+        return Ok(Value::UnverifiedText {
+            format,
+            bytes: raw.to_vec(),
+        });
+    }
+    let value = utf8.to_owned();
+    Ok(match format {
+        TextFormat::Text => Value::Text(value),
+        TextFormat::Script => Value::ScriptField(value),
+        TextFormat::Json => Value::Json(value),
+        TextFormat::Jsonb => Value::Jsonb(value),
+    })
 }
 
 pub(super) fn decode(ty: &Type, raw: &[u8], remaining: &mut usize) -> Result<Value, Fault> {
@@ -168,7 +183,7 @@ pub(super) fn decode(ty: &Type, raw: &[u8], remaining: &mut usize) -> Result<Val
     if *ty == Type::NUMERIC {
         let number = numeric::decode(raw).map_err(Fault::Invalid)?;
         charge(remaining, number.len())?;
-        return Ok(Value::Numeric(number));
+        return Ok(Value::Numeric(number.into_boxed_str().into_string()));
     }
     charge(remaining, raw.len())?;
     Ok(match *ty {
@@ -182,12 +197,12 @@ pub(super) fn decode(ty: &Type, raw: &[u8], remaining: &mut usize) -> Result<Val
         Type::INT8 => Value::BigInt(i64::from_be_bytes(fixed(raw)?)),
         Type::FLOAT4 => Value::Float32Bits(u32::from_be_bytes(fixed(raw)?)),
         Type::FLOAT8 => Value::Float64Bits(u64::from_be_bytes(fixed(raw)?)),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Value::Text(text(raw)?),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => text(raw, TextFormat::Text)?,
         Type::UUID => Value::Uuid(fixed(raw)?),
         Type::BYTEA => Value::Bytea(raw.to_vec()),
-        Type::JSON => Value::Json(text(raw)?),
+        Type::JSON => text(raw, TextFormat::Json)?,
         Type::JSONB => match raw {
-            [1, payload @ ..] => Value::Jsonb(text(payload)?),
+            [1, payload @ ..] => text(payload, TextFormat::Jsonb)?,
             _ => return Err(Fault::Invalid(DecodeIssue::UnsupportedFormat)),
         },
         Type::DATE => Value::Date(match i32::from_be_bytes(fixed(raw)?) {
@@ -231,7 +246,8 @@ fn decode_array(element: &Type, mut raw: &[u8], remaining: &mut usize) -> Result
     {
         return Err(INVALID);
     }
-    let mut dimensions = Vec::new();
+    charge(remaining, ndim as usize * size_of::<ArrayDimension>())?;
+    let mut dimensions = Vec::with_capacity(ndim as usize);
     let mut count = usize::from(ndim != 0);
     for _ in 0..ndim {
         let length = read_i32(&mut raw)?;

@@ -11,7 +11,8 @@ use tokio::task::{JoinSet, yield_now};
 use tokio::time::{sleep, timeout};
 
 const DEADLINE: Duration = Duration::from_secs(5);
-const READY: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+const READY: &[u8] =
+    b"R\0\0\0\x08\0\0\0\0S\0\0\0\x19client_encoding\0UTF8\0K\0\0\0\x0cpid1key1Z\0\0\0\x05I";
 const SECRET: &str = "private-test-marker";
 
 #[test]

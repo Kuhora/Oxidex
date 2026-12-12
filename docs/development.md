@@ -400,8 +400,8 @@ The tests cover limit boundaries, batch and array shapes, exact value storage, r
 
 1. At host startup, explicitly call `DriverLogFilter(None).install()?` once to discard all logs, or install `DriverLogFilter(Some(&HOST_LOGGER))` with a static downstream logger. The host controls the maximum log level. Do this before installing any other logger or bridge. Conflicting installation and missing protection fail with `LoggingPolicy`.
 2. Open a managed session and construct an `ExecutionRequest` with its session ID, a caller request ID, SQL mode and options. Use positional parameters such as `$1::bigint` and `Value::BigInt` for a Statement. Script takes complete, trusted SQL and has no placeholders. Never interpolate untrusted input.
-3. Await `manager.execute(request, callback)`. The callback receives each owned event. Return `ControlFlow::Continue(())` promptly. A successful Rust return indicates delivery. Inspect `Terminal` for the SQL outcome, preserve earlier partial results and report truncation. Admission errors have no Started event.
-4. Returning `ControlFlow::Break(())` stops delivery. Dropping the future or abandoning a submitted stream before synchronization retires that session. Await close for cleanup and explicitly open a new session if needed. Never automatically repeat the operation. The options timeout is reserved for 2.4. See [execution and cleanup](architecture.md#sql-execution-and-postgresql-value-decoding-22).
+3. Call `manager.execute(request)?` to obtain the [2.3 stream](#streaming-backpressure-and-result-limits-23). Admission errors produce no events. The producer can submit SQL immediately.
+4. Drain the stream to Terminal. Dropping an unfinished stream retires an unsynchronized session. Await close for cleanup. Never automatically repeat the operation. The query deadline starts at admission and defaults to 60 seconds.
 
 Run the [locked checks](#continuous-integration) plus the following commands at the repository root.
 
@@ -411,13 +411,73 @@ cargo test --locked -p oxidex-core --test privacy
 .\experiments\postgres-validation.ps1 -Core
 ```
 
-The last command requires Docker Desktop with Linux containers and permission to run local scripts. It checks all four test names before creating the isolated PostgreSQL 17 server. The new `session::tests::execution::postgres_17_execution` test uses two TLS sessions, a new table, a temporary function and a restricted role inside a rolled-back transaction. It checks SELECT, DDL, DML, parameter round trips and rejection, empty results, script boundaries, partial failure, SQLSTATE, autocommit and explicit transactions. It also checks exclusivity, independent progress and consumer abandonment. The script removes the disposable container in its cleanup block. Never target the development database.
+The last command requires Docker Desktop with Linux containers and permission to run local scripts. It checks all six test names before creating the isolated PostgreSQL 17 server. The new `session::tests::execution::postgres_17_execution` test uses two TLS sessions, a new table, a temporary function and a restricted role inside a rolled-back transaction. It checks SELECT, DDL, DML, parameter round trips and rejection, empty results, script boundaries, partial failure, SQLSTATE, autocommit and explicit transactions. It also checks exclusivity, independent progress and consumer abandonment. The script removes the disposable container in its cleanup block. Never target the development database.
 
 ### 2.2 verification record
 
 The agent passed locked builds, formatting and Clippy with warnings denied in both packages. The workspace passed 46 standard tests and skipped five opt-in tests. The independent TLS package has zero tests. The agent passed the ephemeral OpenSSL test separately. Four executor loopback tests passed in 20 consecutive runs. They exercise the real driver against controlled protocol responses, including TRACE filtering, partial output, loss before ReadyForQuery, budget resets, guard lifetime and capacity after abandonment.
 
-The agent verified PowerShell syntax and discovery of the four ignored PostgreSQL tests. The sandbox denied Docker API access and the local script execution policy was Restricted. The new PostgreSQL 17 run is pending. Loopback results provide no evidence of real SQL semantics, role permissions or transaction visibility.
+The agent verified PowerShell syntax and test discovery. The developer subsequently approved 2.2 on Windows with 46 standard tests and all four PostgreSQL 17 fixtures for connectivity, sessions, lifecycle and execution. The disposable container was removed and the existing environment preserved. The agent passed the ephemeral TLS test separately.
+
+## Streaming, backpressure and result limits (2.3)
+
+Use the [host logging setup](#sql-execution-and-postgresql-value-decoding-22) and a running Tokio runtime with I/O and time enabled. The receiver owns delivery. Cancelling a single receive leaves it usable. Dropping the stream abandons delivery. An application that pauses longer than five seconds on a full queue can lose subsequent detail. Check OutputOmitted and Truncated even when Terminal reports success.
+
+```rust
+let mut stream = manager.execute(request)?;
+while let Some(event) = stream.recv().await {
+    consume_event(event).await;
+}
+```
+
+The host supplies the asynchronous consumer. Release each batch after use, track the query and command IDs, and treat partial results as incomplete. Keep the client encoding at UTF8. Non-ASCII text arrives as unverified bytes because PostgreSQL can switch encodings temporarily without reporting it. See [budgets, encoding and driver limitations](architecture.md#streaming-backpressure-and-result-limits-23).
+
+Run the [locked checks](#continuous-integration) and the focused commands from the workspace root.
+
+```powershell
+cargo test --locked -p oxidex-core --lib execution::
+cargo test --locked -p oxidex-core --test privacy
+cargo test --locked -p oxidex-core --lib session::tests::execution::streaming::exact_sixteen_mib_and_one_extra_byte -- --exact --nocapture
+.\experiments\postgres-validation.ps1 -Core
+```
+
+The last command adds `session::tests::execution::streaming::postgres_17_streaming` to the four prior tests on a new container. Expect a paused writer to stay exclusive while another session progresses. Verify that INSERT RETURNING displays 1,000 rows while the observer counts exactly 1,001 distinct inserts. Check one oversized field, an insert after 128 displayed commands, a temporary encoding switch, SET NAMES and set_config. Run only against the disposable PostgreSQL 17 fixture.
+
+### 2.3 verification record
+
+The agent passed both locked builds, formatting checks and Clippy with warnings denied. The workspace passed 59 standard tests with six opt-in tests skipped. The TLS package has zero tests. The agent passed the ephemeral TLS test separately and repeated 11 executor loopback tests 20 times, excluding the five-second stall and large-payload cases from the repetition loop. PowerShell parsing and discovery of all five PostgreSQL tests passed. Docker API access was denied and the local PowerShell execution policy was Restricted. The developer subsequently approved 2.3 on Windows with 59 standard tests and all five PostgreSQL 17 checks passing (connectivity, sessions, lifecycle, execution and streaming). The disposable fixture was removed and the existing environment was preserved. The agent's ephemeral TLS run was separate. No 2.3 CI result was supplied.
+
+**Local flow measurement.** The agent ran the focused payload test in three fresh debug test processes on the 2.3 working tree based on `16362e2`, Windows x64 build 26300, AMD64 family 25 model 33, Rust 1.100.1, tokio-postgres 0.7.19. Each process contained the loopback peer, driver and consumer. It delivered 256 identical 65,536-byte fields, then repeated with one additional one-byte row. The consumer waited two milliseconds per batch. Both cases delivered exactly 16,777,216 bytes in nine batches. Only the second case signalled truncation.
+
+| Observation | Range across three runs |
+| --- | --- |
+| Time to first batch across both cases | 10.69–14.50 ms |
+| Time to Terminal per case | 87.92–110.26 ms |
+| Highest sampled process peak working set | 15,310,848–15,458,304 bytes |
+
+For memory sampling, launch the test executable directly with the same exact filter and `--nocapture`. Refresh the Windows process object and read `PeakWorkingSet64` until exit, requesting a two-millisecond polling interval. The observed sample counts were 7, 16 and 16. Sampling can miss the final peak. These local observations include the test peer and exclude a real database, TLS, UI and retained display history. They establish neither a memory ceiling nor end-to-end performance.
+
+## Cancellation, timeout and transaction state (2.4)
+
+Keep the stream alive and retain the admitted QueryId alongside its SessionId. To interrupt that execution, call `manager.cancel(session_id, stream.query_id())`. Requested reports the first origin. NotActive means that pair cannot be targeted. A request can lose the race with completion. Dropping the stream abandons delivery and can close the connection without interrupting server work.
+
+Continue receiving through Terminal, including after CancelRequested. Read `stream.report()` at Terminal. Inspect the SQL outcome, submission phase, cancellation origin and delivery, SQLSTATE, output completeness, transaction state and session disposition independently. Treat Unknown as requiring investigation before any manual retry. Keep earlier rows visibly partial when delivery was incomplete. Never reuse a retired session. Use a fresh explicit connection only after checking the operation's effects. A synchronized server-side timeout without a local wire attempt can leave the session available but the transaction failed. The caller must decide how to recover. See the [protocol rules](architecture.md#cancellation-timeout-and-transaction-state-24).
+
+Run the [standard checks](#continuous-integration) and these focused checks from the repository root. The second command needs OpenSSL 3 on PATH. The last needs a PowerShell policy permitting the repository script and a working Docker Desktop Linux engine.
+
+```powershell
+cargo test --locked -p oxidex-core --lib session::tests::execution::cancellation::
+cargo test --locked -p oxidex-core --lib ephemeral_tls -- --ignored
+.\experiments\postgres-validation.ps1 -Core
+```
+
+The sixth disposable PostgreSQL 17 test, `session::tests::execution::cancellation::postgres_17_cancellation`, uses a separate observer and a target over verified TLS. It exercises explicit transaction boundaries, savepoints, server timeout, 25P02 and recovery via ROLLBACK TO SAVEPOINT. It expects Unknown from the transaction accessor throughout. It waits for PgSleep in pg_stat_activity before user cancellation and checks deadline cancellation on a script with earlier output. Expect original-response 57014, retired backends, preserved observer and capacity for a replacement. Run only with the disposable script.
+
+### 2.4 verification record
+
+The agent passed locked all-target builds, formatting and Clippy with warnings denied for both packages on Windows. The workspace passed 71 standard tests with eight opt-in tests skipped. The independent TLS package has zero tests. Twelve controlled cancellation tests passed. Ten passed in 20 consecutive repetitions, excluding the two full confirmation waits. A closed TCP port exhausted the transport timeout on Windows. A peer that immediately refuses TLS and one that stalls exercise the two transport outcomes separately. Both opt-in ephemeral TLS tests passed, including private trust, encrypted cancellation and no plaintext fallback. These are local protocol tests.
+
+PowerShell syntax and the six test names in the compiled binary were checked. The agent could not access the Docker API and the local execution policy was Restricted. The 2.4 PostgreSQL 17 integration and CI are pending.
 
 ## Verification record
 

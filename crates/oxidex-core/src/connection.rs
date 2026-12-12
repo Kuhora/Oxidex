@@ -2,6 +2,10 @@ use std::error::Error;
 use std::future::poll_fn;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -15,9 +19,29 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::{ConnectionError, PostgresConfig, TlsPolicy};
 
+// In 0.7.19 CancelToken owns the connected IP, port, original hostname
+// and SSL mode. Keep the exact verifier (including any private roots).
+pub(crate) enum CancelTransport {
+    Verified(MakeRustlsConnect),
+    Plaintext,
+}
+
+impl CancelTransport {
+    pub(crate) async fn send(&self, client: &Client) -> Result<(), ()> {
+        let token = client.cancel_token();
+        match self {
+            Self::Verified(tls) => token.cancel_query(tls.clone()).await,
+            Self::Plaintext => token.cancel_query(NoTls).await,
+        }
+        .map_err(|_| ())
+    }
+}
+
 /// Managed sessions poll the I/O future directly so it cannot outlive the owner.
 pub(crate) struct ConnectionParts {
+    pub(crate) encoding_changed: Arc<AtomicBool>,
     pub(crate) client: Client,
+    pub(crate) transport: CancelTransport,
     pub(crate) io: Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>>,
 }
 
@@ -72,10 +96,10 @@ impl ConnectionParts {
                 let tls = tls_connector(roots)?;
                 let (client, io) = driver
                     .ssl_mode(SslMode::Require)
-                    .connect(tls)
+                    .connect(tls.clone())
                     .await
                     .map_err(|error| classify(error, missing_password))?;
-                Self::start(client, io, deadline)
+                Self::start(client, io, deadline, CancelTransport::Verified(tls))
             }
             TlsPolicy::Disable => {
                 if roots.is_some() {
@@ -86,7 +110,7 @@ impl ConnectionParts {
                     .connect(NoTls)
                     .await
                     .map_err(|error| classify(error, missing_password))?;
-                Self::start(client, io, deadline)
+                Self::start(client, io, deadline, CancelTransport::Plaintext)
             }
         }
     }
@@ -95,6 +119,7 @@ impl ConnectionParts {
         client: Client,
         mut connection: Connection<Socket, S>,
         deadline: Instant,
+        transport: CancelTransport,
     ) -> Result<Self, ConnectionError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -103,14 +128,33 @@ impl ConnectionParts {
         if Instant::now() >= deadline {
             return Err(ConnectionError::Timeout);
         }
+        if connection.parameter("client_encoding") != Some("UTF8") {
+            return Err(ConnectionError::Connection);
+        }
+        let encoding_changed = Arc::new(AtomicBool::new(false));
+        let changed = encoding_changed.clone();
         let io = Box::pin(async move {
             // The driver's Future implementation logs server notices verbatim.
-            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            while let Some(message) = poll_fn(|cx| {
+                // ParameterStatus is consumed internally, even on Pending.
+                let result = connection.poll_message(cx);
+                if connection.parameter("client_encoding") != Some("UTF8") {
+                    changed.store(true, Ordering::Release);
+                }
+                result
+            })
+            .await
+            {
                 message.map_err(|error| classify(error, false))?;
             }
             Ok(())
         });
-        Ok(Self { client, io })
+        Ok(Self {
+            client,
+            io,
+            transport,
+            encoding_changed,
+        })
     }
 }
 

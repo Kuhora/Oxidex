@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -7,8 +7,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
 use tokio::time::timeout;
 use tokio_postgres::Client;
 
-use crate::connection::ConnectionParts;
-use crate::execution::{ExecutionError, QueryId};
+use crate::connection::{CancelTransport, ConnectionParts};
+use crate::execution::{CancelStatus, Control, ExecutionError, QueryId, TransactionState};
 use crate::{ConnectionError, PostgresConfig, SessionError};
 
 fn next_id() -> u64 {
@@ -65,8 +65,14 @@ struct Session {
     active: Option<Active>,
 }
 
+struct ActiveQuery {
+    id: QueryId,
+    stop: oneshot::Sender<()>,
+    control: Control,
+}
+
 struct Active {
-    query: Option<QueryId>,
+    query: Option<ActiveQuery>,
     stop: Option<oneshot::Sender<()>>,
     done: Completion,
     slot: Weak<AsyncMutex<Slot>>,
@@ -91,6 +97,9 @@ impl Session {
     fn stop(&mut self) -> Option<Completion> {
         let active = self.active.as_mut()?;
         self.state = SessionState::Closing;
+        if let Some(query) = active.query.take() {
+            let _ = query.stop.send(());
+        }
         if let Some(stop) = active.stop.take() {
             let _ = stop.send(());
         }
@@ -110,6 +119,8 @@ impl Session {
 // when Tokio discards its worker. The registry holds only a weak slot reference.
 struct Slot {
     client: Option<Client>,
+    transport: Option<CancelTransport>,
+    encoding_changed: Arc<AtomicBool>,
     reservation: Reservation,
 }
 
@@ -118,29 +129,64 @@ struct Slot {
 pub(crate) struct ExecutionGuard {
     slot: OwnedMutexGuard<Slot>,
     pub(crate) query: QueryId,
-    pub(crate) synchronized: bool,
+    pub(crate) control: Control,
+    released: bool,
 }
 
 impl ExecutionGuard {
+    pub(crate) fn encoding_changed(&self) -> bool {
+        self.slot.encoding_changed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn client(&self) -> &Client {
         self.slot.client.as_ref().expect("live operation")
     }
 }
 
-impl Drop for ExecutionGuard {
-    fn drop(&mut self) {
+impl ExecutionGuard {
+    pub(crate) async fn send_cancel(&self) -> Result<(), ()> {
+        self.slot
+            .transport
+            .as_ref()
+            .expect("live transport")
+            .send(self.client())
+            .await
+    }
+
+    // Remove the cancellation target before sampling the final report.
+    pub(crate) fn release(&mut self, synchronized: bool) -> bool {
+        self.released = true;
         let reservation = &self.slot.reservation;
         if let Some(registry) = reservation.registry.upgrade() {
             let mut registry = registry.lock().unwrap();
             if let Some(session) = registry.sessions.get_mut(&reservation.id) {
                 if let Some(active) = &mut session.active {
-                    debug_assert_eq!(active.query, Some(self.query));
+                    debug_assert!(
+                        active
+                            .query
+                            .as_ref()
+                            .is_none_or(|query| query.id == self.query)
+                    );
                     active.query = None;
                 }
-                if !self.synchronized {
-                    session.stop();
+                if synchronized
+                    && session.observed_state() == SessionState::Connected
+                    && !self.client().is_closed()
+                    && !self.encoding_changed()
+                {
+                    return true;
                 }
+                session.stop();
             }
+        }
+        false
+    }
+}
+
+impl Drop for ExecutionGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.release(false);
         }
     }
 }
@@ -280,7 +326,31 @@ impl SessionManager {
         Ok(guard)
     }
 
-    pub(crate) fn admit_execution(&self, id: SessionId) -> Result<ExecutionGuard, ExecutionError> {
+    /// Requests are idempotent for the current execution only.
+    pub fn cancel(&self, id: SessionId, query: QueryId) -> CancelStatus {
+        let registry = self.registry.lock().unwrap();
+        let active = registry
+            .sessions
+            .get(&id)
+            .filter(|s| s.observed_state() == SessionState::Connected)
+            .and_then(|s| s.active.as_ref()?.query.as_ref())
+            .filter(|active| active.id == query);
+        match active {
+            Some(active) => CancelStatus::Requested(active.control.request()),
+            None => CancelStatus::NotActive,
+        }
+    }
+
+    /// tokio-postgres 0.7.19 hides the ReadyForQuery status byte.
+    pub fn transaction_state(&self, _id: SessionId) -> TransactionState {
+        TransactionState::Unknown
+    }
+
+    pub(crate) fn admit_execution(
+        &self,
+        id: SessionId,
+        timeout: Duration,
+    ) -> Result<(ExecutionGuard, oneshot::Receiver<()>), ExecutionError> {
         let slot = self
             .operation(id, SessionState::Connected)
             .map_err(|error| match error {
@@ -295,12 +365,22 @@ impl SessionManager {
             .and_then(|s| s.active.as_mut())
             .ok_or(ExecutionError::SessionUnavailable)?;
         let query = QueryId(next_id().try_into().expect("nonzero process ID"));
-        active.query = Some(query);
-        Ok(ExecutionGuard {
-            slot,
-            query,
-            synchronized: false,
-        })
+        let (stop, stopped) = oneshot::channel();
+        let control = Control::new(timeout)?;
+        active.query = Some(ActiveQuery {
+            id: query,
+            stop,
+            control: control.clone(),
+        });
+        Ok((
+            ExecutionGuard {
+                slot,
+                query,
+                control,
+                released: false,
+            },
+            stopped,
+        ))
     }
 
     fn reserve(&self, id: SessionId) -> Result<Worker, SessionError> {
@@ -330,6 +410,8 @@ impl SessionManager {
         let (finished, done) = watch::channel(None);
         let slot = Arc::new(AsyncMutex::new(Slot {
             client: None,
+            transport: None,
+            encoding_changed: Arc::default(),
             reservation: Reservation {
                 registry: Arc::downgrade(&self.registry),
                 id,
@@ -435,6 +517,8 @@ impl Worker {
             }
         };
         self.slot.client = Some(parts.client);
+        self.slot.transport = Some(parts.transport);
+        self.slot.encoding_changed = parts.encoding_changed;
         let slot = OwnedMutexGuard::mutex(&self.slot).clone();
         drop(self.slot);
         let (accept, accepted) = oneshot::channel();

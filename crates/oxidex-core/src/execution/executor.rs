@@ -1,17 +1,19 @@
-use std::{ops::ControlFlow, pin::pin};
-
 use futures_util::TryStreamExt;
+use std::pin::pin;
+use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_postgres::{Client, SimpleQueryMessage, Statement};
 
 use super::codec::{self, Fault, Parameter, Raw};
-use super::*;
-use crate::SessionManager;
+use super::{output::Output, *};
+use crate::{SessionManager, session::ExecutionGuard};
 
-enum Failure {
+pub(super) enum Failure {
     Driver(tokio_postgres::Error),
     InvalidParameters,
     Protocol,
     Stopped,
+    BeforeSubmission(CancelOrigin),
+    Unconfirmed(CancelOrigin),
 }
 
 impl From<tokio_postgres::Error> for Failure {
@@ -20,283 +22,470 @@ impl From<tokio_postgres::Error> for Failure {
     }
 }
 
-type Step = Result<(), Failure>;
+pub(super) type Step = Result<(), Failure>;
+
+struct Finish {
+    report: ExecutionReport,
+    tail: Option<ExecutionEventKind>,
+    omitted: Option<(CommandIndex, Omission)>,
+    encoding_changed: bool,
+    outcome: ExecutionOutcome,
+}
+
+impl Finish {
+    fn interrupted(reason: UnknownReason) -> Self {
+        Self {
+            report: ExecutionReport {
+                submission: Submission::None,
+                cancellation: None,
+                delivery: CancelDelivery::NotAttempted,
+                sqlstate: None,
+                output_complete: false,
+                transaction: TransactionState::Unknown,
+                session: SessionDisposition::Retired,
+            },
+            tail: None,
+            omitted: None,
+            encoding_changed: false,
+            outcome: ExecutionOutcome::Unknown(reason),
+        }
+    }
+}
+
+/// One receiver owns delivery. Dropping it wakes the producer even during driver I/O.
+#[must_use = "dropping the execution stream abandons delivery"]
+pub struct ExecutionStream {
+    query_id: QueryId,
+    request_id: RequestId,
+    started: bool,
+    signals: tokio::sync::watch::Receiver<Option<control::Signal>>,
+    notified: bool,
+    report: Option<ExecutionReport>,
+    events: mpsc::Receiver<ExecutionEventKind>,
+    task: Option<JoinHandle<Finish>>,
+    finish: Option<Finish>,
+}
+
+impl ExecutionStream {
+    pub fn query_id(&self) -> QueryId {
+        self.query_id
+    }
+
+    pub fn report(&self) -> Option<&ExecutionReport> {
+        self.report.as_ref()
+    }
+
+    async fn next_event(&mut self) -> Option<ExecutionEventKind> {
+        tokio::select! {
+            biased;
+            Ok(()) = self.signals.changed(), if !self.notified => {
+                self.notified = true;
+                let signal = self.signals.borrow().expect("single cancellation signal");
+                Some(ExecutionEventKind::CancelRequested(signal.origin))
+            }
+            kind = self.events.recv() => kind,
+        }
+    }
+
+    /// Cancellation-safe. Drain queued events before reading the producer's
+    /// separate completion record. Terminal is delivered exactly once.
+    pub async fn recv(&mut self) -> Option<ExecutionEvent> {
+        let kind = if !self.started {
+            self.started = true;
+            ExecutionEventKind::Started
+        } else if let Some(kind) = self.next_event().await {
+            kind
+        } else {
+            if let Some(task) = &mut self.task {
+                self.finish = Some(task.await.unwrap_or_else(|_| {
+                    let mut lost = Finish::interrupted(UnknownReason::ProtocolLost);
+                    lost.report.submission = Submission::Unknown;
+                    lost.report.delivery = CancelDelivery::Unknown;
+                    lost.report.cancellation = self.signals.borrow().map(|s| s.origin);
+                    lost
+                }));
+                self.task = None;
+            }
+            let finish = self.finish.as_mut()?;
+            if let Some(origin) = finish.report.cancellation.filter(|_| !self.notified) {
+                self.notified = true;
+                ExecutionEventKind::CancelRequested(origin)
+            } else if let Some(event) = finish.tail.take() {
+                event
+            } else if let Some((from, reason)) = finish.omitted.take() {
+                ExecutionEventKind::OutputOmitted { from, reason }
+            } else if std::mem::take(&mut finish.encoding_changed) {
+                ExecutionEventKind::EncodingChanged
+            } else {
+                self.report = Some(finish.report);
+                ExecutionEventKind::Terminal(self.finish.take()?.outcome)
+            }
+        };
+        Some(ExecutionEvent {
+            query_id: self.query_id,
+            request_id: self.request_id,
+            kind,
+        })
+    }
+}
 
 impl SessionManager {
-    /// Run a single attempt on an already connected session. The callback
-    /// must return promptly. Break or dropping the future retires an unfinished
-    /// connection. Admission errors produce no events. Read Terminal for SQL status.
-    pub async fn execute(
-        &self,
-        request: ExecutionRequest,
-        mut consume: impl FnMut(ExecutionEvent) -> ControlFlow<()> + Send,
-    ) -> Result<(), ExecutionError> {
+    /// Admit immediately or return a sanitized error. The producer owns the
+    /// exclusive session guard until protocol completion or retirement.
+    pub fn execute(&self, request: ExecutionRequest) -> Result<ExecutionStream, ExecutionError> {
         logging::require_filter()?;
-        let ceiling = ExecutionOptions::default();
-        if request.options.max_rows() > ceiling.max_rows()
-            || request.options.max_bytes() > ceiling.max_bytes()
-        {
-            return Err(ExecutionError::InvalidOptions);
-        }
         let sql = match &request.sql {
             Sql::Statement { sql, .. } | Sql::Script(sql) => sql,
         };
         if sql.contains('\0') || sql.len() > i32::MAX as usize - 64 {
             return Err(ExecutionError::InvalidSql);
         }
-        let mut guard = self.admit_execution(request.session_id)?;
-        let mut output = Output {
-            consume: &mut consume,
-            query_id: guard.query,
-            request_id: request.request_id,
-            command: CommandIndex(0),
-            options: request.options,
-            width: None,
-            rows: 0,
-            remaining: request.options.max_bytes(),
-            truncated: false,
-        };
-        if output.emit(ExecutionEventKind::Started).is_err() {
-            guard.synchronized = true; // Nothing submitted.
-            return Err(ExecutionError::ConsumerStopped);
-        }
-        let result = match &request.sql {
-            Sql::Statement { sql, parameters } => {
-                statement(guard.client(), sql, parameters, &mut output).await
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| ExecutionError::RuntimeUnavailable)?;
+        let (mut guard, closing) =
+            self.admit_execution(request.session_id, request.options.timeout())?;
+        let signals = guard.control.subscribe();
+        let query_id = guard.query;
+        let request_id = request.request_id;
+        let (tx, events) = mpsc::channel(1);
+        let task = runtime.spawn(async move {
+            let mut output = Output::new(tx.clone(), request.options, guard.control.clone());
+            let mut finish = Finish::interrupted(UnknownReason::SessionClosing);
+            let safe = tokio::select! {
+                biased;
+                _ = closing => false,
+                _ = tx.closed() => false,
+                safe = run(&guard, request.sql, &mut output, &mut finish) => safe,
+            };
+            if guard.release(safe) {
+                finish.report.session = SessionDisposition::Reusable;
             }
-            Sql::Script(sql) => script(guard.client(), sql, &mut output).await,
-        };
-        let outcome = match result {
-            Ok(()) => ExecutionOutcome::Succeeded,
-            Err(Failure::Stopped) => return Err(ExecutionError::ConsumerStopped),
-            Err(Failure::InvalidParameters) => {
-                ExecutionOutcome::Failed(ExecutionError::InvalidParameters)
-            }
-            Err(Failure::Driver(error)) if error.as_db_error().is_some() => {
-                let state = error.code().and_then(|code| SqlState::parse(code.code()));
-                ExecutionOutcome::Failed(ExecutionError::ServerRejected(state))
-            }
-            Err(Failure::Driver(error)) if error.is_closed() => {
-                ExecutionOutcome::Unknown(UnknownReason::TransportLost)
-            }
-            Err(Failure::Driver(_) | Failure::Protocol) => {
-                ExecutionOutcome::Unknown(UnknownReason::ProtocolLost)
-            }
-        };
-        // Errors can arrive before ReadyForQuery. Dropping a named statement
-        // also queues Close+Sync. Fence both cases before permitting reuse.
-        guard.synchronized = match outcome {
-            ExecutionOutcome::Succeeded if request.sql.mode() == ExecutionMode::Script => true,
-            ExecutionOutcome::Succeeded | ExecutionOutcome::Failed(_) => matches!(
-                tokio::time::timeout(Duration::from_secs(5), guard.client().check_connection())
-                    .await,
-                Ok(Ok(()))
-            ),
-            _ => false,
-        };
-        output
-            .emit(ExecutionEventKind::Terminal(outcome))
-            .map_err(|_| ExecutionError::ConsumerStopped)
-    }
-}
-
-struct Output<'a> {
-    consume: &'a mut (dyn FnMut(ExecutionEvent) -> ControlFlow<()> + Send),
-    query_id: QueryId,
-    request_id: RequestId,
-    command: CommandIndex,
-    options: ExecutionOptions,
-    width: Option<usize>,
-    rows: usize,
-    remaining: usize,
-    truncated: bool,
-}
-
-impl Output<'_> {
-    fn emit(&mut self, kind: ExecutionEventKind) -> Step {
-        let event = ExecutionEvent {
-            query_id: self.query_id,
-            request_id: self.request_id,
-            kind,
-        };
-        match (self.consume)(event) {
-            ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(()) => Err(Failure::Stopped),
-        }
-    }
-
-    fn describe(&mut self, columns: ResultColumns) -> Step {
-        if self.width.is_some() {
-            return Err(Failure::Protocol);
-        }
-        self.width = Some(match &columns {
-            ResultColumns::Statement(cols) => cols.len(),
-            ResultColumns::Script(cols) => cols.len(),
+            finish.report.cancellation = guard.control.current().map(|s| s.origin);
+            finish.tail = output.tail();
+            finish.omitted = output.omitted;
+            finish.encoding_changed = guard.encoding_changed();
+            finish.report.output_complete = !output.incomplete
+                && finish.omitted.is_none()
+                && finish.outcome == ExecutionOutcome::Succeeded;
+            finish
         });
-        self.emit(ExecutionEventKind::Described {
-            command: self.command,
-            columns,
-        })
-    }
-
-    fn complete(&mut self, driver_count: Option<u64>) -> Step {
-        self.emit(ExecutionEventKind::CommandComplete {
-            command: self.command,
-            completion: CommandCompletion { driver_count },
-        })?;
-        self.command.0 = self.command.0.checked_add(1).ok_or(Failure::Protocol)?;
-        self.width = None;
-        self.rows = 0;
-        self.remaining = self.options.max_bytes();
-        self.truncated = false;
-        Ok(())
-    }
-
-    fn truncate(&mut self, reason: Truncation) -> Step {
-        self.truncated = true;
-        self.emit(ExecutionEventKind::Truncated {
-            command: self.command,
-            reason,
-        })
-    }
-
-    fn row(
-        &mut self,
-        width: usize,
-        mut field: impl FnMut(usize, &mut usize) -> Result<Value, Fault>,
-    ) -> Step {
-        if self.width != Some(width) {
-            return Err(Failure::Protocol);
-        }
-        if self.truncated {
-            return Ok(());
-        }
-        if self.rows == self.options.max_rows() {
-            return self.truncate(Truncation::RowBudget);
-        }
-        let mut values = Vec::with_capacity(width);
-        for index in 0..width {
-            values.push(match field(index, &mut self.remaining) {
-                Ok(value) => value,
-                Err(Fault::Invalid(issue)) => Value::Undecodable(issue),
-                Err(Fault::Limit) => return self.truncate(Truncation::ByteBudget),
-            });
-        }
-        self.rows += 1;
-        let rows =
-            RowBatch::new(vec![values], width, self.options).map_err(|_| Failure::Protocol)?;
-        self.emit(ExecutionEventKind::Batch {
-            command: self.command,
-            rows,
+        Ok(ExecutionStream {
+            query_id,
+            request_id,
+            started: false,
+            signals,
+            notified: false,
+            report: None,
+            events,
+            task: Some(task),
+            finish: None,
         })
     }
 }
 
-fn columns(statement: &Statement) -> ResultColumns {
-    ResultColumns::Statement(
-        statement
-            .columns()
-            .iter()
-            .map(|column| {
-                let ty = column.type_();
-                StatementColumn {
-                    name: ColumnName(column.name().into()),
-                    data_type: PgType {
-                        oid: ty.oid(),
-                        schema: ty.schema().into(),
-                        name: ty.name().into(),
-                    },
-                    type_modifier: column.type_modifier(),
-                    table_oid: column.table_oid(),
-                    column_id: column.column_id(),
+const TRANSPORT: Duration = Duration::from_secs(1);
+const GRACE: Duration = Duration::from_secs(3);
+
+// Only the producer polls the original operation and the cancel transport.
+// Dropping either on shutdown cannot leave an independently running cancel task.
+async fn phase<T>(
+    guard: &ExecutionGuard,
+    report: &mut ExecutionReport,
+    submission: Submission,
+    operation: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    let control = &guard.control;
+    // The last check before the driver's first poll is the submission boundary.
+    if let Some(signal) = control.current() {
+        return Err(Failure::BeforeSubmission(signal.origin));
+    }
+    report.submission = submission;
+    let delivery = &mut report.delivery;
+    let mut original = pin!(operation);
+    let signal = tokio::select! {
+        biased;
+        result = &mut original => return result,
+        signal = control.wait() => signal,
+    };
+
+    let send_by = signal.at + TRANSPORT;
+    if tokio::time::Instant::now() < send_by {
+        *delivery = CancelDelivery::Interrupted;
+        tokio::select! {
+            biased;
+            sent = tokio::time::timeout_at(send_by, guard.send_cancel()) => {
+                *delivery = match sent {
+                    Ok(Ok(())) => CancelDelivery::Sent,
+                    Ok(Err(())) => CancelDelivery::Failed,
+                    Err(_) => CancelDelivery::TimedOut,
+                };
+            }
+            result = &mut original => return result,
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(signal.at + GRACE) => Err(Failure::Unconfirmed(signal.origin)),
+        result = &mut original => result,
+    }
+}
+
+// A Sync barrier observes driver progress and the encoding snapshot. No
+// cancellation is sent during synchronization. Never restart the grace period.
+async fn fence(guard: &ExecutionGuard) -> bool {
+    let mut sync = pin!(tokio::time::timeout(
+        Duration::from_secs(5),
+        guard.client().check_connection()
+    ));
+    tokio::select! {
+        biased;
+        signal = guard.control.wait() => {
+            matches!(tokio::time::timeout_at(signal.at + GRACE, sync).await, Ok(Ok(Ok(()))))
+        }
+        result = &mut sync => matches!(result, Ok(Ok(()))),
+    }
+}
+
+async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut Finish) -> bool {
+    let report = &mut finish.report;
+    let result = if guard.encoding_changed() {
+        Err(Failure::Protocol)
+    } else {
+        match &sql {
+            Sql::Statement { sql, parameters } => {
+                match statement(guard, sql, parameters, output, report).await {
+                    Ok(count) => {
+                        // The driver's RowStream already consumed ReadyForQuery.
+                        // Shutdown can interrupt delivery without changing that evidence.
+                        finish.outcome = ExecutionOutcome::Succeeded;
+                        if output.complete(count).await.is_err() {
+                            return false;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 }
+            }
+            Sql::Script(sql) => {
+                phase(
+                    guard,
+                    report,
+                    Submission::Execute,
+                    script(guard.client(), sql, output),
+                )
+                .await
+            }
+        }
+    };
+    let mut sync = true;
+    let mut rejection = None;
+    finish.outcome = match result {
+        Ok(()) => ExecutionOutcome::Succeeded,
+        Err(Failure::BeforeSubmission(_)) if report.submission == Submission::Prepare => {
+            ExecutionOutcome::StoppedBeforeBind
+        }
+        Err(Failure::BeforeSubmission(origin)) => {
+            sync = false;
+            match origin {
+                CancelOrigin::Timeout => ExecutionOutcome::TimedOutBeforeSubmission,
+                CancelOrigin::User => ExecutionOutcome::CancelledBeforeSubmission,
+            }
+        }
+        Err(Failure::Unconfirmed(origin)) => {
+            sync = false;
+            ExecutionOutcome::Unknown(match origin {
+                CancelOrigin::Timeout => UnknownReason::DeadlineExpired,
+                CancelOrigin::User => UnknownReason::CancellationUnconfirmed,
             })
-            .collect(),
-    )
+        }
+        Err(Failure::InvalidParameters) => {
+            ExecutionOutcome::Failed(ExecutionError::InvalidParameters)
+        }
+        Err(Failure::Driver(error)) if error.as_db_error().is_some() => {
+            use tokio_postgres::error::Severity;
+            let db = error.as_db_error().unwrap();
+            let state = SqlState::parse(db.code().code());
+            report.sqlstate = state;
+            let code = db.code().code();
+            if state.is_some()
+                && !code.starts_with("08")
+                && !matches!(
+                    code,
+                    "40003" | "57P01" | "57P02" | "57P03" | "57P04" | "57P05"
+                )
+                && !matches!(
+                    db.parsed_severity(),
+                    Some(Severity::Fatal | Severity::Panic)
+                )
+            {
+                rejection = Some(
+                    if code == "57014" && report.delivery == CancelDelivery::Sent {
+                        ExecutionOutcome::Cancelled
+                    } else {
+                        ExecutionOutcome::Failed(ExecutionError::ServerRejected(state))
+                    },
+                );
+            }
+            // An ErrorResponse alone is not a synchronized end of exchange.
+            ExecutionOutcome::Unknown(UnknownReason::ServerUncertain)
+        }
+        Err(error) => {
+            sync = false;
+            ExecutionOutcome::Unknown(match error {
+                Failure::Driver(error) if error.is_closed() => UnknownReason::TransportLost,
+                _ => UnknownReason::ProtocolLost,
+            })
+        }
+    };
+    let _ = output.flush().await;
+    if sync && !fence(guard).await {
+        return false;
+    }
+    if let Some(confirmed) = rejection {
+        finish.outcome = confirmed;
+    }
+    report.delivery == CancelDelivery::NotAttempted
+        && !matches!(finish.outcome, ExecutionOutcome::Unknown(_))
+}
+
+async fn describe_statement(output: &mut Output, statement: &Statement) -> Step {
+    let columns = statement.columns();
+    let sizes = columns.iter().flat_map(|col| {
+        [
+            size_of::<StatementColumn>(),
+            col.name().len(),
+            col.type_().schema().len(),
+            col.type_().name().len(),
+        ]
+    });
+    output
+        .describe(columns.len(), sizes, || {
+            ResultColumns::Statement(
+                columns
+                    .iter()
+                    .map(|column| {
+                        let ty = column.type_();
+                        StatementColumn {
+                            name: ColumnName(column.name().into()),
+                            data_type: PgType {
+                                oid: ty.oid(),
+                                schema: ColumnName(ty.schema().into()),
+                                name: ColumnName(ty.name().into()),
+                            },
+                            type_modifier: column.type_modifier(),
+                            table_oid: column.table_oid(),
+                            column_id: column.column_id(),
+                        }
+                    })
+                    .collect(),
+            )
+        })
+        .await
 }
 
 async fn statement(
-    client: &Client,
+    guard: &ExecutionGuard,
     sql: &str,
     parameters: &[Value],
-    output: &mut Output<'_>,
-) -> Step {
+    output: &mut Output,
+    report: &mut ExecutionReport,
+) -> Result<Option<u64>, Failure> {
     use std::error::Error;
-    let prepared = client.prepare(sql).await?;
+    let client = guard.client();
+    let prepared = phase(guard, report, Submission::Prepare, async {
+        Ok(client.prepare(sql).await?)
+    })
+    .await?;
     if prepared.params().len() != parameters.len() {
         return Err(Failure::InvalidParameters);
     }
-    let rows = client
-        .query_raw(&prepared, parameters.iter().map(Parameter))
-        .await
-        .map_err(|error| {
-            if error
-                .source()
-                .and_then(|e| e.downcast_ref::<ExecutionError>())
-                == Some(&ExecutionError::InvalidParameters)
-            {
-                Failure::InvalidParameters
-            } else {
-                Failure::Driver(error)
-            }
-        })?;
-    let mut rows = pin!(rows);
-    if !prepared.columns().is_empty() {
-        output.describe(columns(&prepared))?;
+    if !fence(guard).await || guard.encoding_changed() {
+        return Err(Failure::Protocol);
     }
-    loop {
-        let row = match rows.try_next().await {
-            Ok(Some(row)) => row,
-            Ok(None) => return output.complete(rows.rows_affected()),
-            Err(error) => {
-                // A deferred error can follow CommandComplete but precede ReadyForQuery.
-                if let Some(count) = rows.rows_affected() {
-                    output.complete(Some(count))?;
+    phase(guard, report, Submission::Execute, async {
+        let rows = client
+            .query_raw(&prepared, parameters.iter().map(Parameter))
+            .await
+            .map_err(|error| {
+                if error
+                    .source()
+                    .and_then(|e| e.downcast_ref::<ExecutionError>())
+                    == Some(&ExecutionError::InvalidParameters)
+                {
+                    Failure::InvalidParameters
+                } else {
+                    Failure::Driver(error)
                 }
-                return Err(error.into());
-            }
-        };
-        // The driver collapses NoData and a zero-column RowDescription.
-        if output.width.is_none() {
-            output.describe(columns(&prepared))?;
+            })?;
+        let mut rows = pin!(rows);
+        if !prepared.columns().is_empty() {
+            describe_statement(output, &prepared).await?;
         }
-        output.row(row.len(), |i, remaining| {
-            match row.try_get::<_, Option<Raw<'_>>>(i) {
-                Ok(None) => Ok(Value::Null),
-                Ok(Some(raw)) => codec::decode(row.columns()[i].type_(), raw.0, remaining),
-                Err(_) => Err(Fault::Invalid(DecodeIssue::InvalidEncoding)),
+        loop {
+            let row = match rows.try_next().await {
+                Ok(Some(row)) => row,
+                Ok(None) => return Ok(rows.rows_affected()),
+                Err(error) => {
+                    if let Some(count) = rows.rows_affected() {
+                        output.complete(Some(count)).await?;
+                    }
+                    return Err(error.into());
+                }
+            };
+            // The driver collapses NoData and a zero-column RowDescription.
+            if !output.described() {
+                describe_statement(output, &prepared).await?;
             }
-        })?;
-    }
+            output
+                .row(row.len(), |i, remaining| {
+                    match row.try_get::<_, Option<Raw<'_>>>(i) {
+                        Ok(None) => Ok(Value::Null),
+                        Ok(Some(raw)) => codec::decode(row.columns()[i].type_(), raw.0, remaining),
+                        Err(_) => Err(Fault::Invalid(DecodeIssue::InvalidEncoding)),
+                    }
+                })
+                .await?;
+        }
+    })
+    .await
 }
 
-async fn script(client: &Client, sql: &str, output: &mut Output<'_>) -> Step {
+async fn script(client: &Client, sql: &str, output: &mut Output) -> Step {
     let mut stream = pin!(client.simple_query_raw(sql).await?);
     while let Some(message) = stream.try_next().await? {
         match message {
             SimpleQueryMessage::RowDescription(columns) => {
-                output.describe(ResultColumns::Script(
-                    columns
-                        .iter()
-                        .map(|col| ColumnName(col.name().into()))
-                        .collect(),
-                ))?;
+                let sizes = columns
+                    .iter()
+                    .flat_map(|c| [size_of::<ColumnName>(), c.name().len()]);
+                output
+                    .describe(columns.len(), sizes, || {
+                        ResultColumns::Script(
+                            columns
+                                .iter()
+                                .map(|col| ColumnName(col.name().into()))
+                                .collect(),
+                        )
+                    })
+                    .await?;
             }
             SimpleQueryMessage::Row(row) => {
-                output.row(row.len(), |i, remaining| match row.try_get(i) {
-                    Ok(None) => Ok(Value::Null),
-                    Ok(Some(text)) => {
-                        codec::charge(remaining, text.len())?;
-                        Ok(Value::ScriptField(text.to_owned()))
-                    }
-                    Err(_) => Err(Fault::Invalid(DecodeIssue::InvalidEncoding)),
-                })?
+                output
+                    .row(row.len(), |i, remaining| match row.try_get(i) {
+                        Ok(None) => Ok(Value::Null),
+                        Ok(Some(text)) => {
+                            codec::charge(remaining, text.len())?;
+                            codec::text(text.as_bytes(), TextFormat::Script)
+                        }
+                        Err(_) => Err(Fault::Invalid(DecodeIssue::InvalidEncoding)),
+                    })
+                    .await?
             }
-            SimpleQueryMessage::CommandComplete(count) => output.complete(Some(count))?,
+            SimpleQueryMessage::CommandComplete(count) => output.complete(Some(count)).await?,
             _ => return Err(Failure::Protocol),
         }
     }
-    if output.width.is_some() {
+    if output.described() {
         return Err(Failure::Protocol);
     }
     Ok(())

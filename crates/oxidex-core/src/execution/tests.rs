@@ -23,6 +23,9 @@ fn defaults_and_options_boundaries() {
         (valid, 1, 1, 0),
         (valid, 1, 1, 2),
         (valid, 200, 1, 101),
+        (valid, 1001, 1, 1),
+        (valid, 1, MAX_BYTES + 1, 1),
+        (valid, usize::MAX, usize::MAX, 1),
     ] {
         assert_eq!(
             ExecutionOptions::new(timeout, rows, bytes, batch),
@@ -121,8 +124,8 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
         name: ColumnName(marker.into()),
         data_type: PgType {
             oid: 12,
-            name: marker.into(),
-            schema: marker.into(),
+            name: ColumnName(marker.into()),
+            schema: ColumnName(marker.into()),
         },
         type_modifier: -1,
         table_oid: None,
@@ -145,10 +148,6 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
             command: CommandIndex(1),
             columns: ResultColumns::Script(vec![ColumnName(marker.into())]),
         },
-        ExecutionEventKind::Truncated {
-            command: CommandIndex(1),
-            reason: Truncation::RowBudget,
-        },
         ExecutionEventKind::Batch {
             command: CommandIndex(1),
             rows: RowBatch::new(
@@ -158,7 +157,11 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
             )
             .unwrap(),
         },
-        ExecutionEventKind::CancelRequested,
+        ExecutionEventKind::Truncated {
+            command: CommandIndex(1),
+            reason: Truncation::RowBudget,
+        },
+        ExecutionEventKind::CancelRequested(CancelOrigin::User),
         ExecutionEventKind::Terminal(ExecutionOutcome::Unknown(
             UnknownReason::CancellationUnconfirmed,
         )),
@@ -175,6 +178,11 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
         ExecutionOutcome::Cancelled,
         ExecutionOutcome::Unknown(UnknownReason::CancellationUnconfirmed)
     );
+    let ambiguous = Value::UnverifiedText {
+        format: TextFormat::Script,
+        bytes: marker.into(),
+    };
+    assert_eq!(format!("{ambiguous:?}"), "Value { .. }");
     let error = ExecutionError::ServerRejected(SqlState::parse(marker));
     assert!(std::error::Error::source(&error).is_none());
     assert!(!format!("{error} {error:?} {:?}", Temporal::Finite(marker)).contains(marker));
@@ -274,7 +282,7 @@ fn exact_binary_binding_and_decoding() {
             Value::Float32Bits(f32::NEG_INFINITY.to_bits()),
         ),
         (Type::FLOAT8, Value::Float64Bits(0x7ff80000000000ab)),
-        (Type::TEXT, Value::Text("é雪".into())),
+        (Type::TEXT, Value::Text("ascii".into())),
         (Type::UUID, Value::Uuid([0xab; 16])),
         (Type::BYTEA, Value::Bytea(vec![0, 255, 1])),
         (Type::JSON, Value::Json("[9007199254740993]".into())),
@@ -294,6 +302,14 @@ fn exact_binary_binding_and_decoding() {
         let bytes = encoded(&value, &ty);
         assert_eq!(codec::decode(&ty, &bytes, &mut 1024).unwrap(), value);
     }
+    let utf8 = encoded(&Value::Text("é雪".into()), &Type::TEXT);
+    assert_eq!(
+        codec::decode(&Type::TEXT, &utf8, &mut 1024).unwrap(),
+        Value::UnverifiedText {
+            format: TextFormat::Text,
+            bytes: utf8
+        }
+    );
     assert_eq!(
         encoded(&Value::Int32(0x12345678), &Type::INT4),
         [0x12, 0x34, 0x56, 0x78]

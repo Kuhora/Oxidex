@@ -50,10 +50,8 @@ async fn startup_password_and_server_notice_stay_out_of_driver_logs() {
         options: Default::default(),
     };
     assert_eq!(
-        manager
-            .execute(request, |_| panic!("unexpected admission"))
-            .await,
-        Err(ExecutionError::LoggingPolicy)
+        manager.execute(request).err(),
+        Some(ExecutionError::LoggingPolicy)
     );
     let config = PostgresConfig::new("127.0.0.1", MARKER, MARKER, Some(MARKER.into()))
         .unwrap()
@@ -74,7 +72,7 @@ async fn startup_password_and_server_notice_stay_out_of_driver_logs() {
         socket.read_exact(&mut password).await.unwrap();
         assert!(password[0] == b'p' && password[5..].starts_with(MARKER.as_bytes()));
         socket
-            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .write_all(b"R\0\0\0\x08\0\0\0\0S\0\0\0\x19client_encoding\0UTF8\0Z\0\0\0\x05I")
             .await
             .unwrap();
         socket

@@ -1,7 +1,7 @@
 use super::*;
 use crate::execution::{ExecutionEventKind as Event, ExecutionOutcome as Outcome, *};
 use log::{Log, Metadata, Record};
-use std::{num::NonZeroU64, ops::ControlFlow, sync::Once};
+use std::{num::NonZeroU64, sync::Once};
 
 struct Probe;
 impl Log for Probe {
@@ -51,28 +51,72 @@ fn statement(sql: &str, parameters: Vec<Value>) -> Sql {
 
 async fn collect(manager: &SessionManager, request: ExecutionRequest) -> (QueryId, Vec<Event>) {
     let mut events = vec![];
-    let mut query = None;
+    let options = request.options;
     let request_id = request.request_id;
-    manager
-        .execute(request, |event| {
-            assert_eq!(event.request_id, request_id);
-            assert_eq!(*query.get_or_insert(event.query_id), event.query_id);
-            assert!(!format!("{event:?}").contains(SECRET));
-            events.push(event.kind);
-            ControlFlow::Continue(())
-        })
-        .await
-        .unwrap();
-    assert!(matches!(events.first(), Some(Event::Started)));
-    assert!(matches!(events.last(), Some(Event::Terminal(_))));
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e, Event::Terminal(_)))
-            .count(),
-        1
-    );
-    (query.unwrap(), events)
+    let mut stream = manager.execute(request).unwrap();
+    let query = stream.query_id();
+    while let Some(event) = stream.recv().await {
+        assert_eq!(event.request_id, request_id);
+        assert_eq!(query, event.query_id);
+        assert!(!format!("{event:?}").contains(SECRET));
+        events.push(event.kind);
+    }
+    validate_events(&events, options);
+    (query, events)
+}
+
+// Independent check over the delivered prefix, including interrupted commands.
+fn validate_events(events: &[Event], options: ExecutionOptions) {
+    let [Event::Started, body @ .., Event::Terminal(outcome)] = events else {
+        panic!("missing execution boundaries");
+    };
+    let mut next = CommandIndex(0);
+    let mut width = None;
+    let mut truncated = false;
+    let mut omitted = false;
+    let mut encoding_changed = false;
+    let mut count = 0;
+    let mut total = 0;
+    for event in body {
+        assert!(!encoding_changed);
+        match event {
+            Event::EncodingChanged => encoding_changed = true,
+            Event::OutputOmitted { from, .. } => {
+                assert!(!omitted && *from == next);
+                omitted = true;
+            }
+            Event::Described { command, columns } => {
+                assert!(!omitted && *command == next && width.is_none());
+                width = Some(match columns {
+                    ResultColumns::Script(names) => names.len(),
+                    ResultColumns::Statement(columns) => columns.len(),
+                });
+            }
+            Event::Batch { command, rows } => {
+                assert!(!omitted && !truncated && *command == next);
+                assert!((1..=options.batch_rows()).contains(&rows.rows().len()));
+                assert!(rows.rows().iter().all(|r| Some(r.len()) == width));
+                count += rows.rows().len();
+                total += rows.rows().len();
+                assert!(count <= options.max_rows() && total <= 4096);
+            }
+            Event::Truncated { command, .. } => {
+                assert!(!omitted && !truncated && *command == next && width.is_some());
+                truncated = true;
+            }
+            Event::CommandComplete { command, .. } => {
+                assert!(!omitted && *command == next);
+                next.0 += 1;
+                width = None;
+                truncated = false;
+                count = 0;
+            }
+            _ => panic!("unexpected event inside execution"),
+        }
+    }
+    if *outcome == Outcome::Succeeded && !omitted {
+        assert!(width.is_none());
+    }
 }
 
 async fn frame(peer: &mut TcpStream, tag: u8) -> Vec<u8> {
@@ -107,6 +151,11 @@ async fn data(peer: &mut TcpStream, value: &str) {
     send(peer, b'D', &body).await;
 }
 
+async fn fence_response(peer: &mut TcpStream) {
+    frame(peer, b'S').await;
+    ready(peer).await;
+}
+
 async fn ready(peer: &mut TcpStream) {
     send(peer, b'Z', b"I").await;
 }
@@ -130,6 +179,7 @@ async fn protocol_exchange() {
         send(&mut peer, b't', &[0, 1, 0, 0, 0, 25]).await;
         describe(&mut peer).await;
         ready(&mut peer).await;
+        fence_response(&mut peer).await;
         let bind = frame(&mut peer, b'B').await;
         assert!(bind.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
         frame(&mut peer, b'E').await;
@@ -204,28 +254,26 @@ async fn exclusive_until_ready_independent_sessions_and_abandoned_future() {
         let b = manager.create_session(profile).unwrap();
         let mut first = open(&manager, a, &listener().await).await;
         let mut second = open(&manager, b, &listener().await).await;
-        let run = |id| {
-            manager.execute(request(id, Sql::Script("SELECT 1".into())), |_| {
-                ControlFlow::Continue(())
-            })
-        };
-        let mut pending = Box::pin(run(a));
-        tokio::select! {
-            _ = &mut pending => panic!("premature completion"),
-            _ = frame(&mut first,b'Q') => {}
-        }
+        let run = |id| manager.execute(request(id, Sql::Script("SELECT 1".into())));
+        let mut pending = run(a).unwrap();
+        frame(&mut first, b'Q').await;
         send(&mut first, b'C', b"SELECT 1\0").await;
-        assert!(pending.as_mut().now_or_never().is_none());
-        assert_eq!(run(a).await, Err(ExecutionError::Busy));
+        assert!(matches!(pending.recv().await.unwrap().kind, Event::Started));
+        assert!(matches!(
+            pending.recv().await.unwrap().kind,
+            Event::CommandComplete { .. }
+        ));
+        assert_eq!(run(a).err(), Some(ExecutionError::Busy));
         let backend = async {
             frame(&mut second, b'Q').await;
             send(&mut second, b'C', b"SELECT 1\0").await;
             ready(&mut second).await;
+            fence_response(&mut second).await;
         };
-        let (result, ()) = tokio::join!(run(b), backend);
-        result.unwrap();
+        tokio::join!(script_ok(&manager, b, "SELECT 1"), backend);
         drop(pending);
-        assert_eq!(run(a).await, Err(ExecutionError::SessionUnavailable));
+        wait_state(&manager, a, SessionState::Closing).await;
+        assert_eq!(run(a).err(), Some(ExecutionError::SessionUnavailable));
         ready(&mut first).await;
         manager.close(a).await.unwrap();
         assert_eq!(manager.state(b), SessionState::Connected);
@@ -391,9 +439,14 @@ async fn real_values(manager: &SessionManager, id: SessionId) {
         panic!("missing result")
     };
     assert_eq!(cols[0].data_type.oid, 20);
-    assert_eq!(cols[16].data_type.name, "inet");
+    assert_eq!(cols[16].data_type.name.0, b"inet");
     let row = &rows.rows()[0];
-    assert_eq!(&row[..16], values());
+    let mut expected = values();
+    expected[14] = Value::UnverifiedText {
+        format: TextFormat::Text,
+        bytes: format!("{SECRET}'; SELECT '雪").into_bytes(),
+    };
+    assert_eq!(&row[..16], expected);
     assert!(matches!(&row[16..], [
         Value::Undecodable(DecodeIssue::UnsupportedType), Value::Numeric(nan),
         Value::Numeric(pos), Value::Numeric(neg), Value::Float64Bits(bits),
@@ -545,12 +598,7 @@ async fn exercise_postgres(config: impl Fn() -> PostgresConfig) {
     let mut pending = Box::pin(collect(&manager, waiting));
     assert!(pending.as_mut().now_or_never().is_none());
     let another = request(a, Sql::Script("SELECT 1".into()));
-    assert_eq!(
-        manager
-            .execute(another, |_| ControlFlow::Continue(()))
-            .await,
-        Err(ExecutionError::Busy)
-    );
+    assert_eq!(manager.execute(another).err(), Some(ExecutionError::Busy));
     count(&manager, b, 2).await;
     script_ok(&manager, b, "ROLLBACK").await;
     let (_, completed) = pending.await;
@@ -559,16 +607,10 @@ async fn exercise_postgres(config: impl Fn() -> PostgresConfig) {
         Some(Event::Terminal(Outcome::Succeeded))
     ));
     let abandon = request(a, Sql::Script("SELECT generate_series(1,1000)".into()));
-    assert_eq!(
-        manager
-            .execute(abandon, |e| match e.kind {
-                Event::Batch { .. } => ControlFlow::Break(()),
-                _ => ControlFlow::Continue(()),
-            })
-            .await,
-        Err(ExecutionError::ConsumerStopped)
-    );
-    assert_ne!(manager.state(a), SessionState::Connected);
+    let mut stream = manager.execute(abandon).unwrap();
+    while !matches!(stream.recv().await.unwrap().kind, Event::Batch { .. }) {}
+    drop(stream);
+    wait_state(&manager, a, SessionState::Closed).await;
     manager.close(a).await.unwrap();
     count(&manager, b, 2).await;
     manager.shutdown().await.unwrap();
@@ -584,37 +626,23 @@ async fn stopping_at_first_row_retires_the_connection_and_keeps_capacity_until_c
         let next = manager.create_session(profile).unwrap();
         let mut peer = open(&manager, id, &listener().await).await;
         let mut input = request(id, Sql::Script("SELECT 1".into()));
-        input.options = ExecutionOptions::new(DEADLINE, 1, usize::MAX, 1).unwrap();
-        assert_eq!(
-            manager.execute(input, |_| panic!("oversized budget")).await,
-            Err(ExecutionError::InvalidOptions)
-        );
-        let backend = async {
-            frame(&mut peer, b'Q').await;
-            describe(&mut peer).await;
-            data(&mut peer, "1").await;
-        };
-        let run = manager.execute(
-            request(id, Sql::Script("SELECT 1".into())),
-            |event| match event.kind {
-                Event::Batch { .. } => ControlFlow::Break(()),
-                _ => ControlFlow::Continue(()),
-            },
-        );
-        let (result, ()) = tokio::join!(run, backend);
-        assert_eq!(result, Err(ExecutionError::ConsumerStopped));
-        assert_eq!(manager.state(id), SessionState::Closing);
+        input.options = ExecutionOptions::new(DEADLINE, 1, 100, 1).unwrap();
+        let mut stream = manager.execute(input).unwrap();
+        frame(&mut peer, b'Q').await;
+        describe(&mut peer).await;
+        data(&mut peer, "1").await;
+        while !matches!(stream.recv().await.unwrap().kind, Event::Batch { .. }) {}
+        drop(stream);
+        wait_state(&manager, id, SessionState::Closing).await;
         assert!(matches!(
             manager.reserve(next),
             Err(SessionError::ProfileLimit)
         ));
         assert_eq!(
             manager
-                .execute(request(id, Sql::Script("SELECT 2".into())), |_| panic!(
-                    "reused"
-                ))
-                .await,
-            Err(ExecutionError::SessionUnavailable)
+                .execute(request(id, Sql::Script("SELECT 2".into())))
+                .err(),
+            Some(ExecutionError::SessionUnavailable)
         );
         send(&mut peer, b'C', b"SELECT 1\0").await;
         ready(&mut peer).await;
@@ -625,3 +653,6 @@ async fn stopping_at_first_row_retires_the_connection_and_keeps_capacity_until_c
     .await
     .unwrap();
 }
+
+mod cancellation;
+mod streaming;

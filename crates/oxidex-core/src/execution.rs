@@ -1,10 +1,20 @@
 //! PostgreSQL execution requests, events and driver integration.
 
 mod codec;
+mod control;
+pub(crate) use control::Control;
 mod executor;
 mod logging;
 mod numeric;
+mod output;
+pub use executor::ExecutionStream;
 pub use logging::DriverLogFilter;
+
+pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// One queued event, one batch being assembled/sent and one decoded lookahead row.
+pub const MAX_PENDING_BYTES: usize = 3 * MAX_BATCH_BYTES;
+const MAX_ROWS: usize = 1000;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 use std::{
     fmt,
@@ -71,8 +81,8 @@ impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(60),
-            max_rows: 1_000,
-            max_bytes: 16 * 1024 * 1024,
+            max_rows: MAX_ROWS,
+            max_bytes: MAX_BYTES,
             batch_rows: 100,
         }
     }
@@ -88,8 +98,8 @@ impl ExecutionOptions {
     ) -> Result<Self, ExecutionError> {
         if timeout.is_zero()
             || Instant::now().checked_add(timeout).is_none()
-            || max_rows == 0
-            || max_bytes == 0
+            || !(1..=MAX_ROWS).contains(&max_rows)
+            || !(1..=MAX_BYTES).contains(&max_bytes)
             || !(1..=100.min(max_rows)).contains(&batch_rows)
         {
             return Err(ExecutionError::InvalidOptions);
@@ -126,7 +136,8 @@ pub enum ResultColumns {
     Script(Vec<ColumnName>),
 }
 
-pub struct ColumnName(pub String);
+/// Driver-provided label bytes. Encoding changes inside a command can go unreported.
+pub struct ColumnName(pub Vec<u8>);
 
 #[derive(Debug)]
 pub struct StatementColumn {
@@ -139,8 +150,8 @@ pub struct StatementColumn {
 
 pub struct PgType {
     pub oid: u32,
-    pub schema: String,
-    pub name: String,
+    pub schema: ColumnName,
+    pub name: ColumnName,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +174,14 @@ pub enum DecodeIssue {
     InvalidEncoding,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFormat {
+    Text,
+    Script,
+    Json,
+    Jsonb,
+}
+
 /// PostgreSQL value representations. Producers validate and convert wire data.
 /// Floats store IEEE bits. Dates use days and timestamps use microseconds
 /// relative to 2000-01-01.
@@ -179,6 +198,11 @@ pub enum Value {
     Float32Bits(u32),
     Float64Bits(u64),
     Text(String),
+    /// Non-ASCII output cannot be attributed to an encoding from ParameterStatus alone.
+    UnverifiedText {
+        format: TextFormat,
+        bytes: Vec<u8>,
+    },
     /// A UTF-8 field from the driver's simple-query accessor, with no inferred type.
     ScriptField(String),
     Uuid([u8; 16]),
@@ -273,23 +297,96 @@ impl RowBatch {
 pub enum Truncation {
     RowBudget,
     ByteBudget,
+    BatchBytes,
+    ExecutionBudget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Omission {
+    CommandLimit,
+    MetadataLimit,
+    ConsumerStalled,
+    Interrupted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownReason {
     TransportLost,
+    ServerUncertain,
     DeadlineExpired,
     CancellationUnconfirmed,
     ProtocolLost,
+    SessionClosing,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelOrigin {
+    User,
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelStatus {
+    NotActive,
+    Requested(CancelOrigin),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelDelivery {
+    Unknown,
+    NotAttempted,
+    Interrupted,
+    Failed,
+    TimedOut,
+    /// The local write completed. PostgreSQL sends no acknowledgement.
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionState {
+    Idle,
+    InTransaction,
+    FailedTransaction,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionDisposition {
+    Reusable,
+    Retired,
+}
+
+/// Furthest driver call started. This does not prove server receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    Unknown,
+    None,
+    Prepare,
+    Execute,
+}
+
+/// Independent evidence available when the stream delivers Terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionReport {
+    pub submission: Submission,
+    pub cancellation: Option<CancelOrigin>,
+    pub delivery: CancelDelivery,
+    pub sqlstate: Option<SqlState>,
+    pub output_complete: bool,
+    pub transaction: TransactionState,
+    pub session: SessionDisposition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionOutcome {
+    CancelledBeforeSubmission,
+    /// Parse was attempted, but Bind/Execute was suppressed.
+    StoppedBeforeBind,
     Succeeded,
     Failed(ExecutionError),
     /// The deadline elapsed before SQL was submitted.
     TimedOutBeforeSubmission,
-    /// The original operation returned server evidence of cancellation.
+    /// The original operation returned 57014 after a local attempt. Cause is unproven.
     Cancelled,
     Unknown(UnknownReason),
 }
@@ -330,7 +427,14 @@ pub enum ExecutionEventKind {
         command: CommandIndex,
         completion: CommandCompletion,
     },
-    CancelRequested,
+    /// The remainder of this command and all later commands were omitted.
+    OutputOmitted {
+        from: CommandIndex,
+        reason: Omission,
+    },
+    /// A non-UTF8 status was observed. The connection is retired.
+    EncodingChanged,
+    CancelRequested(CancelOrigin),
     Terminal(ExecutionOutcome),
 }
 
@@ -339,7 +443,7 @@ pub enum ExecutionEventKind {
 pub struct SqlState([u8; 5]);
 
 impl SqlState {
-    fn parse(code: &str) -> Option<Self> {
+    pub(crate) fn parse(code: &str) -> Option<Self> {
         let bytes = code.as_bytes().try_into().ok()?;
         code.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
@@ -372,8 +476,8 @@ pub enum ExecutionError {
     InvalidSql,
     #[error("the driver log filter must be installed before execution")]
     LoggingPolicy,
-    #[error("execution consumer stopped")]
-    ConsumerStopped,
+    #[error("execution requires a running Tokio runtime")]
+    RuntimeUnavailable,
     #[error("operation is unsupported")]
     Unsupported,
     #[error("execution protocol failed")]
