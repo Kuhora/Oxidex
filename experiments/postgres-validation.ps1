@@ -1,10 +1,27 @@
 # Run from the repository root with Docker Desktop using Linux containers.
-param([switch]$SkipTls)
+param([switch]$SkipTls, [switch]$Core)
 
 $ErrorActionPreference = 'Stop'
-cargo build --locked --example postgres_driver
-if ($LASTEXITCODE -ne 0) { throw 'Driver example build failed.' }
-if (!$SkipTls) {
+if ($Core -and $SkipTls) { throw 'Core validation requires TLS.' }
+if ($Core) {
+    $testBinary = cargo test --locked -p oxidex-core --lib --no-run --message-format=json |
+        ForEach-Object {
+            $artifact = $_ | ConvertFrom-Json
+            if ($artifact.target.name -eq 'oxidex_core' -and $artifact.profile.test) {
+                $artifact.executable
+            }
+        }
+    if ($LASTEXITCODE -ne 0 -or !$testBinary) { throw 'Core test build failed.' }
+    $testName = 'connection::tests::postgres_17_fixture'
+    $tests = & $testBinary --list --ignored
+    if ($LASTEXITCODE -ne 0 -or $tests -notcontains "${testName}: test") {
+        throw 'Core fixture test not found.'
+    }
+} else {
+    cargo build --locked --example postgres_driver
+    if ($LASTEXITCODE -ne 0) { throw 'Driver example build failed.' }
+}
+if (!$Core -and !$SkipTls) {
     cargo build --locked --manifest-path experiments/postgres-tls/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'TLS experiment build failed.' }
 }
@@ -17,7 +34,7 @@ cd /run/oxidex
 openssl rand -hex 32 > password
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=OxidexTestCA -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt
 openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
-printf '%s\n' subjectAltName=DNS:localhost extendedKeyUsage=serverAuth basicConstraints=CA:FALSE > extensions
+printf '%s\n' subjectAltName=DNS:localhost,IP:127.0.0.1 extendedKeyUsage=serverAuth basicConstraints=CA:FALSE > extensions
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile extensions -out server.crt
 openssl x509 -in ca.crt -outform DER -out ca.der
 chown postgres:postgres server.crt server.key password
@@ -47,8 +64,10 @@ try {
         throw 'Expected a loopback port mapping.'
     }
     $port = $Matches[1]
-    docker exec $fixture cat /run/oxidex/password | & .\target\debug\examples\postgres_driver.exe $port
-    if ($LASTEXITCODE -ne 0) { throw 'Driver validation failed.' }
+    if (!$Core) {
+        docker exec $fixture cat /run/oxidex/password | & .\target\debug\examples\postgres_driver.exe $port
+        if ($LASTEXITCODE -ne 0) { throw 'Driver validation failed.' }
+    }
     if (!$SkipTls) {
         $caPath = [System.IO.Path]::GetTempFileName()
         try {
@@ -57,8 +76,24 @@ try {
             $caBytes = [Convert]::FromBase64String(($encodedCa -join ''))
             if ($caBytes.Length -eq 0) { throw 'The public test CA is empty.' }
             [IO.File]::WriteAllBytes($caPath, $caBytes)
-            docker exec $fixture cat /run/oxidex/password | & .\experiments\postgres-tls\target\debug\postgres-tls.exe $port $caPath
-            if ($LASTEXITCODE -ne 0) { throw 'TLS validation failed.' }
+            if ($Core) {
+                $previousEncoding = $OutputEncoding
+                try {
+                    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                    & {
+                        $port
+                        $caPath
+                        docker exec $fixture cat /run/oxidex/password
+                        if ($LASTEXITCODE -ne 0) { throw 'Could not read fixture password.' }
+                    } | & $testBinary --ignored --exact $testName
+                    if ($LASTEXITCODE -ne 0) { throw 'Core connection validation failed.' }
+                } finally {
+                    $OutputEncoding = $previousEncoding
+                }
+            } else {
+                docker exec $fixture cat /run/oxidex/password | & .\experiments\postgres-tls\target\debug\postgres-tls.exe $port $caPath
+                if ($LASTEXITCODE -ne 0) { throw 'TLS validation failed.' }
+            }
         } finally {
             Remove-Item -LiteralPath $caPath -Force
         }

@@ -1,10 +1,13 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use rustls::{RootCertStore, pki_types::ServerName};
+use zeroize::Zeroizing;
 
 use crate::error::ConfigError;
 
-/// TLS policy for a future PostgreSQL connection.
+/// TLS policy for a PostgreSQL connection.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TlsPolicy {
     /// Require encryption and verify the certificate chain and server identity.
@@ -20,7 +23,8 @@ pub struct PostgresConfig {
     port: u16,
     database: String,
     username: String,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
+    private_roots: Option<RootCertStore>,
     tls_policy: TlsPolicy,
     connect_timeout: Duration,
 }
@@ -37,13 +41,16 @@ impl PostgresConfig {
         username: impl Into<String>,
         password: Option<String>,
     ) -> Result<Self, ConfigError> {
+        let password = password.map(Zeroizing::new);
         let mut host = host.into();
         if let Some(addr) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if addr.parse::<Ipv6Addr>().is_err() {
                 return Err(ConfigError::InvalidHost);
             }
             host = addr.to_owned();
-        } else if host.parse::<IpAddr>().is_err() && !is_hostname(&host) {
+        } else if host.parse::<IpAddr>().is_err()
+            && (!is_hostname(&host) || ServerName::try_from(host.as_str()).is_err())
+        {
             return Err(ConfigError::InvalidHost);
         }
 
@@ -65,6 +72,7 @@ impl PostgresConfig {
             database,
             username,
             password,
+            private_roots: None,
             tls_policy: TlsPolicy::default(),
             connect_timeout: Duration::from_secs(10),
         })
@@ -79,7 +87,7 @@ impl PostgresConfig {
     }
 
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
-        if timeout.is_zero() {
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
             return Err(ConfigError::InvalidConnectTimeout);
         }
         self.connect_timeout = timeout;
@@ -89,6 +97,21 @@ impl PostgresConfig {
     pub fn with_tls_policy(mut self, policy: TlsPolicy) -> Self {
         self.tls_policy = policy;
         self
+    }
+
+    /// Trust only this DER-encoded authority for this connection.
+    /// A private trust anchor cannot be combined with plaintext.
+    pub fn with_private_ca_der(mut self, certificate: &[u8]) -> Result<Self, ConfigError> {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(certificate.into())
+            .map_err(|_| ConfigError::InvalidCa)?;
+        self.private_roots = Some(roots);
+        Ok(self)
+    }
+
+    pub(crate) fn take_private_roots(&mut self) -> Option<RootCertStore> {
+        self.private_roots.take()
     }
 
     pub fn host(&self) -> &str {
@@ -108,8 +131,8 @@ impl PostgresConfig {
     }
 
     /// Borrows the password for authentication. Keep it out of logs and storage.
-    pub fn expose_password(&self) -> Option<&str> {
-        self.password.as_deref()
+    pub(crate) fn expose_password(&self) -> Option<&str> {
+        self.password.as_deref().map(String::as_str)
     }
 
     pub fn tls_policy(&self) -> TlsPolicy {
@@ -184,6 +207,28 @@ mod tests {
     }
 
     #[test]
+    fn preserves_distinct_unicode_sequences_and_tls_identities() {
+        let db = " \u{00e9} ";
+        let user = " e\u{301} ";
+        let secret = " \u{1f510}e\u{301}\t ";
+        let config = PostgresConfig::new("db.example.", db, user, Some(secret.into())).unwrap();
+        assert_eq!(config.database(), db);
+        assert_eq!(config.username(), user);
+        assert!(config.expose_password() == Some(secret));
+        assert_eq!(
+            ServerName::try_from(config.host()).unwrap().to_str(),
+            "db.example"
+        );
+        for host in ["127.0.0.1", "[::1]", "2001:db8::1"] {
+            let config = PostgresConfig::new(host, db, user, None).unwrap();
+            assert!(matches!(
+                ServerName::try_from(config.host()),
+                Ok(ServerName::IpAddress(_))
+            ));
+        }
+    }
+
+    #[test]
     fn validates_endpoints_and_startup_fields_without_echoing_input() {
         for host in [
             "",
@@ -191,6 +236,8 @@ mod tests {
             "postgres://db",
             "db:5432",
             "a..b",
+            "127.0.0.999",
+            "db.123.",
             "[localhost]",
             "db\0",
         ] {
@@ -234,6 +281,14 @@ mod tests {
         let invalid_timeout = create().with_connect_timeout(Duration::ZERO).unwrap_err();
         assert_eq!(invalid_port, ConfigError::InvalidPort);
         assert_eq!(invalid_timeout, ConfigError::InvalidConnectTimeout);
+        assert_eq!(
+            create().with_connect_timeout(Duration::MAX).unwrap_err(),
+            ConfigError::InvalidConnectTimeout
+        );
+        assert_eq!(
+            create().with_private_ca_der(b"secret-marker").unwrap_err(),
+            ConfigError::InvalidCa
+        );
         assert!(
             !format!("{invalid_port:?} {invalid_port} {invalid_timeout:?} {invalid_timeout}")
                 .contains("secret-marker")

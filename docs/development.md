@@ -192,7 +192,7 @@ try {
 
 The example requires password authentication. It checks acceptance of the supplied password and rejection of a differently constructed password with SQLSTATE `28P01`. It checks the PostgreSQL major version, opens two independent sessions, runs a SELECT, verifies temporary-table isolation and explicit `BEGIN`, `COMMIT`, and `ROLLBACK`, and requests cancellation after observing the sleeping query in `pg_stat_activity`. The original query must return SQLSTATE `57014` before the CLI reports confirmation. It then checks session reuse and closes both connections and their tasks. Temporary tables are removed when the sessions end.
 
-The loopback-only PoC uses `NoTls`, which is unsuitable for production. It exercises fixed fixture SQL and session-local tables. Shared-table isolation, TLS, editor SQL, streaming, and desktop integration remain outside this check. The example uses Tokio for asynchronous execution and tokio-postgres for connections, queries, and cancellation. Both are example-only dependencies. The core library exposes no PoC API.
+The loopback-only PoC uses `NoTls`, which is unsuitable for production. It exercises fixed fixture SQL and session-local tables. Shared-table isolation, TLS, editor SQL, streaming, and desktop integration remain outside this check. The example uses Tokio for asynchronous execution and tokio-postgres for connections, queries, and cancellation. The core library exposes no PoC API.
 
 ### 0.5A verification evidence
 
@@ -213,7 +213,7 @@ References: [PowerShell Read-Host](https://learn.microsoft.com/en-us/powershell/
 
 ## PostgreSQL driver validation (0.5B)
 
-Run the following from the repository root on Windows with the default Cargo target directory. The [driver example](../crates/oxidex-core/examples/postgres_driver.rs) uses the existing Tokio and tokio-postgres versions. It imports `futures-util` 0.3.34 directly as a development dependency to poll fallible row streams. Tokio's network and I/O features support the SSL refusal test. The [TLS package](../experiments/postgres-tls/Cargo.toml) has a separate lockfile so the experimental trust store, ring provider, and TLS adapter stay outside the core dependency graph.
+Run the following from the repository root on Windows with the default Cargo target directory. The [driver example](../crates/oxidex-core/examples/postgres_driver.rs) uses the existing Tokio and tokio-postgres versions. It imports `futures-util` 0.3.34 directly as a development dependency to poll fallible row streams. Tokio's network and I/O features support the SSL refusal test. The [TLS package](../experiments/postgres-tls/Cargo.toml) keeps its own manifest, lockfile and test trust configuration.
 
 Run the [Rust checks](#continuous-integration) before starting the database fixture.
 
@@ -243,7 +243,7 @@ The developer's live Windows run verified dynamic SQL, result boundaries and met
 
 After the Base64 extraction fix, the developer reported a complete Windows run of `postgres-validation.ps1` without errors. PostgreSQL confirmed TLS through `pg_stat_ssl` with a trusted CA and the correct hostname. The client returned the expected Rustls certificate errors for an untrusted issuer and an incorrect hostname.
 
-The Rust TLS client uses the locked ring provider and safe default protocol versions with the fixture CA and hostname verification. Rustls 0.23.49 deprecates the ring provider factory because ring lacks post-quantum algorithms. The experiment enables only ring, and `#[expect(deprecated)]` applies to that factory call. Reassess the provider when integrating TLS into the core. The fixture uses `SslMode::Require`, and connection errors propagate without a plaintext retry.
+The Rust TLS client uses the locked ring provider and safe default protocol versions with the fixture CA and hostname verification. Rustls 0.23.49 deprecates the ring provider factory because ring lacks post-quantum algorithms. The experiment enables only ring, and `#[expect(deprecated)]` applies to that factory call. The fixture uses `SslMode::Require`, and connection errors propagate without a plaintext retry.
 
 In the final review, the agent ran formatting, offline locked Clippy with `-D warnings`, and the test commands in both packages. The workspace ran six tests and the TLS package has zero unit tests. By inspection, the runner removes the temporary CA file and removes only the container identified by the successful `docker create` call, along with its anonymous volumes. Both operations are in `finally` blocks. The agent could not rerun Docker because the sandbox denied API access.
 
@@ -273,7 +273,37 @@ The live PostgreSQL and TLS fixture remains a manual check. The CI test commands
 
 `ConfigError` identifies the invalid setting without including input values. The constructor accepts ASCII DNS hostnames, including A-labels, and IPv4 or IPv6 literals. Brackets are removed from IPv6 hosts. Database and username must be nonempty. Both identifiers and an optional password reject NUL and preserve other characters, including whitespace and Unicode. A present empty password is distinct from an absent password in the configuration.
 
-The configuration takes ownership of the password and exposes it as a borrowed string through `expose_password` for authentication code. Debug output omits all input strings. Password storage is in memory for this API. Dropping a string releases its allocation without a memory erasure guarantee. The TLS policy records verification intent for the future connector.
+Only core code can borrow the password. The configuration uses `Zeroizing<String>` and omits all input strings from debug output. Driver and caller buffers remain outside this protection.
+
+## PostgreSQL connectivity and TLS (1.2)
+
+Use a Tokio runtime with I/O and timers enabled. Pass the owned configuration to `PostgresConnection::connect(config).await` and finish with `connection.close().await`. Both return a `Result` with a sanitized `ConnectionError`. A connection attempt uses the first resolved address once. A dual-stack host may require an explicit address with a matching certificate IP identity. The handle exposes no raw client.
+
+The default verifies the chain and identity against bundled Mozilla roots. For a private deployment, obtain the CA through a trusted channel and pass its DER bytes to `config.with_private_ca_der(&der)?` before connecting. This replaces the trust set for this attempt only. Do not combine it with `Disable`. See the [trust and provider decisions](architecture.md#postgresql-connectivity-and-tls-12).
+
+Run the [locked checks](#continuous-integration) first. The default suite uses loopback listeners and requires no database. Two additional tests are opt-in. For a TLS wire test with an ephemeral self-signed endpoint, use OpenSSL 3 on PATH. If needed, prepend Git for Windows' OpenSSL directory in the current shell.
+
+```powershell
+$env:Path = "C:\Program Files\Git\usr\bin;$env:Path"
+openssl version
+cargo test --locked -p oxidex-core --lib -- --ignored --exact connection::tests::ephemeral_tls_identity_and_trust
+```
+
+Expect one passing test. The key and certificate are generated in memory. An IPv4 loopback socket carries the handshakes. The test varies the verified DNS or IP identity independently, including a trailing DNS dot and an IPv6 identity. It checks both accepted and rejected handshakes and watches for a second connection.
+
+For live authentication, use Docker Desktop with a Linux engine and a PowerShell session that allows local scripts. From the repository root, run the [isolated fixture](../experiments/postgres-validation.ps1) in core mode.
+
+```powershell
+.\experiments\postgres-validation.ps1 -Core
+```
+
+Expect `connection::tests::postgres_17_fixture` to pass. Core mode starts a fresh PostgreSQL 17 container on a random loopback port with a one-day server certificate for localhost and 127.0.0.1 signed by a temporary private CA. It pipes the port, public CA path and generated password to the test binary over UTF-8 stdin. It checks verified login, rejection of an invalid password, unknown issuer and wrong name, explicit plaintext login and orderly closure. The runner removes the temporary public CA and the container it created. It leaves the development database untouched. Running without switches retains the 0.5B workflow.
+
+### 1.2 verification record
+
+The agent passed formatting, locked offline build, Clippy with warnings denied and tests for both packages on Windows. The workspace passed 16 tests with two opt-in tests skipped. The independent TLS package has zero unit tests. Loopback checks included SSL refusal before startup, plaintext password exchange only after a challenge, missing credentials, SQLSTATE classification, transport loss, stalled negotiation and authentication, socket release, task termination and sanitized errors. The separate OpenSSL wire test passed.
+
+The sandbox blocked crates.io. Cargo generated the registry lockfile using the official index metadata. Local verification used a temporary Cargo path override for the [official webpki-roots 1.0.12 source](https://github.com/rustls/webpki-roots/blob/v/1.0.12/webpki-roots/src/lib.rs) with a matching Git blob hash. Repeat the normal locked fetch and checks without overrides. PowerShell syntax and test binary discovery passed. Script execution policy and Docker API access blocked live validation. The earlier developer run of 0.5B covers the experimental client only. The 1.2 PostgreSQL 17 run and CI remain pending.
 
 ## Verification record
 

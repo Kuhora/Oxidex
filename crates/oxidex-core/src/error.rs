@@ -13,6 +13,25 @@ pub enum ConfigError {
     InvalidUsername,
     #[error("password must contain no NUL characters")]
     InvalidPassword,
-    #[error("connection timeout must be greater than zero")]
+    #[error("invalid private trust anchor")]
+    InvalidCa,
+    #[error("connection timeout must be positive and representable")]
     InvalidConnectTimeout,
+}
+
+/// Connection failures never retain the server response or the driver error.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConnectionError {
+    #[error("PostgreSQL authentication failed")]
+    Authentication,
+    #[error("PostgreSQL TLS negotiation or verification failed")]
+    Tls,
+    #[error("PostgreSQL connection timed out")]
+    Timeout,
+    #[error("PostgreSQL transport failed")]
+    Transport,
+    #[error("PostgreSQL connection failed")]
+    Connection,
+    #[error("PostgreSQL connection did not shut down cleanly")]
+    Shutdown,
 }

@@ -2,7 +2,7 @@
 
 Sprint 00 is complete and Sprint 01 is in progress. The two Windows CI jobs completed with `success` for commit `cd36c65f2f9288b11993d6aa818b7c86810b58be`. See [CI run 48913254557](https://github.com/Kuhora/Oxidex/actions/runs/48913254557).
 
-Open validation carried forward includes an independent fresh Windows setup, separate Rust exercise evidence, production TLS trust and provider decisions, session shutdown, total process memory, and end-to-end backpressure. Release packaging remains future work.
+Open validation carried forward includes an independent fresh Windows setup, separate Rust exercise evidence, session shutdown, total process memory, and end-to-end backpressure. Revisit Windows trust updates, revocation and post-quantum provider support before distribution. Release packaging remains future work.
 
 ## Sprint milestones
 
@@ -39,4 +39,5 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 
 | Item | Scope | Recorded progress |
 | --- | --- | --- |
-| 1.1 | Connection configuration and typed errors | Implemented validated PostgreSQL settings, secure TLS defaults, in-memory password ownership, and sanitized validation errors. Connection establishment remains a Sprint 01 follow-up. |
+| 1.1 | Connection configuration and typed errors | Implemented validated PostgreSQL settings, secure TLS defaults, in-memory password ownership, and sanitized validation errors. |
+| 1.2 | PostgreSQL connectivity and TLS | Implemented single-attempt connection establishment, full TLS verification, private trust anchors, sanitized failures and explicit shutdown. Local loopback and ephemeral TLS tests passed. The [verification record](development.md#12-verification-record) lists the pending normal registry build, PostgreSQL 17 fixture and CI checks. |
