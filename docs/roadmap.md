@@ -1,6 +1,6 @@
 # Oxidex roadmap
 
-Sprint 00 is complete and Sprint 01 is in progress. The two Windows CI jobs completed with `success` for commit `cd36c65f2f9288b11993d6aa818b7c86810b58be`. See [CI run 48913254557](https://github.com/Kuhora/Oxidex/actions/runs/48913254557).
+Sprints 00 and 01 are complete. Sprint 02 is in progress. Both Windows jobs completed with `success` for Sprint 01 commit `651b726170cc25b7c4528f43726c67fd1f609853`. See [Sprint 01 CI run 48928212120](https://github.com/Kuhora/Oxidex/actions/runs/48928212120) and [Sprint 00 CI run 48913254557](https://github.com/Kuhora/Oxidex/actions/runs/48913254557).
 
 Open validation carried forward includes an independent fresh Windows setup, separate Rust exercise evidence, session shutdown, total process memory, and end-to-end backpressure. Revisit Windows trust updates, revocation and post-quantum provider support before distribution. Release packaging remains future work.
 
@@ -42,4 +42,14 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 | 1.1 | Connection configuration and typed errors | Implemented validated PostgreSQL settings, secure TLS defaults, in-memory password ownership, and sanitized validation errors. |
 | 1.2 | PostgreSQL connectivity and TLS | Approved by the developer on Windows. Official Cargo fetch, build, formatting, Clippy, 16 standard tests and the PostgreSQL 17 connector fixture passed. The disposable container was removed and the existing environment was preserved. See the [verification record](development.md#12-verification-record). |
 | 1.3 | PostgreSQL session management | The developer reported 24 standard tests and both PostgreSQL 17 tests passing on Windows, including backend isolation, capacity reuse and fixture cleanup. See the [1.3 verification record](development.md#13-verification-record). |
-| 1.4 | Lifecycle and integration audit | Reproduced and corrected A01. Added terminal manager shutdown, bounded cleanup waits and a trace privacy check. Local checks passed. The [expanded PostgreSQL 17 fixture](development.md#lifecycle-and-integration-audit-14) and corresponding CI must pass before Sprint 01 closes. |
+| 1.4 | Lifecycle and integration audit | Corrected A01 and added terminal manager shutdown. The developer passed all three PostgreSQL 17 tests and removed the fixture. CI passed on the closing commit. See the [Sprint 01 closeout](development.md#sprint-01-closeout). |
+
+## Sprint 02 work items
+
+| Item | Scope | Recorded progress |
+| --- | --- | --- |
+| 2.1 | Execution contracts and protocol strategy | PostgreSQL request, value, limit and event contracts implemented. Protocol constraints and integration obligations recorded. |
+| 2.2 | SQL execution and PostgreSQL value decoding | Planned |
+| 2.3 | Streaming, backpressure and result limits | Planned |
+| 2.4 | Cancellation, timeout and transaction state | Planned |
+| 2.5 | Integrated audit and performance validation | Planned |

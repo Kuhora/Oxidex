@@ -376,7 +376,25 @@ The agent passed locked fetch, build, formatting, Clippy with warnings denied an
 
 The isolated privacy test enabled TRACE, observed driver logging and detected no synthetic marker in formatted log messages during a loopback password challenge and server notice. This test does not exercise SQL logging or production diagnostics.
 
-The sandbox denied Docker API access and the local execution policy was restricted. The new PostgreSQL 17 lifecycle run and corresponding GitHub CI remain pending.
+The sandbox denied Docker API access during the agent's 1.4 run and the local execution policy was restricted.
+
+### Sprint 01 closeout
+
+Commit `651b726170cc25b7c4528f43726c67fd1f609853` passed 33 standard tests on Windows. The agent ran the ephemeral TLS test separately and it passed. The developer confirmed that `postgres_17_fixture`, `postgres_17_sessions` and `postgres_17_lifecycle` passed. The disposable fixture was removed and the existing development environment was preserved.
+
+GitHub reported `success` for the run and for both Windows jobs, Core workspace and PostgreSQL TLS experiment. See [CI run 48928212120](https://github.com/Kuhora/Oxidex/actions/runs/48928212120).
+
+## Execution contracts and protocol strategy (2.1)
+
+Use the `oxidex_core::execution` types to describe requests and events. Select `Sql::Statement` for a single statement with optional bind values or `Sql::Script` for an explicitly selected script. Use separate nonzero request and query IDs for correlation. The caller owns ID allocation. See the [protocol and security contract](architecture.md#execution-contracts-and-protocol-strategy-21).
+
+The contract tests require no database. Run them from the workspace root and use the [locked checks](#continuous-integration) for the full workspace.
+
+```powershell
+cargo test --locked -p oxidex-core --lib execution::tests::
+```
+
+The tests cover limit boundaries, batch and array shapes, exact value storage, redaction and event representations. The contract alone does not enforce cumulative retention or validate a live event stream.
 
 ## Verification record
 

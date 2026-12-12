@@ -5,6 +5,7 @@
 mod config;
 mod connection;
 mod error;
+pub mod execution;
 mod session;
 
 pub use config::{PostgresConfig, TlsPolicy};
