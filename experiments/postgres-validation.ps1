@@ -1,7 +1,87 @@
 # Run from the repository root with Docker Desktop using Linux containers.
-param([switch]$SkipTls, [switch]$Core)
+param([switch]$SkipTls, [switch]$Core, [switch]$Benchmark, [switch]$BenchmarkSmoke)
 
 $ErrorActionPreference = 'Stop'
+function Read-BenchmarkLine($Process, [string]$Prefix) {
+    for ($i = 0; $i -lt 20; $i++) {
+        $read = $Process.StandardOutput.ReadLineAsync()
+        if (!$read.Wait(120000)) { throw 'Benchmark output timed out.' }
+        $line = $read.Result
+        if ($null -eq $line) { break }
+        if ($line.StartsWith($Prefix)) { return $line }
+    }
+    throw 'Missing benchmark barrier.'
+}
+
+function Invoke-BenchmarkSample([string]$Case, [int]$Iteration) {
+    $process = New-Object System.Diagnostics.Process
+    $info = $process.StartInfo
+    $info.FileName = $testBinary
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.Arguments = "--ignored --exact $benchmarkTest --nocapture"
+    $info.EnvironmentVariables['OXIDEX_BENCH_CASE'] = $Case
+    $started = $false
+    try {
+        $started = $process.Start()
+        if (!$started) { throw 'Cannot start benchmark.' }
+        $inputPipe = $process.StandardInput.BaseStream
+        $writer = [IO.StreamWriter]::new($inputPipe, [Text.UTF8Encoding]::new($false))
+        $writer.AutoFlush = $true
+        if (!$BenchmarkSmoke) {
+            $writer.WriteLine([string]$port)
+            $writer.WriteLine($caPath)
+            docker exec $fixture cat /run/oxidex/password | ForEach-Object { $writer.WriteLine($_) }
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read fixture password.' }
+        }
+        [void](Read-BenchmarkLine $process 'OXIDEX_READY')
+        $process.Refresh()
+        $baseline = $process.WorkingSet64
+        $writer.WriteLine('continue')
+        $result = Read-BenchmarkLine $process 'OXIDEX_RESULT '
+        $process.Refresh()
+        $peak = $process.PeakWorkingSet64
+        $writer.WriteLine('continue')
+        if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Benchmark failed.' }
+        if ($Iteration -gt 0) {
+            $metrics = $result.Substring('OXIDEX_RESULT '.Length)
+            Write-Output "$Case,$Iteration,$metrics,$baseline,$peak"
+        }
+    } finally {
+        if ($started -and !$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
+function Invoke-BenchmarkMatrix {
+    Write-Output 'case,iteration,first_us,terminal_us,delivered_rows,delivered_bytes,delivered_rows_s,cancel_us,cleanup_us,baseline_ws_bytes,peak_ws_bytes'
+    $cases = @('rows100','rows1000','rows10000','rows100000','rows1000000',
+        'field64k','field1m','field16m','parallel5','parallel10','parallel20',
+        'slow','pause','cancel-execute','cancel-stream')
+    if ($BenchmarkSmoke) { $cases = @('smoke-rows100','smoke-field16m','smoke-cancel-stream') }
+    foreach ($case in $cases) {
+        foreach ($iteration in 0..3) { Invoke-BenchmarkSample $case $iteration }
+    }
+}
+
+if ($Benchmark -or $BenchmarkSmoke) {
+    if ($Core -or $SkipTls -or ($Benchmark -and $BenchmarkSmoke)) { throw 'Choose one benchmark mode alone.' }
+    $benchmarkTest = 'session::tests::execution::benchmark::release_measurement'
+    $testBinary = cargo test --locked -p oxidex-core --lib --release --no-run --message-format=json |
+        ForEach-Object {
+            $artifact = $_ | ConvertFrom-Json
+            if ($artifact.target.name -eq 'oxidex_core' -and $artifact.profile.test) { $artifact.executable }
+        }
+    if ($LASTEXITCODE -ne 0 -or !$testBinary) { throw 'Release benchmark build failed.' }
+    $tests = & $testBinary --list --ignored
+    if ($LASTEXITCODE -ne 0 -or $tests -notcontains "${benchmarkTest}: test") { throw 'Missing benchmark.' }
+    if ($BenchmarkSmoke) {
+        Invoke-BenchmarkMatrix
+        return
+    }
+}
 if ($Core -and $SkipTls) { throw 'Core validation requires TLS.' }
 if ($Core) {
     $testBinary = cargo test --locked -p oxidex-core --lib --no-run --message-format=json |
@@ -19,17 +99,18 @@ if ($Core) {
         'session::tests::execution::postgres_17_execution'
         'session::tests::execution::streaming::postgres_17_streaming'
         'session::tests::execution::cancellation::postgres_17_cancellation'
+        'session::tests::execution::audit::postgres_17_audit'
     )
     $tests = & $testBinary --list --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Core test discovery failed.' }
     foreach ($testName in $testNames) {
         if ($tests -notcontains "${testName}: test") { throw "Missing test $testName." }
     }
-} else {
+} elseif (!$Benchmark) {
     cargo build --locked --example postgres_driver
     if ($LASTEXITCODE -ne 0) { throw 'Driver example build failed.' }
 }
-if (!$Core -and !$SkipTls) {
+if (!$Benchmark -and !$Core -and !$SkipTls) {
     cargo build --locked --manifest-path experiments/postgres-tls/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'TLS experiment build failed.' }
 }
@@ -72,7 +153,7 @@ try {
         throw 'Expected a loopback port mapping.'
     }
     $port = $Matches[1]
-    if (!$Core) {
+    if (!$Core -and !$Benchmark) {
         docker exec $fixture cat /run/oxidex/password | & .\target\debug\examples\postgres_driver.exe $port
         if ($LASTEXITCODE -ne 0) { throw 'Driver validation failed.' }
     }
@@ -84,7 +165,14 @@ try {
             $caBytes = [Convert]::FromBase64String(($encodedCa -join ''))
             if ($caBytes.Length -eq 0) { throw 'The public test CA is empty.' }
             [IO.File]::WriteAllBytes($caPath, $caBytes)
-            if ($Core) {
+            if ($Benchmark) {
+                $version = docker exec $fixture postgres --version
+                if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) 17\.') { throw 'Expected PostgreSQL 17.' }
+                Write-Host $version
+                docker inspect --format '{{.Image}}' $fixture | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw 'Image inspection failed.' }
+                Invoke-BenchmarkMatrix
+            } elseif ($Core) {
                 $previousEncoding = $OutputEncoding
                 try {
                     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)

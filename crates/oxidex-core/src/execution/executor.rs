@@ -1,6 +1,6 @@
 use futures_util::TryStreamExt;
 use std::pin::pin;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::{Client, SimpleQueryMessage, Statement};
 
 use super::codec::{self, Fault, Parameter, Raw};
@@ -52,6 +52,44 @@ impl Finish {
     }
 }
 
+// A separate completion slot survives a full data queue and runtime task
+// cancellation. The guard drops before the output sender, so an observable
+// Terminal cannot race unlocking the exclusive session slot.
+struct Producer {
+    guard: ExecutionGuard,
+    output: Output,
+    finish: Finish,
+    done: Option<oneshot::Sender<Finish>>,
+    safe: bool,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        let mut finish = std::mem::replace(
+            &mut self.finish,
+            Finish::interrupted(UnknownReason::ProtocolLost),
+        );
+        let discard = matches!(
+            finish.outcome,
+            ExecutionOutcome::Unknown(UnknownReason::ProtocolLost)
+        );
+        let (reusable, origin) = self.guard.release(self.safe, discard);
+        if reusable {
+            finish.report.session = SessionDisposition::Reusable;
+        }
+        finish.report.cancellation = origin;
+        finish.tail = self.output.tail();
+        finish.omitted = self.output.omitted;
+        finish.encoding_changed = self.guard.encoding_changed();
+        finish.report.output_complete = !self.output.incomplete
+            && finish.omitted.is_none()
+            && finish.outcome == ExecutionOutcome::Succeeded;
+        if let Some(done) = self.done.take() {
+            let _ = done.send(finish);
+        }
+    }
+}
+
 /// One receiver owns delivery. Dropping it wakes the producer even during driver I/O.
 #[must_use = "dropping the execution stream abandons delivery"]
 pub struct ExecutionStream {
@@ -62,7 +100,7 @@ pub struct ExecutionStream {
     notified: bool,
     report: Option<ExecutionReport>,
     events: mpsc::Receiver<ExecutionEventKind>,
-    task: Option<JoinHandle<Finish>>,
+    completion: Option<oneshot::Receiver<Finish>>,
     finish: Option<Finish>,
 }
 
@@ -96,15 +134,15 @@ impl ExecutionStream {
         } else if let Some(kind) = self.next_event().await {
             kind
         } else {
-            if let Some(task) = &mut self.task {
-                self.finish = Some(task.await.unwrap_or_else(|_| {
+            if let Some(completion) = &mut self.completion {
+                self.finish = Some(completion.await.unwrap_or_else(|_| {
                     let mut lost = Finish::interrupted(UnknownReason::ProtocolLost);
                     lost.report.submission = Submission::Unknown;
                     lost.report.delivery = CancelDelivery::Unknown;
                     lost.report.cancellation = self.signals.borrow().map(|s| s.origin);
                     lost
                 }));
-                self.task = None;
+                self.completion = None;
             }
             let finish = self.finish.as_mut()?;
             if let Some(origin) = finish.report.cancellation.filter(|_| !self.notified) {
@@ -137,37 +175,40 @@ impl SessionManager {
         let sql = match &request.sql {
             Sql::Statement { sql, .. } | Sql::Script(sql) => sql,
         };
-        if sql.contains('\0') || sql.len() > i32::MAX as usize - 64 {
+        if sql.len() > MAX_BYTES || sql.contains('\0') {
             return Err(ExecutionError::InvalidSql);
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| ExecutionError::RuntimeUnavailable)?;
-        let (mut guard, closing) =
+        if let Sql::Statement { parameters, .. } = &request.sql {
+            codec::validate_parameters(parameters)?;
+        }
+        let (guard, closing) =
             self.admit_execution(request.session_id, request.options.timeout())?;
         let signals = guard.control.subscribe();
         let query_id = guard.query;
         let request_id = request.request_id;
         let (tx, events) = mpsc::channel(1);
-        let task = runtime.spawn(async move {
-            let mut output = Output::new(tx.clone(), request.options, guard.control.clone());
-            let mut finish = Finish::interrupted(UnknownReason::SessionClosing);
-            let safe = tokio::select! {
+        let (done, completion) = oneshot::channel();
+        let mut producer = Producer {
+            output: Output::new(tx.clone(), request.options, guard.control.clone()),
+            guard,
+            finish: Finish::interrupted(UnknownReason::ProtocolLost),
+            done: Some(done),
+            safe: false,
+        };
+        runtime.spawn(async move {
+            let p = &mut producer;
+            tokio::select! {
                 biased;
-                _ = closing => false,
-                _ = tx.closed() => false,
-                safe = run(&guard, request.sql, &mut output, &mut finish) => safe,
-            };
-            if guard.release(safe) {
-                finish.report.session = SessionDisposition::Reusable;
+                _ = closing => {
+                    if p.finish.outcome == ExecutionOutcome::Unknown(UnknownReason::ProtocolLost) {
+                        p.finish.outcome = ExecutionOutcome::Unknown(UnknownReason::SessionClosing);
+                    }
+                },
+                _ = tx.closed() => p.finish.outcome = ExecutionOutcome::Unknown(UnknownReason::SessionClosing),
+                safe = run(&p.guard, request.sql, &mut p.output, &mut p.finish) => p.safe = safe,
             }
-            finish.report.cancellation = guard.control.current().map(|s| s.origin);
-            finish.tail = output.tail();
-            finish.omitted = output.omitted;
-            finish.encoding_changed = guard.encoding_changed();
-            finish.report.output_complete = !output.incomplete
-                && finish.omitted.is_none()
-                && finish.outcome == ExecutionOutcome::Succeeded;
-            finish
         });
         Ok(ExecutionStream {
             query_id,
@@ -177,14 +218,11 @@ impl SessionManager {
             notified: false,
             report: None,
             events,
-            task: Some(task),
+            completion: Some(completion),
             finish: None,
         })
     }
 }
-
-const TRANSPORT: Duration = Duration::from_secs(1);
-const GRACE: Duration = Duration::from_secs(3);
 
 // Only the producer polls the original operation and the cancel transport.
 // Dropping either on shutdown cannot leave an independently running cancel task.
@@ -208,7 +246,7 @@ async fn phase<T>(
         signal = control.wait() => signal,
     };
 
-    let send_by = signal.at + TRANSPORT;
+    let send_by = signal.send_by;
     if tokio::time::Instant::now() < send_by {
         *delivery = CancelDelivery::Interrupted;
         tokio::select! {
@@ -225,7 +263,7 @@ async fn phase<T>(
     }
     tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(signal.at + GRACE) => Err(Failure::Unconfirmed(signal.origin)),
+        _ = tokio::time::sleep_until(signal.confirm_by) => Err(Failure::Unconfirmed(signal.origin)),
         result = &mut original => result,
     }
 }
@@ -240,7 +278,7 @@ async fn fence(guard: &ExecutionGuard) -> bool {
     tokio::select! {
         biased;
         signal = guard.control.wait() => {
-            matches!(tokio::time::timeout_at(signal.at + GRACE, sync).await, Ok(Ok(Ok(()))))
+            matches!(tokio::time::timeout_at(signal.confirm_by, sync).await, Ok(Ok(Ok(()))))
         }
         result = &mut sync => matches!(result, Ok(Ok(()))),
     }

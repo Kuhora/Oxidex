@@ -654,5 +654,7 @@ async fn stopping_at_first_row_retires_the_connection_and_keeps_capacity_until_c
     .unwrap();
 }
 
+mod audit;
+mod benchmark;
 mod cancellation;
 mod streaming;

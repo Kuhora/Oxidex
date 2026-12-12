@@ -43,6 +43,52 @@ impl ToSql for Parameter<'_> {
     to_sql_checked!();
 }
 
+// Bound work and copies before Prepare. Six bytes cover the format and
+// length words of a Bind parameter. Reserve the fixed Bind fields separately.
+pub(super) fn validate_parameters(values: &[Value]) -> Result<(), ExecutionError> {
+    use ExecutionError::InvalidParameters;
+    if values.len() > u16::MAX as usize {
+        return Err(InvalidParameters);
+    }
+    let mut left = super::MAX_BYTES - 64;
+    for value in values {
+        left = left.checked_sub(6).ok_or(InvalidParameters)?;
+        if let Value::Array(array) = value {
+            left = left
+                .checked_sub(12 + 8 * array.dimensions.len())
+                .ok_or(InvalidParameters)?;
+            if array.elements.len() > left / 4 {
+                return Err(InvalidParameters);
+            }
+            for item in &array.elements {
+                left = left.checked_sub(4).ok_or(InvalidParameters)?;
+                charge_scalar(&mut left, item)?;
+            }
+        } else {
+            charge_scalar(&mut left, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn charge_scalar(left: &mut usize, value: &Value) -> Result<(), ExecutionError> {
+    use ExecutionError::InvalidParameters;
+    let bytes = match value {
+        Value::Text(s) | Value::Json(s) => s.len(),
+        Value::Jsonb(s) => s.len().checked_add(1).ok_or(InvalidParameters)?,
+        Value::Bytea(bytes) => bytes.len(),
+        Value::Numeric(s) => s.len().checked_add(12).ok_or(InvalidParameters)?,
+        Value::Null => 0,
+        Value::Array(_)
+        | Value::UnverifiedText { .. }
+        | Value::ScriptField(_)
+        | Value::Undecodable(_) => return Err(InvalidParameters),
+        _ => 16,
+    };
+    *left = left.checked_sub(bytes).ok_or(InvalidParameters)?;
+    Ok(())
+}
+
 fn scalar(ty: &Type) -> bool {
     matches!(
         *ty,
@@ -157,17 +203,13 @@ fn fixed<const N: usize>(raw: &[u8]) -> Result<[u8; N], Fault> {
 }
 
 pub(super) fn text(raw: &[u8], format: TextFormat) -> Result<Value, Fault> {
-    if raw.contains(&0) {
-        return Err(INVALID);
-    }
-    let utf8 = std::str::from_utf8(raw).map_err(|_| INVALID)?;
-    if !raw.is_ascii() {
+    if !raw.is_ascii() || raw.contains(&0) {
         return Ok(Value::UnverifiedText {
             format,
             bytes: raw.to_vec(),
         });
     }
-    let value = utf8.to_owned();
+    let value = std::str::from_utf8(raw).map_err(|_| INVALID)?.to_owned();
     Ok(match format {
         TextFormat::Text => Value::Text(value),
         TextFormat::Script => Value::ScriptField(value),

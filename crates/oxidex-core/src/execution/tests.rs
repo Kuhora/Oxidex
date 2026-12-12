@@ -347,7 +347,6 @@ fn malformed_binary_arrays_and_fields_fail_without_unbounded_reservation() {
         (Type::INT8, &[0; 9]),
         (Type::UUID, &[0; 15]),
         (Type::JSONB, &[2, 123, 125]),
-        (Type::TEXT, &[0xff]),
         (Type::DATE, &i32::MAX.wrapping_sub(1).to_be_bytes()),
     ] {
         assert!(codec::decode(&ty, bytes, &mut 1024).is_err());
@@ -396,4 +395,85 @@ fn malformed_binary_arrays_and_fields_fail_without_unbounded_reservation() {
     ] {
         assert!(ArrayValue::new(dimensions, vec![Value::Null]).is_err());
     }
+}
+
+#[test]
+fn invalid_extended_text_is_bounded_exact_and_never_rebound() {
+    use tokio_postgres::types::Type;
+    for (ty, raw, format) in [
+        (Type::TEXT, &[0xff][..], TextFormat::Text),
+        (Type::JSON, &[0xff][..], TextFormat::Json),
+        (Type::JSONB, &[1, 0xff][..], TextFormat::Jsonb),
+    ] {
+        let mut budget = raw.len();
+        let value = codec::decode(&ty, raw, &mut budget).unwrap();
+        assert_eq!(budget, 0);
+        assert_eq!(
+            value,
+            Value::UnverifiedText {
+                format,
+                bytes: vec![0xff]
+            }
+        );
+        assert_eq!(
+            codec::decode(&ty, raw, &mut (raw.len() - 1)),
+            Err(codec::Fault::Limit)
+        );
+        assert_eq!(
+            codec::validate_parameters(&[value]),
+            Err(ExecutionError::InvalidParameters)
+        );
+    }
+    let mut bytes = Vec::new();
+    for n in [1i32, 0, 25, 1, -2, 1] {
+        bytes.extend(n.to_be_bytes());
+    }
+    bytes.push(0xff);
+    let Value::Array(array) = codec::decode(&Type::TEXT_ARRAY, &bytes, &mut 1024).unwrap() else {
+        panic!()
+    };
+    assert_eq!(array.dimensions()[0].lower_bound, -2);
+    assert_eq!(
+        array.elements()[0],
+        Value::UnverifiedText {
+            format: TextFormat::Text,
+            bytes: vec![255]
+        }
+    );
+}
+
+#[test]
+fn bind_budget_checks_count_and_aggregate_storage_before_driver_copy() {
+    let mut values: Vec<_> = (0..u16::MAX).map(|_| Value::Null).collect();
+    assert!(codec::validate_parameters(&values).is_ok());
+    values.push(Value::Null);
+    assert_eq!(
+        codec::validate_parameters(&values),
+        Err(ExecutionError::InvalidParameters)
+    );
+    let mut values = vec![Value::Bytea(vec![0; MAX_BYTES - 70])];
+    assert!(codec::validate_parameters(&values).is_ok());
+    values.push(Value::Null);
+    assert_eq!(
+        codec::validate_parameters(&values),
+        Err(ExecutionError::InvalidParameters)
+    );
+}
+
+#[test]
+fn extreme_instants_must_allow_the_entire_confirmation_window() {
+    let start = tokio::time::Instant::now();
+    let (mut lo, mut hi) = (0, u64::MAX);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if start.checked_add(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    assert!(start.checked_add(Duration::from_secs(lo)).is_some());
+    assert!(control::deadline(start, Duration::from_secs(lo)).is_none());
+    assert!(control::deadline(start, Duration::from_secs(lo - 3)).is_some());
+    assert!(Control::new(Duration::MAX).is_err());
 }

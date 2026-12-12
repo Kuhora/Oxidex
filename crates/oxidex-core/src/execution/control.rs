@@ -5,10 +5,21 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+const TRANSPORT: Duration = Duration::from_secs(1);
+const GRACE: Duration = Duration::from_secs(3);
+
+pub(super) fn deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    let end = start.checked_add(timeout)?;
+    end.checked_add(TRANSPORT)?;
+    end.checked_add(GRACE)?;
+    Some(end)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Signal {
     pub origin: CancelOrigin,
-    pub at: Instant,
+    pub send_by: Instant,
+    pub confirm_by: Instant,
 }
 
 /// First request wins. All waiters, including a blocked output producer,
@@ -22,9 +33,7 @@ pub(crate) struct Control {
 impl Control {
     pub(crate) fn new(timeout: Duration) -> Result<Self, ExecutionError> {
         Ok(Self {
-            deadline: Instant::now()
-                .checked_add(timeout)
-                .ok_or(ExecutionError::InvalidOptions)?,
+            deadline: deadline(Instant::now(), timeout).ok_or(ExecutionError::InvalidOptions)?,
             signal: watch::Sender::new(None),
         })
     }
@@ -35,20 +44,26 @@ impl Control {
                 return false;
             }
             let now = Instant::now();
-            *slot = Some(if now >= self.deadline {
-                Signal {
-                    origin: CancelOrigin::Timeout,
-                    at: self.deadline,
-                }
+            let (origin, at) = if now >= self.deadline {
+                (CancelOrigin::Timeout, self.deadline)
             } else {
-                Signal {
-                    origin: CancelOrigin::User,
-                    at: now,
-                }
+                (CancelOrigin::User, now)
+            };
+            // Admission checked both additions at the latest possible signal time.
+            *slot = Some(Signal {
+                origin,
+                send_by: at.checked_add(TRANSPORT).unwrap_or(at),
+                confirm_by: at.checked_add(GRACE).unwrap_or(at),
             });
             true
         });
         self.signal.borrow().unwrap().origin
+    }
+
+    // Called under the same lock as SessionManager::cancel, after the
+    // operation and its timers have stopped polling.
+    pub(crate) fn finish(&self) -> Option<CancelOrigin> {
+        self.current().map(|signal| signal.origin)
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Option<Signal>> {

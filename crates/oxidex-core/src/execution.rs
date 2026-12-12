@@ -16,11 +16,7 @@ pub const MAX_PENDING_BYTES: usize = 3 * MAX_BATCH_BYTES;
 const MAX_ROWS: usize = 1000;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-use std::{
-    fmt,
-    num::NonZeroU64,
-    time::{Duration, Instant},
-};
+use std::{fmt, num::NonZeroU64, time::Duration};
 
 use thiserror::Error;
 
@@ -97,7 +93,7 @@ impl ExecutionOptions {
         batch_rows: usize,
     ) -> Result<Self, ExecutionError> {
         if timeout.is_zero()
-            || Instant::now().checked_add(timeout).is_none()
+            || control::deadline(tokio::time::Instant::now(), timeout).is_none()
             || !(1..=MAX_ROWS).contains(&max_rows)
             || !(1..=MAX_BYTES).contains(&max_bytes)
             || !(1..=100.min(max_rows)).contains(&batch_rows)
@@ -198,6 +194,7 @@ pub enum Value {
     Float32Bits(u32),
     Float64Bits(u64),
     Text(String),
+    /// Exact textual payload, including invalid UTF-8. Never bind it back.
     /// Non-ASCII output cannot be attributed to an encoding from ParameterStatus alone.
     UnverifiedText {
         format: TextFormat,

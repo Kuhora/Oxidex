@@ -22,14 +22,14 @@ fn cancel(manager: &SessionManager, id: SessionId, query: QueryId) {
     );
 }
 
-async fn packet(server: &TcpListener) {
+pub(super) async fn packet(server: &TcpListener) {
     let (mut socket, _) = server.accept().await.unwrap();
     let mut packet = Vec::new();
     socket.read_to_end(&mut packet).await.unwrap();
     assert!(packet == b"\0\0\0\x10\x04\xd2\x16\x2epid1key1");
 }
 
-async fn error(peer: &mut TcpStream, code: &str) {
+pub(super) async fn error(peer: &mut TcpStream, code: &str) {
     send(
         peer,
         b'E',

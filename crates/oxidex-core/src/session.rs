@@ -8,7 +8,9 @@ use tokio::time::timeout;
 use tokio_postgres::Client;
 
 use crate::connection::{CancelTransport, ConnectionParts};
-use crate::execution::{CancelStatus, Control, ExecutionError, QueryId, TransactionState};
+use crate::execution::{
+    CancelOrigin, CancelStatus, Control, ExecutionError, QueryId, TransactionState,
+};
 use crate::{ConnectionError, PostgresConfig, SessionError};
 
 fn next_id() -> u64 {
@@ -120,6 +122,7 @@ impl Session {
 struct Slot {
     client: Option<Client>,
     transport: Option<CancelTransport>,
+    discard_io: bool,
     encoding_changed: Arc<AtomicBool>,
     reservation: Reservation,
 }
@@ -153,12 +156,18 @@ impl ExecutionGuard {
             .await
     }
 
-    // Remove the cancellation target before sampling the final report.
-    pub(crate) fn release(&mut self, synchronized: bool) -> bool {
+    // Freeze the evidence and remove the cancellation target in one critical section.
+    pub(crate) fn release(
+        &mut self,
+        synchronized: bool,
+        discard_io: bool,
+    ) -> (bool, Option<CancelOrigin>) {
+        self.slot.discard_io = discard_io;
         self.released = true;
         let reservation = &self.slot.reservation;
         if let Some(registry) = reservation.registry.upgrade() {
             let mut registry = registry.lock().unwrap();
+            let origin = self.control.finish();
             if let Some(session) = registry.sessions.get_mut(&reservation.id) {
                 if let Some(active) = &mut session.active {
                     debug_assert!(
@@ -174,19 +183,20 @@ impl ExecutionGuard {
                     && !self.client().is_closed()
                     && !self.encoding_changed()
                 {
-                    return true;
+                    return (true, origin);
                 }
                 session.stop();
             }
+            return (false, origin);
         }
-        false
+        (false, self.control.finish())
     }
 }
 
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         if !self.released {
-            self.release(false);
+            self.release(false, true);
         }
     }
 }
@@ -411,6 +421,7 @@ impl SessionManager {
         let slot = Arc::new(AsyncMutex::new(Slot {
             client: None,
             transport: None,
+            discard_io: false,
             encoding_changed: Arc::default(),
             reservation: Reservation {
                 registry: Arc::downgrade(&self.registry),
@@ -549,7 +560,12 @@ async fn drive(
     // owns the client and reservation until its own destruction.
     timeout(DRAIN, async {
         tokio::select! {
-            mut guard = slot.lock() => { drop(guard.client.take()); },
+            mut guard = slot.lock() => {
+                drop(guard.client.take());
+                // Unexpected protocol messages can include CopyInResponse.
+                // The backend may wait forever for input we will never send.
+                if guard.discard_io { return Ok(()); }
+            },
             result = &mut io => return result,
         }
         io.await
