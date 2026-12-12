@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use log::{LevelFilter, Log, Metadata, Record};
+use oxidex_core::execution::{DriverLogFilter, ExecutionError, ExecutionRequest, RequestId, Sql};
 use oxidex_core::{PostgresConfig, ProfileId, SessionManager, SessionState, TlsPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -37,6 +38,23 @@ async fn startup_password_and_server_notice_stay_out_of_driver_logs() {
     let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let manager = SessionManager::default();
     let id = manager.create_session(ProfileId::new()).unwrap();
+    // An existing, unfiltered logger cannot be silently replaced or trusted.
+    assert_eq!(
+        DriverLogFilter(None).install(),
+        Err(ExecutionError::LoggingPolicy)
+    );
+    let request = ExecutionRequest {
+        request_id: RequestId(std::num::NonZeroU64::MIN),
+        session_id: id,
+        sql: Sql::Script(MARKER.into()),
+        options: Default::default(),
+    };
+    assert_eq!(
+        manager
+            .execute(request, |_| panic!("unexpected admission"))
+            .await,
+        Err(ExecutionError::LoggingPolicy)
+    );
     let config = PostgresConfig::new("127.0.0.1", MARKER, MARKER, Some(MARKER.into()))
         .unwrap()
         .with_port(server.local_addr().unwrap().port())

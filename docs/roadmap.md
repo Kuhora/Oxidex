@@ -48,8 +48,8 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 
 | Item | Scope | Recorded progress |
 | --- | --- | --- |
-| 2.1 | Execution contracts and protocol strategy | PostgreSQL request, value, limit and event contracts implemented. Protocol constraints and integration obligations recorded. |
-| 2.2 | SQL execution and PostgreSQL value decoding | Planned |
+| 2.1 | Execution contracts and protocol strategy | PostgreSQL request, value, limit and event contracts implemented. The developer reported 37 standard tests passing. |
+| 2.2 | SQL execution and PostgreSQL value decoding | Implemented managed Statement and Script execution, binary decoding, parameter binding, driver log filtering and retirement on abandonment. The agent passed 46 standard tests. [PostgreSQL 17 integration](development.md#22-verification-record) and CI remain pending. |
 | 2.3 | Streaming, backpressure and result limits | Planned |
 | 2.4 | Cancellation, timeout and transaction state | Planned |
 | 2.5 | Integrated audit and performance validation | Planned |

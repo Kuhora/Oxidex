@@ -386,7 +386,7 @@ GitHub reported `success` for the run and for both Windows jobs, Core workspace 
 
 ## Execution contracts and protocol strategy (2.1)
 
-Use the `oxidex_core::execution` types to describe requests and events. Select `Sql::Statement` for a single statement with optional bind values or `Sql::Script` for an explicitly selected script. Use separate nonzero request and query IDs for correlation. The caller owns ID allocation. See the [protocol and security contract](architecture.md#execution-contracts-and-protocol-strategy-21).
+Use the `oxidex_core::execution` types to describe requests and events. Select `Sql::Statement` for a single statement with optional bind values or `Sql::Script` for an explicitly selected script. Supply a nonzero request ID. Since 2.2 the manager assigns the query ID at admission. See the [protocol and security contract](architecture.md#execution-contracts-and-protocol-strategy-21).
 
 The contract tests require no database. Run them from the workspace root and use the [locked checks](#continuous-integration) for the full workspace.
 
@@ -394,7 +394,30 @@ The contract tests require no database. Run them from the workspace root and use
 cargo test --locked -p oxidex-core --lib execution::tests::
 ```
 
-The tests cover limit boundaries, batch and array shapes, exact value storage, redaction and event representations. The contract alone does not enforce cumulative retention or validate a live event stream.
+The tests cover limit boundaries, batch and array shapes, exact value storage, redaction and event representations. The developer reported 37 standard tests passing for 2.1.
+
+## SQL execution and PostgreSQL value decoding (2.2)
+
+1. At host startup, explicitly call `DriverLogFilter(None).install()?` once to discard all logs, or install `DriverLogFilter(Some(&HOST_LOGGER))` with a static downstream logger. The host controls the maximum log level. Do this before installing any other logger or bridge. Conflicting installation and missing protection fail with `LoggingPolicy`.
+2. Open a managed session and construct an `ExecutionRequest` with its session ID, a caller request ID, SQL mode and options. Use positional parameters such as `$1::bigint` and `Value::BigInt` for a Statement. Script takes complete, trusted SQL and has no placeholders. Never interpolate untrusted input.
+3. Await `manager.execute(request, callback)`. The callback receives each owned event. Return `ControlFlow::Continue(())` promptly. A successful Rust return indicates delivery. Inspect `Terminal` for the SQL outcome, preserve earlier partial results and report truncation. Admission errors have no Started event.
+4. Returning `ControlFlow::Break(())` stops delivery. Dropping the future or abandoning a submitted stream before synchronization retires that session. Await close for cleanup and explicitly open a new session if needed. Never automatically repeat the operation. The options timeout is reserved for 2.4. See [execution and cleanup](architecture.md#sql-execution-and-postgresql-value-decoding-22).
+
+Run the [locked checks](#continuous-integration) plus the following commands at the repository root.
+
+```powershell
+cargo test --locked -p oxidex-core --lib execution::
+cargo test --locked -p oxidex-core --test privacy
+.\experiments\postgres-validation.ps1 -Core
+```
+
+The last command requires Docker Desktop with Linux containers and permission to run local scripts. It checks all four test names before creating the isolated PostgreSQL 17 server. The new `session::tests::execution::postgres_17_execution` test uses two TLS sessions, a new table, a temporary function and a restricted role inside a rolled-back transaction. It checks SELECT, DDL, DML, parameter round trips and rejection, empty results, script boundaries, partial failure, SQLSTATE, autocommit and explicit transactions. It also checks exclusivity, independent progress and consumer abandonment. The script removes the disposable container in its cleanup block. Never target the development database.
+
+### 2.2 verification record
+
+The agent passed locked builds, formatting and Clippy with warnings denied in both packages. The workspace passed 46 standard tests and skipped five opt-in tests. The independent TLS package has zero tests. The agent passed the ephemeral OpenSSL test separately. Four executor loopback tests passed in 20 consecutive runs. They exercise the real driver against controlled protocol responses, including TRACE filtering, partial output, loss before ReadyForQuery, budget resets, guard lifetime and capacity after abandonment.
+
+The agent verified PowerShell syntax and discovery of the four ignored PostgreSQL tests. The sandbox denied Docker API access and the local script execution policy was Restricted. The new PostgreSQL 17 run is pending. Loopback results provide no evidence of real SQL semantics, role permissions or transaction visibility.
 
 ## Verification record
 

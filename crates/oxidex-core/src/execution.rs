@@ -1,4 +1,10 @@
-//! PostgreSQL execution requests and events. These types perform no database I/O.
+//! PostgreSQL execution requests, events and driver integration.
+
+mod codec;
+mod executor;
+mod logging;
+mod numeric;
+pub use logging::DriverLogFilter;
 
 use std::{
     fmt,
@@ -10,9 +16,15 @@ use thiserror::Error;
 
 use crate::SessionId;
 
-/// Correlates one execution attempt. The caller assigns unique IDs.
+/// A process-local attempt ID assigned by the manager at admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct QueryId(pub NonZeroU64);
+pub struct QueryId(pub(crate) NonZeroU64);
+
+impl QueryId {
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
 
 /// Correlates a caller request independently of the execution it addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,7 +54,6 @@ impl Sql {
 #[derive(Debug)]
 pub struct ExecutionRequest {
     pub request_id: RequestId,
-    pub query_id: QueryId,
     pub session_id: SessionId,
     pub sql: Sql,
     pub options: ExecutionOptions,
@@ -156,6 +167,7 @@ pub enum DecodeIssue {
 /// Floats store IEEE bits. Dates use days and timestamps use microseconds
 /// relative to 2000-01-01.
 /// Timestamp is local wall time. TimestampTz stores a UTC instant.
+#[derive(PartialEq, Eq)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -182,6 +194,7 @@ pub enum Value {
 }
 
 /// A PostgreSQL array with dimensions, lower bounds and nullable elements.
+#[derive(PartialEq, Eq)]
 pub struct ArrayValue {
     dimensions: Vec<ArrayDimension>,
     elements: Vec<Value>,
@@ -206,7 +219,17 @@ impl ArrayValue {
                 .iter()
                 .try_fold(1usize, |count, dim| count.checked_mul(dim.length))
         };
-        if count != Some(elements.len()) {
+        if dimensions.len() > 6
+            || dimensions.iter().any(|d| {
+                d.length == 0
+                    || i32::try_from(d.length)
+                        .ok()
+                        .and_then(|len| d.lower_bound.checked_add(len))
+                        .is_none()
+            })
+            || count != Some(elements.len())
+            || elements.iter().any(|v| matches!(v, Value::Array(_)))
+        {
             return Err(ExecutionError::InvalidArray);
         }
         Ok(Self {
@@ -284,6 +307,7 @@ pub struct CommandCompletion {
 #[derive(Debug)]
 pub struct ExecutionEvent {
     pub query_id: QueryId,
+    pub request_id: RequestId,
     pub kind: ExecutionEventKind,
 }
 
@@ -310,6 +334,23 @@ pub enum ExecutionEventKind {
     Terminal(ExecutionOutcome),
 }
 
+/// Only the five ASCII SQLSTATE characters may cross the error boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SqlState([u8; 5]);
+
+impl SqlState {
+    fn parse(code: &str) -> Option<Self> {
+        let bytes = code.as_bytes().try_into().ok()?;
+        code.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .then_some(Self(bytes))
+    }
+
+    pub fn code(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("validated ASCII")
+    }
+}
+
 /// Fixed messages with no driver source, SQL or bind values.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ExecutionError {
@@ -324,7 +365,15 @@ pub enum ExecutionError {
     #[error("session already has an operation in progress")]
     Busy,
     #[error("PostgreSQL rejected the operation")]
-    ServerRejected,
+    ServerRejected(Option<SqlState>),
+    #[error("invalid PostgreSQL bind parameters")]
+    InvalidParameters,
+    #[error("invalid SQL input")]
+    InvalidSql,
+    #[error("the driver log filter must be installed before execution")]
+    LoggingPolicy,
+    #[error("execution consumer stopped")]
+    ConsumerStopped,
     #[error("operation is unsupported")]
     Unsupported,
     #[error("execution protocol failed")]

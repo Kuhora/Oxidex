@@ -8,6 +8,7 @@ use tokio::time::timeout;
 use tokio_postgres::Client;
 
 use crate::connection::ConnectionParts;
+use crate::execution::{ExecutionError, QueryId};
 use crate::{ConnectionError, PostgresConfig, SessionError};
 
 fn next_id() -> u64 {
@@ -65,6 +66,7 @@ struct Session {
 }
 
 struct Active {
+    query: Option<QueryId>,
     stop: Option<oneshot::Sender<()>>,
     done: Completion,
     slot: Weak<AsyncMutex<Slot>>,
@@ -109,6 +111,38 @@ impl Session {
 struct Slot {
     client: Option<Client>,
     reservation: Reservation,
+}
+
+/// A dropped execution without a protocol boundary poisons admission before
+/// its mutex unlocks. The worker retains the capacity charge during teardown.
+pub(crate) struct ExecutionGuard {
+    slot: OwnedMutexGuard<Slot>,
+    pub(crate) query: QueryId,
+    pub(crate) synchronized: bool,
+}
+
+impl ExecutionGuard {
+    pub(crate) fn client(&self) -> &Client {
+        self.slot.client.as_ref().expect("live operation")
+    }
+}
+
+impl Drop for ExecutionGuard {
+    fn drop(&mut self) {
+        let reservation = &self.slot.reservation;
+        if let Some(registry) = reservation.registry.upgrade() {
+            let mut registry = registry.lock().unwrap();
+            if let Some(session) = registry.sessions.get_mut(&reservation.id) {
+                if let Some(active) = &mut session.active {
+                    debug_assert_eq!(active.query, Some(self.query));
+                    active.query = None;
+                }
+                if !self.synchronized {
+                    session.stop();
+                }
+            }
+        }
+    }
 }
 
 struct Reservation {
@@ -246,6 +280,29 @@ impl SessionManager {
         Ok(guard)
     }
 
+    pub(crate) fn admit_execution(&self, id: SessionId) -> Result<ExecutionGuard, ExecutionError> {
+        let slot = self
+            .operation(id, SessionState::Connected)
+            .map_err(|error| match error {
+                SessionError::Busy => ExecutionError::Busy,
+                _ => ExecutionError::SessionUnavailable,
+            })?;
+        let mut registry = self.registry.lock().unwrap();
+        let active = registry
+            .sessions
+            .get_mut(&id)
+            .filter(|s| s.observed_state() == SessionState::Connected)
+            .and_then(|s| s.active.as_mut())
+            .ok_or(ExecutionError::SessionUnavailable)?;
+        let query = QueryId(next_id().try_into().expect("nonzero process ID"));
+        active.query = Some(query);
+        Ok(ExecutionGuard {
+            slot,
+            query,
+            synchronized: false,
+        })
+    }
+
     fn reserve(&self, id: SessionId) -> Result<Worker, SessionError> {
         let mut registry = self.registry.lock().unwrap();
         if registry.shutdown.is_some() {
@@ -283,6 +340,7 @@ impl SessionManager {
         let session = sessions.get_mut(&id).unwrap();
         session.state = SessionState::Connecting;
         session.active = Some(Active {
+            query: None,
             stop: Some(stop),
             done,
             slot: Arc::downgrade(&slot),

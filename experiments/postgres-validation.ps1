@@ -16,6 +16,7 @@ if ($Core) {
         'connection::tests::postgres_17_fixture'
         'session::tests::postgres_17_sessions'
         'session::tests::postgres_17_lifecycle'
+        'session::tests::execution::postgres_17_execution'
     )
     $tests = & $testBinary --list --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Core test discovery failed.' }

@@ -105,7 +105,6 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
     let marker = "private_marker";
     let request = ExecutionRequest {
         request_id: RequestId(id),
-        query_id: QueryId(id),
         session_id: SessionManager::default()
             .create_session(ProfileId::new())
             .unwrap(),
@@ -166,7 +165,8 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
     ];
     for kind in kinds {
         let event = ExecutionEvent {
-            query_id: request.query_id,
+            query_id: QueryId(id),
+            request_id: request.request_id,
             kind,
         };
         assert!(!format!("{event:#?}").contains(marker));
@@ -175,7 +175,209 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
         ExecutionOutcome::Cancelled,
         ExecutionOutcome::Unknown(UnknownReason::CancellationUnconfirmed)
     );
-    let error = ExecutionError::ServerRejected;
+    let error = ExecutionError::ServerRejected(SqlState::parse(marker));
     assert!(std::error::Error::source(&error).is_none());
     assert!(!format!("{error} {error:?} {:?}", Temporal::Finite(marker)).contains(marker));
+}
+
+use bytes::BytesMut;
+use tokio_postgres::types::{ToSql, Type};
+
+fn encoded(value: &Value, ty: &Type) -> Vec<u8> {
+    let mut buf = BytesMut::new();
+    codec::Parameter(value)
+        .to_sql_checked(ty, &mut buf)
+        .unwrap();
+    buf.to_vec()
+}
+
+#[test]
+fn sqlstate_allows_only_five_uppercase_ascii_digits_or_letters() {
+    for code in ["22P02", "42501", "P0001"] {
+        assert_eq!(SqlState::parse(code).unwrap().code(), code);
+    }
+    for code in ["", "12", "abcde", "22P02\n", "💬1", "12-34", "secret"] {
+        assert_eq!(SqlState::parse(code), None);
+    }
+}
+
+#[test]
+fn numeric_handles_sparse_groups_scale_and_special_values_exactly() {
+    assert_eq!(
+        numeric::decode(&[0, 0, 0, 0, 0xd0, 0, 0, 32]).unwrap(),
+        "Infinity"
+    );
+    for text in [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "-0.00001",
+        "0",
+        "1.000000",
+        "123456789012345678901234567890.000012300",
+        "-9999.9999",
+    ] {
+        let bytes = encoded(&Value::Numeric(text.into()), &Type::NUMERIC);
+        assert_eq!(numeric::decode(&bytes).unwrap(), text);
+    }
+    assert_eq!(
+        numeric::decode(&[0, 1, 255, 254, 0, 0, 0, 9, 0, 1]).unwrap(),
+        "0.000000010"
+    );
+    assert_eq!(numeric::decode(&[0, 0, 0, 0, 0, 0, 0, 3]).unwrap(), "0.000");
+    for invalid in [
+        &[0, 0, 0][..],
+        &[0, 1, 0, 0, 0, 0, 0, 0],
+        &[0, 1, 0, 0, 0, 0, 0, 0, 39, 16],
+        &[0, 0, 0, 0, 0x80, 0, 0, 0],
+        &[0, 0, 0, 0, 0, 0, 64, 0],
+        &[0, 1, 255, 255, 0, 0, 0, 1, 0, 1],
+        &[0, 1, 0, 0, 0xc0, 0, 0, 0, 0, 0],
+    ] {
+        assert!(numeric::decode(invalid).is_err());
+    }
+}
+
+fn matrix() -> Value {
+    Value::Array(
+        ArrayValue::new(
+            vec![
+                ArrayDimension {
+                    length: 2,
+                    lower_bound: -1,
+                },
+                ArrayDimension {
+                    length: 2,
+                    lower_bound: 3,
+                },
+            ],
+            vec![
+                Value::Int32(1),
+                Value::Null,
+                Value::Int32(-2),
+                Value::Int32(0),
+            ],
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn exact_binary_binding_and_decoding() {
+    for (ty, value) in [
+        (Type::BOOL, Value::Bool(true)),
+        (Type::INT2, Value::Int16(i16::MIN)),
+        (Type::INT4, Value::Int32(-99)),
+        (Type::INT8, Value::BigInt(i64::MAX)),
+        (
+            Type::FLOAT4,
+            Value::Float32Bits(f32::NEG_INFINITY.to_bits()),
+        ),
+        (Type::FLOAT8, Value::Float64Bits(0x7ff80000000000ab)),
+        (Type::TEXT, Value::Text("é雪".into())),
+        (Type::UUID, Value::Uuid([0xab; 16])),
+        (Type::BYTEA, Value::Bytea(vec![0, 255, 1])),
+        (Type::JSON, Value::Json("[9007199254740993]".into())),
+        (Type::JSONB, Value::Jsonb("null".into())),
+        (Type::DATE, Value::Date(Temporal::NegativeInfinity)),
+        (Type::TIMESTAMP, Value::Timestamp(Temporal::Finite(-123456))),
+        (
+            Type::TIMESTAMPTZ,
+            Value::TimestampTz(Temporal::PositiveInfinity),
+        ),
+        (Type::INT4_ARRAY, matrix()),
+        (
+            Type::INT4_ARRAY,
+            Value::Array(ArrayValue::new(vec![], vec![]).unwrap()),
+        ),
+    ] {
+        let bytes = encoded(&value, &ty);
+        assert_eq!(codec::decode(&ty, &bytes, &mut 1024).unwrap(), value);
+    }
+    assert_eq!(
+        encoded(&Value::Int32(0x12345678), &Type::INT4),
+        [0x12, 0x34, 0x56, 0x78]
+    );
+}
+
+#[test]
+fn parameters_refuse_invalid_and_lossy_conversions() {
+    for (ty, value) in [
+        (Type::INT4, Value::BigInt(1)),
+        (Type::TEXT, Value::ScriptField("x".into())),
+        (Type::TEXT, Value::Text("a\0b".into())),
+        (Type::INT8_ARRAY, matrix()),
+        (
+            Type::TIMESTAMP,
+            Value::Timestamp(Temporal::Finite(i64::MAX)),
+        ),
+        (Type::DATE, Value::Date(Temporal::Finite(i32::MIN))),
+        (Type::NUMERIC, Value::Numeric("NaN ".into())),
+        (Type::NUMERIC, Value::Numeric("12.3.4".into())),
+        (Type::NUMERIC, Value::Numeric("1e10".into())),
+        (Type::BOOL, Value::Undecodable(DecodeIssue::InvalidEncoding)),
+    ] {
+        let Err(err) = codec::Parameter(&value).to_sql_checked(&ty, &mut BytesMut::new()) else {
+            panic!("invalid bind accepted")
+        };
+        assert_eq!(err.downcast_ref(), Some(&ExecutionError::InvalidParameters));
+    }
+}
+
+#[test]
+fn malformed_binary_arrays_and_fields_fail_without_unbounded_reservation() {
+    for (ty, bytes) in [
+        (Type::BOOL, &[2][..]),
+        (Type::INT8, &[0; 9]),
+        (Type::UUID, &[0; 15]),
+        (Type::JSONB, &[2, 123, 125]),
+        (Type::TEXT, &[0xff]),
+        (Type::DATE, &i32::MAX.wrapping_sub(1).to_be_bytes()),
+    ] {
+        assert!(codec::decode(&ty, bytes, &mut 1024).is_err());
+    }
+    assert_eq!(
+        codec::decode(&Type::INET, &[0], &mut 10),
+        Err(codec::Fault::Invalid(DecodeIssue::UnsupportedType))
+    );
+    let mut bytes = encoded(&matrix(), &Type::INT4_ARRAY);
+    let parse = |bytes: &[u8]| codec::decode(&Type::INT4_ARRAY, bytes, &mut 4096);
+    for end in 0..bytes.len() {
+        assert!(parse(&bytes[..end]).is_err());
+    }
+    for (offset, n) in [
+        (0, 7i32),
+        (4, 0),
+        (4, 2),
+        (8, 20),
+        (12, i32::MAX),
+        (16, i32::MAX),
+        (28, -2),
+        (28, i32::MAX),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 4].copy_from_slice(&n.to_be_bytes());
+        assert!(parse(&bad).is_err());
+    }
+    assert_eq!(
+        codec::decode(&Type::INT4_ARRAY, &bytes, &mut 1),
+        Err(codec::Fault::Limit)
+    );
+    bytes.push(1);
+    assert!(parse(&bytes).is_err());
+    for dimensions in [
+        vec![
+            ArrayDimension {
+                length: 1,
+                lower_bound: 0
+            };
+            7
+        ],
+        vec![ArrayDimension {
+            length: 1,
+            lower_bound: i32::MAX,
+        }],
+    ] {
+        assert!(ArrayValue::new(dimensions, vec![Value::Null]).is_err());
+    }
 }
