@@ -69,6 +69,28 @@ The handle owns the private client and one I/O task spawned only after authentic
 
 `ConnectionError` carries fixed categories only. [SQLSTATE class 28](https://www.postgresql.org/docs/17/errcodes-appendix.html), driver closure, nested Rustls errors and I/O kinds take precedence. The driver's error kind is private. Fixed outer labels in 0.7.19 cover TLS refusal, unsupported authentication and the missing-password configuration error on this startup path. Recheck these mappings on upgrades. Unknown failures stay generic. No server message, raw error chain or input string is returned.
 
+### PostgreSQL session management (1.3)
+
+Use one `SessionManager` for the application. Each editor registers a logical session under an opaque `ProfileId`. The caller reuses that profile ID across related sessions. A process-wide atomic counter allocates distinct profile and session IDs. They carry no endpoint, credentials, persistence or authorization.
+
+| Current state | Event | Result |
+| --- | --- | --- |
+| Disconnected | Explicit connect with fresh settings and capacity | Connecting, with one reservation |
+| Connecting | Authentication succeeds and the caller acknowledges the open | Connected, retaining the reservation |
+| Connecting | Failure, timeout or caller cancellation | Disconnected after cleanup |
+| Connected | Driver terminates unexpectedly | Disconnected after cleanup, without retry |
+| Connecting or Connected | Explicit close | Closing until cleanup completes, then Closed |
+| Disconnected | Explicit close | Closed immediately |
+| Closing or Closed | Repeated close | Wait for the existing cleanup or return successfully |
+
+Closed registrations are removed. A session ID absent from the registry is closed there. An explicit new attempt on a disconnected session consumes another owned `PostgresConfig`. The session manager never stores a password for later use. Duplicate opens return `Busy` while connecting or `AlreadyConnected` on an idle live connection.
+
+**Capacity and concurrency.** The provisional limits are five physical connections per profile and twenty across the manager. The registry mutex protects the capacity check and reservation as one operation. Each active entry counts once towards both limits through startup, use and teardown. Admission scans registered sessions and rejects excess demand immediately. No registry lock crosses an await. A separate Tokio mutex protects each private client. An operation takes that session's exclusive guard without queuing. Shutdown blocks new work and waits for the current guard.
+
+**Cancellation and ownership.** An admitted attempt has a Tokio task that owns startup and cleanup. A one-shot acknowledgement prevents an abandoned open from publishing a connection, including when authentication has already succeeded. A separate stop signal lets close interrupt startup independently of the opening caller. Once authenticated, the session slot owns the client and the owner task monitors the driver's join handle. Closing callers share the completion result through a watch channel. Cancelling a close waiter leaves cleanup running.
+
+Release the reservation only after dropping a failed or cancelled startup future, or after releasing the client and joining its driver. The connector checks its deadline before spawning driver I/O. OS resolver work already submitted may outlive the lookup future. Server-side backend removal may lag local socket closure. Explicitly close sessions while the runtime is running. Application-wide shutdown and runtime teardown remain for 1.4.
+
 ## IPC, result flow, and trust boundaries
 
 - Use Tauri commands for requests such as opening a session, executing SQL, cancelling execution, and closing a session. Use channels for ordered result batches and their terminal state. Use events for small notifications outside the result stream.
@@ -97,4 +119,4 @@ References: [SQLite](https://www.sqlite.org/about.html), [rusqlite](https://docs
 
 ## Open validation
 
-The [core PostgreSQL 17 fixture](development.md#postgresql-connectivity-and-tls-12) awaits a live Windows run. Validate shutdown across editor close, interrupted streaming, and application exit. Measure total process memory with slow consumers and validate end-to-end backpressure across the driver and IPC. Local storage, native vault behavior, and distribution checks remain future work.
+The developer passed the [1.2 connector fixture](development.md#12-verification-record) on Windows. The [1.3 session fixture](development.md#postgresql-session-management-13) awaits live verification. Validate shutdown across editor close, interrupted streaming, and application exit. Measure total process memory with slow consumers and validate end-to-end backpressure across the driver and IPC. Local storage, native vault behavior, and distribution checks remain future work.

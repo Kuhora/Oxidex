@@ -20,7 +20,7 @@ pub enum ConfigError {
 }
 
 /// Connection failures never retain the server response or the driver error.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 pub enum ConnectionError {
     #[error("PostgreSQL authentication failed")]
     Authentication,
@@ -34,4 +34,25 @@ pub enum ConnectionError {
     Connection,
     #[error("PostgreSQL connection did not shut down cleanly")]
     Shutdown,
+}
+
+/// Failures at the logical session boundary. No credentials or driver details.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SessionError {
+    #[error("session connection requires a running Tokio runtime")]
+    RuntimeUnavailable,
+    #[error("connection limits must be positive")]
+    InvalidLimits,
+    #[error("profile connection limit reached")]
+    ProfileLimit,
+    #[error("global connection limit reached")]
+    GlobalLimit,
+    #[error("session is closing or closed")]
+    Closed,
+    #[error("session is busy")]
+    Busy,
+    #[error("session is already connected")]
+    AlreadyConnected,
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
 }

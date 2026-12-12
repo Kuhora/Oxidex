@@ -254,7 +254,12 @@ async fn ephemeral_tls_identity_and_trust() {
         }
         let client = async {
             // Pin the test endpoint independently of the identity under test.
-            let result = PostgresConnection::connect_at(config, Ipv4Addr::LOCALHOST.into()).await;
+            let result = PostgresConnection::connect_at(
+                config,
+                Ipv4Addr::LOCALHOST.into(),
+                Instant::now() + DEADLINE,
+            )
+            .await;
             if valid {
                 result.unwrap().close().await.unwrap();
             } else {
@@ -293,16 +298,20 @@ async fn ephemeral_tls_identity_and_trust() {
     );
 }
 
-#[tokio::test]
-#[ignore = "run via experiments/postgres-validation.ps1 -Core"]
-async fn postgres_17_fixture() {
+pub(crate) fn fixture_input() -> (u16, Vec<u8>, zeroize::Zeroizing<String>) {
     let mut input = io::stdin().lock().lines();
     let port: u16 = input.next().unwrap().unwrap().parse().unwrap();
     assert_ne!(port, 5433);
     let ca = std::fs::read(input.next().unwrap().unwrap()).unwrap();
     let password = zeroize::Zeroizing::new(input.next().unwrap().unwrap());
     assert!(!password.is_empty());
-    drop(input);
+    (port, ca, password)
+}
+
+#[tokio::test]
+#[ignore = "run via experiments/postgres-validation.ps1 -Core"]
+async fn postgres_17_fixture() {
+    let (port, ca, password) = fixture_input();
     let config = |host: &str, password: String| {
         PostgresConfig::new(host, "oxidex_probe", "oxidex_probe", Some(password))
             .unwrap()
@@ -328,7 +337,11 @@ async fn postgres_17_fixture() {
     let wrong = tls("wrong.invalid", password.to_string());
     let result = timeout(
         DEADLINE,
-        PostgresConnection::connect_at(wrong, Ipv4Addr::LOCALHOST.into()),
+        PostgresConnection::connect_at(
+            wrong,
+            Ipv4Addr::LOCALHOST.into(),
+            Instant::now() + DEADLINE,
+        ),
     )
     .await
     .unwrap();

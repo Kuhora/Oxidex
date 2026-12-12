@@ -281,7 +281,7 @@ Use a Tokio runtime with I/O and timers enabled. Pass the owned configuration to
 
 The default verifies the chain and identity against bundled Mozilla roots. For a private deployment, obtain the CA through a trusted channel and pass its DER bytes to `config.with_private_ca_der(&der)?` before connecting. This replaces the trust set for this attempt only. Do not combine it with `Disable`. See the [trust and provider decisions](architecture.md#postgresql-connectivity-and-tls-12).
 
-Run the [locked checks](#continuous-integration) first. The default suite uses loopback listeners and requires no database. Two additional tests are opt-in. For a TLS wire test with an ephemeral self-signed endpoint, use OpenSSL 3 on PATH. If needed, prepend Git for Windows' OpenSSL directory in the current shell.
+Run the [locked checks](#continuous-integration) first. The default suite uses loopback listeners and requires no database. Three tests are opt-in, including the [session fixture](#postgresql-session-management-13). For a TLS wire test with an ephemeral self-signed endpoint, use OpenSSL 3 on PATH. If needed, prepend Git for Windows' OpenSSL directory in the current shell.
 
 ```powershell
 $env:Path = "C:\Program Files\Git\usr\bin;$env:Path"
@@ -303,7 +303,42 @@ Expect `connection::tests::postgres_17_fixture` to pass. Core mode starts a fres
 
 The agent passed formatting, locked offline build, Clippy with warnings denied and tests for both packages on Windows. The workspace passed 16 tests with two opt-in tests skipped. The independent TLS package has zero unit tests. Loopback checks included SSL refusal before startup, plaintext password exchange only after a challenge, missing credentials, SQLSTATE classification, transport loss, stalled negotiation and authentication, socket release, task termination and sanitized errors. The separate OpenSSL wire test passed.
 
-The sandbox blocked crates.io. Cargo generated the registry lockfile using the official index metadata. Local verification used a temporary Cargo path override for the [official webpki-roots 1.0.12 source](https://github.com/rustls/webpki-roots/blob/v/1.0.12/webpki-roots/src/lib.rs) with a matching Git blob hash. Repeat the normal locked fetch and checks without overrides. PowerShell syntax and test binary discovery passed. Script execution policy and Docker API access blocked live validation. The earlier developer run of 0.5B covers the experimental client only. The 1.2 PostgreSQL 17 run and CI remain pending.
+During 1.2 the sandbox blocked crates.io. Cargo generated the registry lockfile using official index metadata. The agent used a temporary Cargo path override for the [official webpki-roots 1.0.12 source](https://github.com/rustls/webpki-roots/blob/v/1.0.12/webpki-roots/src/lib.rs) with a matching Git blob hash. PowerShell syntax and test binary discovery passed. Script execution policy and Docker API access blocked the agent's live validation.
+
+The developer subsequently approved 1.2 on Windows. Official Cargo fetch, build, formatting, Clippy and all 16 standard tests passed. Running `postgres-validation.ps1 -Core` passed `connection::tests::postgres_17_fixture`. The experimental container was removed and the existing development environment was preserved. This evidence covers the connector before the session test was added. A CI result for 1.2 has not been recorded.
+
+## PostgreSQL session management (1.3)
+
+Share one `SessionManager` across editors. Use `SessionManager::default()` for five connections per profile and twenty globally, or `SessionManager::with_limits(per_profile, global)?` with positive limits. Create one `ProfileId` per logical profile and reuse it to group related sessions.
+
+```rust
+let sessions = SessionManager::default();
+let profile = ProfileId::new();
+let id = sessions.create_session(profile);
+assert_eq!(sessions.state(id), SessionState::Disconnected);
+
+// Obtain the password only when the editor first needs the database.
+let config = PostgresConfig::new(host, database, username, password)?;
+sessions.connect(id, config).await?;
+sessions.close(id).await?;
+```
+
+Use a live Tokio runtime with networking and timers enabled. Registration performs no network I/O. Each explicit connection request consumes its settings, including rejected requests. Supply a fresh configuration if the user chooses to reconnect after a failure. No automatic reconnect occurs. After abandoning an open, cleanup can still be in progress. Await `close` to retire that session permanently. See the [state transitions](architecture.md#postgresql-session-management-13).
+
+Run the local tests from the repository root. Then use Docker Desktop with Linux containers and a PowerShell session that permits local scripts for the two live tests.
+
+```powershell
+cargo test --locked -p oxidex-core --lib session::tests::
+.\experiments\postgres-validation.ps1 -Core
+```
+
+The runner checks both test names before provisioning a new fixture. Expect `connection::tests::postgres_17_fixture` and `session::tests::postgres_17_sessions` to pass separately. The latter opens two TLS sessions, compares backend PIDs, changes only the first session's `application_name`, and verifies the second session's original PID and setting after closing the first. An observer uses the released slot to check that both original PIDs disappear from `pg_stat_activity`. All SQL is fixed test input. No tables or persistent settings are changed.
+
+### 1.3 verification record
+
+On Windows the agent passed locked fetch and build, formatting, Clippy with warnings denied and the standard tests using the normal Cargo cache. The workspace passed 24 tests and skipped three opt-in tests. The independent TLS package passed its checks with zero tests. The separate OpenSSL TLS test passed. The eight local session tests passed in 30 consecutive runs, including simultaneous admissions on four runtime threads, failed authentication, driver loss, cancellation on either side of authentication and close during startup.
+
+PowerShell parsing and discovery of both PostgreSQL test names passed. Docker API access was denied and local script execution was restricted. The updated live run and GitHub CI remain pending.
 
 ## Verification record
 

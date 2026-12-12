@@ -34,21 +34,17 @@ impl PostgresConnection {
                 .map_err(|_| ConnectionError::Transport)?
                 .next()
                 .ok_or(ConnectionError::Transport)?;
-            Self::connect_at(config, address.ip()).await
+            Self::connect_at(config, address.ip(), deadline).await
         };
-        let result = timeout_at(deadline, attempt)
+        timeout_at(deadline, attempt)
             .await
-            .map_err(|_| ConnectionError::Timeout)?;
-        // A synchronous startup step can finish in a poll that crossed the deadline.
-        if Instant::now() >= deadline {
-            return Err(ConnectionError::Timeout);
-        }
-        result
+            .map_err(|_| ConnectionError::Timeout)?
     }
 
     async fn connect_at(
         mut config: PostgresConfig,
         address: IpAddr,
+        deadline: Instant,
     ) -> Result<Self, ConnectionError> {
         let policy = config.tls_policy();
         let roots = config.take_private_roots();
@@ -72,7 +68,7 @@ impl PostgresConnection {
                     .connect(tls)
                     .await
                     .map_err(classify)?;
-                Ok(Self::start(client, io))
+                Self::start(client, io, deadline)
             }
             TlsPolicy::Disable => {
                 if roots.is_some() {
@@ -83,15 +79,24 @@ impl PostgresConnection {
                     .connect(NoTls)
                     .await
                     .map_err(classify)?;
-                Ok(Self::start(client, io))
+                Self::start(client, io, deadline)
             }
         }
     }
 
-    fn start<S>(client: Client, mut connection: Connection<Socket, S>) -> Self
+    fn start<S>(
+        client: Client,
+        mut connection: Connection<Socket, S>,
+        deadline: Instant,
+    ) -> Result<Self, ConnectionError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // A synchronous startup poll can overrun the deadline. Reject before
+        // spawning so a timed-out attempt never leaves an unjoined I/O task.
+        if Instant::now() >= deadline {
+            return Err(ConnectionError::Timeout);
+        }
         let task = tokio::spawn(async move {
             // The driver's Future implementation logs server notices verbatim.
             while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
@@ -99,10 +104,21 @@ impl PostgresConnection {
             }
             Ok(())
         });
-        Self {
+        Ok(Self {
             client: Some(client),
             task,
-        }
+        })
+    }
+
+    pub(crate) fn take_client(&mut self) -> Client {
+        self.client.take().expect("client transferred only once")
+    }
+
+    /// A completed join must never be polled a second time.
+    pub(crate) async fn wait_for_exit(&mut self) -> Result<(), ConnectionError> {
+        (&mut self.task)
+            .await
+            .map_err(|_| ConnectionError::Shutdown)?
     }
 
     /// Release the client and join its task, aborting it if graceful shutdown stalls.
@@ -188,4 +204,4 @@ fn classify(error: tokio_postgres::Error) -> ConnectionError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

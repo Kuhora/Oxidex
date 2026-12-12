@@ -12,10 +12,11 @@ if ($Core) {
             }
         }
     if ($LASTEXITCODE -ne 0 -or !$testBinary) { throw 'Core test build failed.' }
-    $testName = 'connection::tests::postgres_17_fixture'
+    $testNames = 'connection::tests::postgres_17_fixture', 'session::tests::postgres_17_sessions'
     $tests = & $testBinary --list --ignored
-    if ($LASTEXITCODE -ne 0 -or $tests -notcontains "${testName}: test") {
-        throw 'Core fixture test not found.'
+    if ($LASTEXITCODE -ne 0) { throw 'Core test discovery failed.' }
+    foreach ($testName in $testNames) {
+        if ($tests -notcontains "${testName}: test") { throw "Missing test $testName." }
     }
 } else {
     cargo build --locked --example postgres_driver
@@ -80,13 +81,15 @@ try {
                 $previousEncoding = $OutputEncoding
                 try {
                     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                    & {
-                        $port
-                        $caPath
-                        docker exec $fixture cat /run/oxidex/password
-                        if ($LASTEXITCODE -ne 0) { throw 'Could not read fixture password.' }
-                    } | & $testBinary --ignored --exact $testName
-                    if ($LASTEXITCODE -ne 0) { throw 'Core connection validation failed.' }
+                    foreach ($testName in $testNames) {
+                        & {
+                            $port
+                            $caPath
+                            docker exec $fixture cat /run/oxidex/password
+                            if ($LASTEXITCODE -ne 0) { throw 'Could not read fixture password.' }
+                        } | & $testBinary --ignored --exact $testName
+                        if ($LASTEXITCODE -ne 0) { throw "Core validation failed for $testName." }
+                    }
                 } finally {
                     $OutputEncoding = $previousEncoding
                 }
