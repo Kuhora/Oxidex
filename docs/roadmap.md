@@ -1,6 +1,8 @@
 # Oxidex roadmap
 
-Sprint 00 is in progress. Task 0.1C produced the initial requirements, quality standards, and roadmap. Task 0.2 documented the architecture and dependency candidates. The local Git repository is on `main`, with `origin` configured for Kuhora/Oxidex. The developer verified the functional PostgreSQL PoC on Windows in task 0.5A. CI and releases remain unverified.
+Sprint 00 is complete and Sprint 01 is in progress. The two Windows CI jobs completed with `success` for commit `cd36c65f2f9288b11993d6aa818b7c86810b58be`. See [CI run 48913254557](https://github.com/Kuhora/Oxidex/actions/runs/48913254557).
+
+Open validation carried forward includes an independent fresh Windows setup, separate Rust exercise evidence, production TLS trust and provider decisions, session shutdown, total process memory, and end-to-end backpressure. Release packaging remains future work.
 
 ## Sprint milestones
 
@@ -31,4 +33,10 @@ Sprint 00 is in progress. Task 0.1C produced the initial requirements, quality s
 | 0.3 | Development environment | Verify that a fresh Windows setup can run the documented toolchain and reach a disposable PostgreSQL instance. | Documentation complete. The [Windows development guide](development.md) records developer-reported tool versions and verification procedures. An independent fresh-setup check is pending. |
 | 0.4 | Rust fundamentals | Study ownership, error handling, and asynchronous execution during development and record demonstrated outcomes. | Study planned alongside implementation. Exercise evidence is pending. |
 | 0.5 | PostgreSQL proof of concept | Demonstrate authentication, a query with returned rows, an explicit transaction, and cancellation against a real PostgreSQL instance. Record the observed outcomes. | [0.5A](development.md#05a-verification-evidence) and [0.5B](development.md#05b-evidence-and-pending-checks) are complete. The developer's full Windows run passed the PostgreSQL and TLS checks. Total process memory and end-to-end backpressure remain production validation items. |
-| 0.6 | Repository organization and CI | Verify the agreed repository layout and remote configuration. Record a passing CI run for the foundation checks. | Layout and remote verified. Added repository file policies and [Windows CI](development.md#continuous-integration) for both Cargo packages. Local Cargo checks passed. The first GitHub-hosted run is pending. |
+| 0.6 | Repository organization and CI | Verify the agreed repository layout and remote configuration. Record a passing CI run for the foundation checks. | Layout and remote verified. Both [Windows CI jobs](development.md#continuous-integration) passed in GitHub run 48913254557. |
+
+## Sprint 01 work items
+
+| Item | Scope | Recorded progress |
+| --- | --- | --- |
+| 1.1 | Connection configuration and typed errors | Implemented validated PostgreSQL settings, secure TLS defaults, in-memory password ownership, and sanitized validation errors. Connection establishment remains a Sprint 01 follow-up. |

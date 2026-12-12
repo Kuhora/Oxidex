@@ -49,6 +49,12 @@ The developer's full 0.5B run on Windows validated tokio-postgres 0.7.19, Rustls
 
 Sources include the locked crate sources and the [PostgreSQL 17 protocol flows](https://www.postgresql.org/docs/17/protocol-flow.html), [tokio-postgres client](https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/struct.Client.html), [simple-query messages](https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/enum.SimpleQueryMessage.html), [rustls certificate errors](https://github.com/rustls/rustls/blob/v/0.23.49/rustls/src/error.rs), and [tokio-postgres-rustls connector](https://docs.rs/tokio-postgres-rustls/0.14.0/tokio_postgres_rustls/struct.MakeRustlsConnect.html).
 
+### PostgreSQL connection configuration (1.1)
+
+The core exposes `PostgresConfig`, `TlsPolicy`, and `ConfigError`. Private fields and validated transitions enforce connection-setting invariants before the network layer consumes them. The default policy requests certificate-chain and server-identity verification. Plaintext requires explicit selection. Connection establishment and trust-store integration remain separate implementation work.
+
+The configuration owns its optional password and authentication code borrows it explicitly. Its debug representation omits input strings, and configuration errors carry only fixed, sanitized categories. The implementation uses an owned string with a narrow API. Full memory erasure would also need to account for caller and driver buffers.
+
 ## IPC, result flow, and trust boundaries
 
 - Use Tauri commands for requests such as opening a session, executing SQL, cancelling execution, and closing a session. Use channels for ordered result batches and their terminal state. Use events for small notifications outside the result stream.

@@ -265,7 +265,15 @@ cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 cargo +stable test --workspace --all-targets --locked
 ```
 
-The live PostgreSQL and TLS fixture remains a manual check. The CI test commands run the local Rust tests. Check the **Actions** tab after a push or pull request for the result of each hosted job. The first hosted run is pending.
+The live PostgreSQL and TLS fixture remains a manual check. The CI test commands run the local Rust tests. Both Windows jobs completed with `success` on commit `cd36c65f2f9288b11993d6aa818b7c86810b58be`, closing the Sprint 00 CI item. See [CI run 48913254557](https://github.com/Kuhora/Oxidex/actions/runs/48913254557).
+
+## PostgreSQL configuration (1.1)
+
+`PostgresConfig::new` takes a host, database, username, and optional owned password. The defaults are TCP port 5432, a provisional ten-second connection timeout, and `TlsPolicy::VerifyFull`. Use the `with_*` methods to override a default. Plaintext requires an explicit `TlsPolicy::Disable` selection.
+
+`ConfigError` identifies the invalid setting without including input values. The constructor accepts ASCII DNS hostnames, including A-labels, and IPv4 or IPv6 literals. Brackets are removed from IPv6 hosts. Database and username must be nonempty. Both identifiers and an optional password reject NUL and preserve other characters, including whitespace and Unicode. A present empty password is distinct from an absent password in the configuration.
+
+The configuration takes ownership of the password and exposes it as a borrowed string through `expose_password` for authentication code. Debug output omits all input strings. Password storage is in memory for this API. Dropping a string releases its allocation without a memory erasure guarantee. The TLS policy records verification intent for the future connector.
 
 ## Verification record
 
