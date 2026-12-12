@@ -1,0 +1,17 @@
+# Use LF for text across platforms, including PowerShell and workflow files.
+* text=auto eol=lf
+
+# Keep binary assets and archives byte-for-byte.
+*.png binary !eol
+*.jpg binary !eol
+*.jpeg binary !eol
+*.gif binary !eol
+*.webp binary !eol
+*.ico binary !eol
+*.zip binary !eol
+*.gz binary !eol
+*.exe binary !eol
+*.dll binary !eol
+*.der binary !eol
+*.p12 binary !eol
+*.pfx binary !eol

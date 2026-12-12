@@ -215,18 +215,7 @@ References: [PowerShell Read-Host](https://learn.microsoft.com/en-us/powershell/
 
 Run the following from the repository root on Windows with the default Cargo target directory. The [driver example](../crates/oxidex-core/examples/postgres_driver.rs) uses the existing Tokio and tokio-postgres versions. It imports `futures-util` 0.3.34 directly as a development dependency to poll fallible row streams. Tokio's network and I/O features support the SSL refusal test. The [TLS package](../experiments/postgres-tls/Cargo.toml) has a separate lockfile so the experimental trust store, ring provider, and TLS adapter stay outside the core dependency graph.
 
-```powershell
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --workspace --all-targets --locked
-cargo test --workspace --all-targets --locked
-
-$tlsManifest = 'experiments/postgres-tls/Cargo.toml'
-cargo fmt --manifest-path $tlsManifest --check
-cargo clippy --manifest-path $tlsManifest --locked --all-targets -- -D warnings
-cargo build --manifest-path $tlsManifest --locked
-cargo test --manifest-path $tlsManifest --locked
-```
+Run the [Rust checks](#continuous-integration) before starting the database fixture.
 
 ### Isolated database run
 
@@ -257,6 +246,26 @@ After the Base64 extraction fix, the developer reported a complete Windows run o
 The Rust TLS client uses the locked ring provider and safe default protocol versions with the fixture CA and hostname verification. Rustls 0.23.49 deprecates the ring provider factory because ring lacks post-quantum algorithms. The experiment enables only ring, and `#[expect(deprecated)]` applies to that factory call. Reassess the provider when integrating TLS into the core. The fixture uses `SslMode::Require`, and connection errors propagate without a plaintext retry.
 
 In the final review, the agent ran formatting, offline locked Clippy with `-D warnings`, and the test commands in both packages. The workspace ran six tests and the TLS package has zero unit tests. By inspection, the runner removes the temporary CA file and removes only the container identified by the successful `docker create` call, along with its anonymous volumes. Both operations are in `finally` blocks. The agent could not rerun Docker because the sandbox denied API access.
+
+## Continuous integration
+
+The [CI workflow](../.github/workflows/ci.yml) runs on pushes and pull requests. It checks the core workspace and the independent PostgreSQL TLS experiment in separate jobs on the standard GitHub-hosted `windows-2025` x64 runner. Each job has a 20-minute timeout. Checkout uses a verified full commit SHA, read-only repository contents permission, and credential persistence disabled.
+
+To run the same checks locally, install the stable toolchain and components once. Then run the second block from the repository root and repeat it from `experiments/postgres-tls`. Each directory uses its own tracked `Cargo.lock`.
+
+```powershell
+rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+```
+
+```powershell
+cargo +stable fetch --locked --target x86_64-pc-windows-msvc
+cargo +stable build --workspace --all-targets --locked
+cargo +stable fmt --all --check
+cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+cargo +stable test --workspace --all-targets --locked
+```
+
+The live PostgreSQL and TLS fixture remains a manual check. The CI test commands run the local Rust tests. Check the **Actions** tab after a push or pull request for the result of each hosted job. The first hosted run is pending.
 
 ## Verification record
 
