@@ -113,7 +113,7 @@ The PostgreSQL execution contract identifies one attempt with a manager-assigned
 | Mode | Driver path | Available results and limitations |
 | --- | --- | --- |
 | Statement | Prepare and describe, then use `query_raw` with bound parameters | Extended Parse accepts one statement. Prepared columns expose names, PostgreSQL type identities, type modifiers and optional source table and column IDs. Binary values require type-aware decoding. A command with no row description can still complete. |
-| Script | `simple_query_raw` | One message can contain multiple commands and exposes row descriptions, rows and command boundaries. The API exposes column names only and has no bind parameters. Keep fields untyped and apply the encoding policy below. PostgreSQL can send binary fields from a binary cursor even in this mode. The driver discards the format flags and its field accessor assumes UTF-8. Binary cursor output is outside the supported Script contract. An accessor error is undecodable. UTF-8-compatible binary cannot reliably be detected through this API. |
+| Script | `simple_query_raw` | One message can contain multiple commands and exposes row descriptions, rows and command boundaries. The API exposes column names only and has no bind parameters. Keep fields untyped and apply the encoding policy below. PostgreSQL can send binary fields from a binary cursor even in this mode. The driver discards the format flags. Oxidex reads nullable raw fields through its 2.5B adapter and applies the encoding policy. Binary cursor output is outside the supported Script contract because UTF-8-compatible binary cannot reliably be identified. |
 
 Both APIs discard full command tags. `RowStream::rows_affected` is optional and should be read after exhaustion. Simple query emits a count for completions and maps `EmptyQueryResponse` to zero. The driver parses the tag's trailing count and defaults to zero when absent. Expose this as a driver count. A count does not identify the command, establish how many rows were modified, or prove commit. An empty row set has a description and completion with no batch. A completion without a description can also represent empty Script input.
 
@@ -275,11 +275,39 @@ For example, UTF8 output of U+00E9 and LATIN1 output of U+00C3 followed by U+00A
 - The supported input contract requires stable UTF8 throughout execution. ASCII-only text has an exact ASCII view. Structural UTF-8 validation alone gives no verified non-ASCII interpretation for arbitrary SQL.
 - Default `TextInterpretation::PreserveBytes` leaves ambiguous non-ASCII fields and labels uninterpreted. An explicit caller choice on behalf of the user, `AssumeUtf8`, provides a borrowed `TextView::AssumedUtf8` after strict validation. It preserves combining sequences without normalization. Invalid UTF-8 remains distinguishable and NUL-containing text stays opaque. Neither choice changes the stored bytes or permits rebinding an UnverifiedText value.
 - **A21.** Before future IPC deserialization, bound input bytes and structural allocations, including element counts, nesting, empty elements and per-item overhead. The existing Bind estimate applies only after construction.
-- **A22.** In 2.5C record individual concurrent session latencies or distributions in addition to earliest batch and latest Terminal.
+- **A22.** The 2.5C harness records first-batch and Terminal distributions alongside the earliest batch and latest Terminal.
 
 #### Maintenance and removal
 
 The core maintainer must monitor upstream advisories and compare the path package manually if a scanner skips it. On upgrade verify the registry archive against its published checksum, extract a pristine copy outside the workspace, and diff its library and manifest against the local tree. Review framing and startup, ordered Sync, encoding observation, nullable fields and the description bit separately. Preserve license notices, update the provenance, exact requirement and lockfile together, and check the reverse dependency tree. Run the upstream tests in a complete upstream checkout when rebasing, then repeat the [core checks](development.md#driver-architectural-safeguards-25b). As equivalent public APIs land, remove each delta. Finally remove the Cargo patch and local copy and restore registry checksums after parity tests pass.
+
+### Final performance and security validation (2.5C)
+
+Keep the localized 0.7.19 adaptation and its maintenance procedure. The final review traced the codec above TLS through startup and query I/O. It validates each five-byte header before reserving for the declared body. Tokio framing, TLS and grouped messages can still retain other bytes. A control with an oversized header and no body exercises early rejection. A separate control with a legal 4 MiB frame exercises read and drain with display truncation. Neither gives a process-wide memory ceiling.
+
+| Finding | Final review |
+| --- | --- |
+| A01 | Slot ownership keeps the capacity charge through worker and socket teardown. Runtime-drop and shutdown regressions remain in the standard suite. |
+| A02–A04 | The repository does not retain the original descriptions under these IDs. Reviewed the 2.1–2.2 boundaries directly. Admission uses a private exclusive slot and fresh query identity. Bound values and SQL stay separate. The host log filter and sanitized errors protect driver diagnostics. No numbered closure is inferred for findings whose original wording is unavailable. |
+| A05–A06 | Option validation applies ceilings at construction. The ordered producer and separate completion slot enforce result boundaries and terminal delivery. |
+| A07–A08 | Cancellation origin, wire delivery, and original response are separate evidence. An uncertain write or COMMIT remains Unknown and is never replayed. |
+| A09 | Temporary unreported encoding changes remain possible. Preserve bytes by default and label explicit UTF-8 interpretations as assumed. |
+| A10–A11 | Frame checks bound individual messages. The asynchronous consumer uses a bounded queue and separate completion slot. The release matrix measured working sets with real PostgreSQL. Combined IPC and database stress remains a Sprint 03 gate for the definitive capacity policy. |
+| A12 | Prepare retains the presence of RowDescription, including zero columns. |
+| A13–A15 | Partial output and omissions remain explicit. Exposed field bytes survive failed text decoding within budgets. Rejected metadata can remain inaccessible. SQL outcome and session disposition stay separate. |
+| A16 | Startup and the final ordered Sync record ReadyForQuery. In-flight or unsynchronized state remains Unknown. |
+| A17–A18 | Release freezes cancellation evidence under the registry lock. Checked deadline extensions cover transport and confirmation windows. |
+| A19–A20 | Unsupported COPY retires the transport. SQL and Bind bounds apply to already constructed requests. |
+| A21 | Mandatory in Sprint 03. Bound input bytes, collection counts, nesting and structural allocations before IPC deserialization allocates the request. |
+| A22 | Each sample now reports first-batch and Terminal latency distributions across sessions. The developer validated all 15 PostgreSQL scenarios across 45 measured samples. |
+
+Verified TLS remains mandatory by default. Cancellation uses the selected endpoint and its verification configuration. The ephemeral TLS and cancellation tests cover refusal without downgrade. The application must keep the driver log filter upstream of any log bridge, use role permissions, and preserve outcome and transaction distinctions during integration.
+
+**Sprint 02 closeout.** Local approval is recorded after the developer's Windows run and favorable independent review. Final closure depends on both CI jobs passing on the final 2.5C revision. The 2.5B CI already passed. The 4 MiB frame latency anomaly recurred without a functional failure. Accept that risk provisionally and keep the samples for follow-up. See the [2.5C verification record](development.md#25c-verification-record).
+
+**Provisional capacity and memory budget.** Keep five connections per profile and twenty globally. Adopt 256 MiB as an experimental working-set budget for future stress tests of the isolated Rust process. At twenty sessions, one 4 MiB frame per session represents 80 MiB of wire data and the 6 MiB pending allowance per session represents 120 MiB of accounted data. These figures motivate testing with headroom for TLS, allocator behavior, driver buffers and retained values. The figures may overlap and omit other costs. Their sum cannot predict resident memory. The 256 MiB budget serves as a test criterion for the isolated process. It provides no guaranteed cap and does not cover the desktop application as a whole.
+
+**Sprint 03 capacity gate.** Before releasing a definitive capacity policy, exercise large fields and concurrent sessions together with slow consumers and IPC retention. Measure isolated Rust and desktop working sets separately, and verify backpressure and resource release. A21 is mandatory before IPC deserialization can allocate request structures.
 
 ## IPC, result flow, and trust boundaries
 

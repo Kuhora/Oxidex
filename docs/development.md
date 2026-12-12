@@ -517,7 +517,7 @@ The script builds the locked release library test executable and runs only `sess
 
 These 15 cases vary one main factor at a time. The matrix avoids multiplying the largest field by the largest row and session counts. Reproduce any surprising result with more samples before setting a performance threshold.
 
-The CSV fields use microseconds and bytes. First batch is the earliest observed across sessions. Terminal is the latest. Delivered rows and field bytes are summed across streams. Throughput divides delivered rows by elapsed seconds to the last Terminal, including protocol draining. It does not count undisplayed rows. A missing first batch or inapplicable cancellation is NA. Cancellation latency runs from the local request to Terminal. Cleanup runs from the last Terminal to manager shutdown, including joining consumers and releasing local capacity. Backend disappearance is checked independently in integration tests. The parent reads WorkingSet64 at the ready barrier and PeakWorkingSet64 before child exit. The peak covers the process lifetime through the result barrier, including startup and allocator retention. It excludes the separate Docker server and PowerShell. No subtraction isolates driver memory.
+The CSV fields use microseconds and bytes. The aggregate first batch is the earliest observed across sessions and the aggregate Terminal is the latest. The 2.5C CSV adds per-sample distributions across sessions. Delivered rows and field bytes are summed across streams. Throughput divides delivered rows by elapsed seconds to the last Terminal, including protocol draining. It does not count undisplayed rows. A missing first batch or inapplicable cancellation is NA. Cancellation latency runs from the local request to Terminal. Cleanup runs from the last Terminal to manager shutdown, including joining consumers and releasing local capacity. Backend disappearance is checked independently in integration tests. The parent reads WorkingSet64 at the ready barrier and PeakWorkingSet64 before child exit. The peak covers the process lifetime through the result barrier, including startup and allocator retention. It excludes the separate Docker server and PowerShell. No subtraction isolates driver memory.
 
 ### 2.5 measurements
 
@@ -579,7 +579,109 @@ The exact-limit case sends a complete 4,194,304-byte DataRow, including 11 bytes
 
 ### 2.5B verification record
 
-The agent passed locked all-target builds, Rustfmt, Clippy with warnings denied and tests in both packages. The workspace passed 87 standard tests with 12 opt-in tests skipped. The independent TLS package has zero tests. Three ephemeral TLS tests passed separately, including cancellation without downgrade. A subset of 23 controlled audit, cancellation and safeguard tests passed in 20 consecutive runs, excluding two full confirmation waits. PowerShell parsing and discovery of eight PostgreSQL test names passed. Docker API access was denied in the sandbox. The eight real PostgreSQL 17 tests and CI for 2.5B remain unverified. Reserve the full PostgreSQL release matrix, individual concurrent latency reporting (A22), aggregate memory review and final dependency audit for 2.5C.
+The agent passed locked all-target builds, Rustfmt, Clippy with warnings denied and tests in both packages. The workspace passed 87 standard tests with 12 opt-in tests skipped. The independent TLS package has zero tests. Three ephemeral TLS tests passed separately, including cancellation without downgrade. A subset of 23 controlled audit, cancellation and safeguard tests passed in 20 consecutive runs, excluding two full confirmation waits. PowerShell parsing and discovery of eight PostgreSQL test names passed. Docker API access was denied in the sandbox. The eight real PostgreSQL checks were unavailable to the agent during that run.
+
+**2.5B checkpoint.** The developer passed 87 standard tests on Windows and all eight disposable PostgreSQL 17 checks twice. Twelve release BenchmarkSmoke samples passed. The developer removed the fixture, preserved existing environments and verified the upstream SHA-256 and driver differences. Both Windows jobs succeeded for `e01a0263413296867d69ffc7006fcbffc5012e7d` in [CI run 48944067670](https://github.com/Kuhora/Oxidex/actions/runs/48944067670). The agent had passed all three ephemeral TLS tests separately. The developer's first repeat failed because the executable was missing. No later developer TLS repeat was confirmed. Reserve the full PostgreSQL release matrix, individual concurrent latency reporting (A22), aggregate memory review and final dependency audit for 2.5C.
+
+## Final performance and security validation (2.5C)
+
+The Windows release harness retains the original 15 PostgreSQL cases. Every sample includes the count, minimum, median and maximum across the sessions for first batch and Terminal. Both clocks start at the common request-admission origin, so these statistics include admission and scheduling skew. An even-sized sample uses the midpoint of the two middle observations. A session without a batch contributes to the Terminal distribution only. The aggregate row throughput uses the latest Terminal and includes protocol draining. Cleanup measures the time from that Terminal until manager shutdown returns. The test also checks that all measured sessions are closed. Backend and capacity reuse are checked separately in the integration suite.
+
+Run from the repository root in Windows PowerShell. Core and Benchmark use separate disposable PostgreSQL 17 containers. Save only the benchmark CSV outside the repository. Record the image ID, server version, revision, Docker allocation and host details with the CSV.
+
+```powershell
+cargo test --locked -p oxidex-core --lib ephemeral_tls -- --ignored
+.\experiments\postgres-validation.ps1 -Core
+.\experiments\postgres-validation.ps1 -Benchmark |
+    Set-Content -Encoding UTF8 (Join-Path $env:TEMP 'oxidex-postgres-25c.csv')
+.\experiments\postgres-validation.ps1 -BenchmarkSmoke
+.\experiments\postgres-validation.ps1 -BenchmarkSmoke -SmokeFocus concurrency
+.\experiments\postgres-validation.ps1 -BenchmarkSmoke -SmokeFocus frame-limit
+```
+
+### Release observations
+
+The agent ran the PowerShell harness functions interactively because the local script policy was Restricted. The host used Windows x64 build 26300, PowerShell 5.1.26100.9818 and Rust 1.100.1. Each case used four Tokio workers and one fresh warmup process followed by fresh measured processes. The test peer shared the client process on plaintext loopback. Each concurrent peer generated 10,000 eight-byte fields. Slow and paused consumers processed 1,000 rows with 20 ms between batches or 750 ms before receiving, respectively. Docker denied access to its engine pipe. These are instrument and protocol controls. The developer's subsequent PostgreSQL results are recorded below.
+
+The three final samples per case gave the following ranges in microseconds. For concurrent cases the latency columns give the range of the per-sample medians. The CSV also includes each sample's minimum and maximum across sessions.
+
+| Control | Median first batch range | Median Terminal range | Rows / bytes delivered | Delivered rows/s | Baseline bytes | Peak working set bytes | Cleanup µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 session, 100 rows | 2,532–3,141 | 2,718–3,367 | 100 / 800 | 29,694–36,785 | 7,622,656–7,630,848 | 8,028,160–8,105,984 | 180–208 |
+| 5 sessions | 4,647–8,161 | 357,302–417,111 | 5,000 / 40,000 | 11,840–13,418 | 7,729,152–7,786,496 | 8,396,800–8,609,792 | 307–363 |
+| 10 sessions | 11,310–15,707 | 671,491–728,031 | 10,000 / 80,000 | 13,643–14,663 | 7,897,088–7,954,432 | 8,806,400–8,867,840 | 361–697 |
+| 20 sessions | 34,609–43,647 | 1,494,633–1,585,926 | 20,000 / 160,000 | 12,374–13,245 | 8,249,344–8,298,496 | 9,617,408–9,658,368 | 753–1,306 |
+| Slow consumer | 2,826–3,460 | 295,563–305,300 | 1,000 / 8,000 | 3,275–3,383 | 7,639,040 | 8,105,984–8,114,176 | 286–621 |
+| Paused consumer | 753,126–765,044 | 754,381–766,424 | 1,000 / 8,000 | 1,305–1,326 | 7,639,040–7,708,672 | 8,028,160–8,138,752 | 181–264 |
+| Declared 16 MiB field | NA | 405–563 | 0 / 0 | 0 | 7,630,848–7,643,136 | 7,962,624–7,979,008 | 24–29 |
+| Cancel during streaming | 2,615–2,702 | 3,332–3,976 | 100 / 800 | 25,148–30,011 | 7,634,944–7,639,040 | 8,122,368–8,171,520 | 113–161 |
+
+Cancellation to Terminal took 670–1,274 µs. The oversized peer sent the header only. The core reported Unknown, incomplete output and retirement. Bytes delivered represent field payload only. Core display and queue accounting also includes selected structural costs. The Windows working set measures observed resident process memory, including peer and runtime overhead. Multiplying the frame allowance by the session count estimates one frame per session and excludes other buffers, decoded data and consumer retention.
+
+### Exact frame latency investigation
+
+The developer observed 320,962, 15,032 and 13,041 µs for the exact 4 MiB frame. The agent used two focused series with ten measured processes and one warmup each. Terminal observations in execution order were:
+
+- Series 1. 15,823, 317,001, 15,552, 15,625, 16,997, 17,466, 14,044, 17,694, 15,295, 15,320 µs.
+- Series 2. 15,589, 20,758, 22,020, 18,218, 16,061, 20,155, 17,818, 18,488, 15,490, 18,767 µs.
+
+Across the 20 focused samples, minimum, median and maximum were 14,044, 17,231.5 and 317,001 µs. Every sample completed successfully with display truncation and zero delivered rows. The 317,001 µs sample peaked at 17,268,736 bytes and completed cleanup in 168 µs, within the series ranges. That delay appears in the interval before Terminal. The current instrumentation cannot localize it further among peer writes, client reads, draining, synchronization or task scheduling. The second series retained the original one-batch cancellation control. The three additional regular smoke samples for the same frame took 14,209, 15,846 and 16,366 µs in the final run.
+
+### Dependency audit
+
+The agent's earlier installation attempt was blocked by access to the crates.io index. In the subsequent developer run, cargo-audit 0.23.0 loaded 1,641 advisories and examined the current lockfile (115 dependencies), the independent TLS lockfile (112), and the pre-patch lockfile (115). The reviewed output displayed no findings. Exit codes were not captured. The targeted RustSec review below also compared published affected ranges against the locked and vendored versions.
+
+| Category | Observed result |
+| --- | --- |
+| Embedded code | The local archive SHA-256 matched the pre-patch lockfile. The vendored source differs in the nine documented driver files and generated table whitespace. Licenses and upstream attribution are retained. The root lock diff from f2e093b removes only the source and checksum of tokio-postgres. The experiment lockfile still references registry 0.7.19. |
+| Known vulnerabilities reviewed | Upstream 0.7.19 includes the DataRow fix for RUSTSEC-2026-0178. The vendor keeps checked row field counts and ranges. postgres-protocol 0.6.13 includes the SCRAM and hstore fixes in RUSTSEC-2026-0179 and RUSTSEC-2026-0180. The locked bytes 1.12.2, ring 0.17.14 and rustls 0.23.49 include fixes for RUSTSEC-2026-0007, RUSTSEC-2025-0009 and RUSTSEC-2026-0346 through 0349. See the earlier review for Tokio and WebPKI. |
+| Maintenance and informational review | The ring maintenance notice RUSTSEC-2025-0010 concerns releases before 0.17. The locked Tokio 1.54.2 is in the patched range for the AsyncFd unsoundness notice RUSTSEC-2026-0386. The developer's reviewed scan output displayed no additional warnings. |
+| Dependency graph and licenses | Offline Windows-target metadata exposed license expressions for all dependency packages. Each graph resolves one driver version. The duplicate Windows-target families const-oid, getrandom and syn correspond to distinct transitive dependency chains. Distribution still requires license and notice review, including the ring provider. |
+| Ongoing risk | Registry matching may skip the embedded driver. Compare published affected ranges and patch applicability on every rebase. Run the registry baseline alongside the two current lockfiles. |
+
+Sources include the [RustSec advisory index](https://rustsec.org/advisories/), [tokio-postgres DataRow advisory](https://raw.githubusercontent.com/RustSec/advisory-db/main/crates/tokio-postgres/RUSTSEC-2026-0178.md), [SCRAM advisory](https://raw.githubusercontent.com/RustSec/advisory-db/main/crates/postgres-protocol/RUSTSEC-2026-0179.md) and [cargo-audit documentation](https://github.com/rustsec/rustsec/blob/main/cargo-audit/README.md).
+
+On a network-enabled machine, install or update cargo-audit and run all three scans without skipping the advisory database refresh. Retain the tool and advisory database revisions with the results. Use the actual pre-patch lockfile to cover the registry identity.
+
+```powershell
+cargo install cargo-audit --locked
+cargo audit --version
+cargo audit --file Cargo.lock
+cargo audit --file experiments/postgres-tls/Cargo.lock
+$oxidexUpstreamLock = [IO.Path]::GetTempFileName()
+try {
+    git show f2e093bf0d74e3afef2d2603d9152d2900e30aac:Cargo.lock |
+        Set-Content -LiteralPath $oxidexUpstreamLock -Encoding ASCII
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the pre-patch lockfile.' }
+    cargo audit --file $oxidexUpstreamLock
+} finally {
+    Remove-Item -LiteralPath $oxidexUpstreamLock
+}
+```
+
+### 2.5C verification record
+
+The agent previously passed locked build, Rustfmt, Clippy with warnings denied and standard tests in both packages, along with three ephemeral TLS tests, PowerShell parsing and discovery of all eight integration tests. The developer subsequently passed 87 standard tests, all eight PostgreSQL fixtures and three ephemeral TLS tests on Windows. Docker fixture cleanup was confirmed. Independent review of the results and the 2.5C diff was favorable. Local Sprint 02 approval is recorded. The [2.5B CI run](https://github.com/Kuhora/Oxidex/actions/runs/48944067670) passed. Final Sprint 02 closure awaits CI on the final 2.5C revision.
+
+#### PostgreSQL release matrix
+
+PostgreSQL 17.12 ran in the disposable image `sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7`. All 15 release scenarios and 45 measured samples passed.
+
+| Generated rows | Median Terminal (µs) |
+| ---: | ---: |
+| 100 | 2,167 |
+| 1,000 | 3,937 |
+| 10,000 | 4,630 |
+| 100,000 | 48,783 |
+| 1,000,000 | 413,903 |
+
+- One million rows yielded a median first batch of 69,153 µs, a peak working set of 9,502,720 bytes and 1,000 delivered rows.
+- Five, ten and twenty sessions reached peaks of 10,059,776, 10,686,464 and 11,943,936 bytes, respectively. Twenty sessions delivered 20,000 rows and reached Terminal in 24,875–41,402 µs.
+- The 1 MiB field was delivered. The 16 MiB field was rejected with zero rows delivered and a peak of 9,039,872 bytes.
+- Cancellation took 5,820–7,409 µs during execution and 6,688–7,823 µs during streaming.
+- Ten additional focused loopback samples of the exact 4 MiB frame yielded a minimum of 13,999 µs, a median of 18,091 µs and a maximum of 318,546 µs. The anomaly recurred without a functional failure. Its cause is unknown and the latency risk is provisionally accepted.
+
+Five connections per profile and twenty globally remain provisional. The 256 MiB experimental working-set budget applies to future stress tests of the isolated Rust process. Sprint 03 must combine large fields, concurrency, slow consumers and IPC retention before finalizing the capacity policy. See the [capacity and memory decisions](architecture.md#final-performance-and-security-validation-25c).
 
 ## Verification record
 

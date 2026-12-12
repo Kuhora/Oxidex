@@ -1,5 +1,6 @@
 # Run from the repository root with Docker Desktop using Linux containers.
-param([switch]$SkipTls, [switch]$Core, [switch]$Benchmark, [switch]$BenchmarkSmoke)
+param([switch]$SkipTls, [switch]$Core, [switch]$Benchmark, [switch]$BenchmarkSmoke,
+    [ValidateSet('frame-limit','concurrency')][string]$SmokeFocus)
 
 $ErrorActionPreference = 'Stop'
 function Read-BenchmarkLine($Process, [string]$Prefix) {
@@ -56,16 +57,20 @@ function Invoke-BenchmarkSample([string]$Case, [int]$Iteration) {
 }
 
 function Invoke-BenchmarkMatrix {
-    Write-Output 'case,iteration,first_us,terminal_us,delivered_rows,delivered_bytes,delivered_rows_s,cancel_us,cleanup_us,baseline_ws_bytes,peak_ws_bytes'
+    Write-Output 'case,iteration,first_us,terminal_us,delivered_rows,delivered_bytes,delivered_rows_s,cancel_us,cleanup_us,first_samples,first_min_us,first_median_us,first_max_us,terminal_samples,terminal_min_us,terminal_median_us,terminal_max_us,baseline_ws_bytes,peak_ws_bytes'
     $cases = @('rows100','rows1000','rows10000','rows100000','rows1000000',
         'field64k','field1m','field16m','parallel5','parallel10','parallel20',
         'slow','pause','cancel-execute','cancel-stream')
     if ($BenchmarkSmoke) { $cases = @('smoke-rows100','smoke-frame-limit','smoke-field16m','smoke-cancel-stream') }
+    if ($SmokeFocus -eq 'frame-limit') { $cases = @('smoke-frame-limit') }
+    if ($SmokeFocus -eq 'concurrency') { $cases = @('smoke-rows100','smoke-parallel5','smoke-parallel10','smoke-parallel20','smoke-slow','smoke-pause') }
     foreach ($case in $cases) {
-        foreach ($iteration in 0..3) { Invoke-BenchmarkSample $case $iteration }
+        $samples = if ($SmokeFocus -eq 'frame-limit') { 10 } else { 3 }
+        foreach ($iteration in 0..$samples) { Invoke-BenchmarkSample $case $iteration }
     }
 }
 
+if ($SmokeFocus -and !$BenchmarkSmoke) { throw 'SmokeFocus requires BenchmarkSmoke.' }
 if ($Benchmark -or $BenchmarkSmoke) {
     if ($Core -or $SkipTls -or ($Benchmark -and $BenchmarkSmoke)) { throw 'Choose one benchmark mode alone.' }
     $benchmarkTest = 'session::tests::execution::benchmark::release_measurement'

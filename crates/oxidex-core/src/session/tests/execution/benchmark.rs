@@ -61,6 +61,27 @@ struct Stats {
     cancellation: Option<Duration>,
 }
 
+fn distribution(mut times: Vec<Duration>) -> String {
+    times.sort_unstable();
+    if times.is_empty() {
+        return "0,NA,NA,NA".into();
+    }
+    let middle = times.len() / 2;
+    let median = if times.len().is_multiple_of(2) {
+        let lower = times[middle - 1];
+        lower + (times[middle] - lower) / 2
+    } else {
+        times[middle]
+    };
+    format!(
+        "{},{},{},{}",
+        times.len(),
+        times[0].as_micros(),
+        median.as_micros(),
+        times[times.len() - 1].as_micros(),
+    )
+}
+
 async fn consume(
     manager: Arc<SessionManager>,
     id: SessionId,
@@ -140,10 +161,10 @@ async fn measure(
     ids: Vec<SessionId>,
     case: Arc<Case>,
     observer: Option<(SessionId, i32)>,
-) -> (Stats, Duration) {
+) -> (Stats, Duration, String, String) {
     let mut tasks = JoinSet::new();
     let start = Instant::now();
-    for id in ids {
+    for &id in &ids {
         let stream = manager.execute(request(id, case.sql())).unwrap();
         let mut requested = None;
         if let Some((other, pid)) = observer {
@@ -170,8 +191,12 @@ async fn measure(
         ));
     }
     let mut all = Stats::default();
+    let mut first = Vec::with_capacity(ids.len());
+    let mut terminal = Vec::with_capacity(ids.len());
     while let Some(result) = tasks.join_next().await {
         let stats = result.unwrap();
+        first.extend(stats.first);
+        terminal.push(stats.terminal);
         all.first = all.first.into_iter().chain(stats.first).min();
         all.terminal = all.terminal.max(stats.terminal);
         all.rows += stats.rows;
@@ -181,7 +206,12 @@ async fn measure(
     manager.shutdown().await.unwrap();
     let cleanup = start.elapsed().saturating_sub(all.terminal);
     assert_eq!(all.cancellation.is_some(), case.mode.starts_with("cancel-"));
-    (all, cleanup)
+    assert_eq!(terminal.len(), ids.len());
+    assert!(
+        ids.iter()
+            .all(|&id| manager.state(id) == SessionState::Closed)
+    );
+    (all, cleanup, distribution(first), distribution(terminal))
 }
 
 async fn smoke(mut peer: TcpStream, server: TcpListener, case: Arc<Case>) {
@@ -205,14 +235,19 @@ async fn smoke(mut peer: TcpStream, server: TcpListener, case: Arc<Case>) {
             .unwrap();
         send(&mut peer, b'C', b"SELECT 1\0").await;
     } else {
-        for _ in 0..100 {
+        for _ in 0..case.rows {
             data(&mut peer, "xxxxxxxx").await;
         }
         if case.mode == "cancel-stream" {
             cancellation::packet(&server).await;
             cancellation::error(&mut peer, "57014").await;
         } else {
-            send(&mut peer, b'C', b"SELECT 100\0").await;
+            send(
+                &mut peer,
+                b'C',
+                format!("SELECT {}\0", case.rows).as_bytes(),
+            )
+            .await;
         }
     }
     ready(&mut peer).await;
@@ -235,19 +270,24 @@ async fn release_measurement() {
     assert!(release, "release build required");
     install_filter();
     let name = std::env::var("OXIDEX_BENCH_CASE").unwrap();
-    let case = Arc::new(Case::from_name(
-        name.strip_prefix("smoke-").unwrap_or(&name),
-    ));
+    let mut case = Case::from_name(name.strip_prefix("smoke-").unwrap_or(&name));
+    if name == "smoke-cancel-stream" {
+        // Keep the original one-batch cancellation control.
+        case.rows = 100;
+    }
+    let case = Arc::new(case);
     let manager = Arc::new(SessionManager::default());
     let mut ids = vec![];
     let mut observer = None;
-    let mut peer = None;
+    let mut peers = JoinSet::new();
     if name.starts_with("smoke-") {
-        let id = manager.create_session(ProfileId::new()).unwrap();
-        let server = listener().await;
-        let socket = open(&manager, id, &server).await;
-        peer = Some(tokio::spawn(smoke(socket, server, case.clone())));
-        ids.push(id);
+        for _ in 0..case.sessions {
+            let id = manager.create_session(ProfileId::new()).unwrap();
+            let server = listener().await;
+            let socket = open(&manager, id, &server).await;
+            peers.spawn(smoke(socket, server, case.clone()));
+            ids.push(id);
+        }
     } else {
         let config = fixture_config();
         let mut profile = ProfileId::new();
@@ -274,19 +314,19 @@ async fn release_measurement() {
         }
     }
     barrier("OXIDEX_READY");
-    let (s, cleanup) = timeout(
+    let (s, cleanup, first, terminal) = timeout(
         Duration::from_secs(80),
         measure(manager, ids, case, observer),
     )
     .await
     .unwrap();
-    if let Some(peer) = peer {
-        peer.await.unwrap();
+    while let Some(peer) = peers.join_next().await {
+        peer.unwrap();
     }
     let micros =
         |d: Option<Duration>| d.map_or_else(|| "NA".to_owned(), |v| v.as_micros().to_string());
     barrier(&format!(
-        "OXIDEX_RESULT {},{},{},{},{:.2},{},{}",
+        "OXIDEX_RESULT {},{},{},{},{:.2},{},{},{first},{terminal}",
         micros(s.first),
         s.terminal.as_micros(),
         s.rows,
