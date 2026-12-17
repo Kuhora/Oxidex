@@ -249,7 +249,7 @@ In the final review, the agent ran formatting, offline locked Clippy with `-D wa
 
 ## Continuous integration
 
-The [CI workflow](../.github/workflows/ci.yml) runs on pushes and pull requests. It checks the core workspace and the independent PostgreSQL TLS experiment in separate jobs on the standard GitHub-hosted `windows-2025` x64 runner. Each job has a 20-minute timeout. Checkout uses a verified full commit SHA, read-only repository contents permission, and credential persistence disabled.
+The [CI workflow](../.github/workflows/ci.yml) runs on pushes and pull requests. It checks the workspace (core and desktop) and the independent PostgreSQL TLS experiment in separate jobs on the standard GitHub-hosted `windows-2025` x64 runner. The workspace job first runs `npm ci`, typecheck, lint and build, then checks the Rust desktop with embedded production assets in addition to the all-target workspace checks. Each job has a 20-minute timeout. Checkout uses a verified full commit SHA, read-only repository contents permission, and credential persistence disabled.
 
 To run the same checks locally, install the stable toolchain and components once. Then run the second block from the repository root and repeat it from `experiments/postgres-tls`. Each directory uses its own tracked `Cargo.lock`.
 
@@ -661,7 +661,7 @@ try {
 
 ### 2.5C verification record
 
-The agent previously passed locked build, Rustfmt, Clippy with warnings denied and standard tests in both packages, along with three ephemeral TLS tests, PowerShell parsing and discovery of all eight integration tests. The developer subsequently passed 87 standard tests, all eight PostgreSQL fixtures and three ephemeral TLS tests on Windows. Docker fixture cleanup was confirmed. Independent review of the results and the 2.5C diff was favorable. Local Sprint 02 approval is recorded. The [2.5B CI run](https://github.com/Kuhora/Oxidex/actions/runs/48944067670) passed. Final Sprint 02 closure awaits CI on the final 2.5C revision.
+The agent previously passed locked build, Rustfmt, Clippy with warnings denied and standard tests in both packages, along with three ephemeral TLS tests, PowerShell parsing and discovery of all eight integration tests. The developer subsequently passed 87 standard tests, all eight PostgreSQL fixtures and three ephemeral TLS tests on Windows. Docker fixture cleanup was confirmed. Independent review of the results and the 2.5C diff was favorable. Sprint 02 is closed. Both Windows jobs passed on commit `7f99af9cde54978959b854013b357e70d968f43b` in [CI run 48945550937](https://github.com/Kuhora/Oxidex/actions/runs/48945550937).
 
 #### PostgreSQL release matrix
 
@@ -682,6 +682,48 @@ PostgreSQL 17.12 ran in the disposable image `sha256:1eff563f6c868b9b433566e9f3c
 - Ten additional focused loopback samples of the exact 4 MiB frame yielded a minimum of 13,999 µs, a median of 18,091 µs and a maximum of 318,546 µs. The anomaly recurred without a functional failure. Its cause is unknown and the latency risk is provisionally accepted.
 
 Five connections per profile and twenty globally remain provisional. The 256 MiB experimental working-set budget applies to future stress tests of the isolated Rust process. Sprint 03 must combine large fields, concurrency, slow consumers and IPC retention before finalizing the capacity policy. See the [capacity and memory decisions](architecture.md#final-performance-and-security-validation-25c).
+
+## Windows desktop (3.1 and 3.2)
+
+Install the MSVC tools and Windows SDK from [Rust and the Windows toolchain](#rust-and-the-windows-toolchain), Rust stable with target `x86_64-pc-windows-msvc`, the Microsoft Edge WebView2 Evergreen Runtime, and Node.js 26 LTS with npm 11. The frontend also accepts Node.js 24 with npm 11. The Tauri dependencies require at least Rust 1.92. The desktop build uses the pinned npm CLI and needs no global Tauri install, database server or Docker service. See [Tauri prerequisites](https://tauri.app/start/prerequisites/) and [Node.js releases](https://nodejs.org/en/about/previous-releases).
+
+| Area | Version |
+| --- | --- |
+| Verified Windows tools | Node.js 26.13.1, npm 11.20.0, Rust and Cargo 1.100.1, MSVC 14.44.35207, Windows SDK 10.0.26100.0, WebView2 159.0.4402.55 |
+| Desktop | Tauri and npm CLI 2.13.1, tauri-build 2.8.1 |
+| Frontend | React and React DOM 19.3.1, TypeScript 6.0.3 (peer-compatible with typescript-eslint), Vite 8.4.4, React plugin 6.3.1, Tailwind CSS and Vite plugin 4.3.5, Lucide React 1.94.0 |
+| Lint | ESLint 10.17.0, @eslint/js 10.0.1, typescript-eslint 8.76.0 |
+
+From the repository root in PowerShell, run the frontend checks and the [workspace checks](#continuous-integration). The Cargo production check needs the Vite output in `dist/`. Keep both root lockfiles and the independent TLS lockfile under version control.
+
+The workspace lockfile adds the Tauri dependency graph and resolves the shared WebAssembly bindings together. The existing native Windows core dependencies and the independent TLS lockfile keep their versions.
+
+```powershell
+node --version
+npm.cmd --version
+rustc -Vv
+npm.cmd ci
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd run build
+cargo check --locked -p oxidex-desktop --features custom-protocol
+cargo test --locked -p oxidex-desktop
+```
+
+Run the shell in development with `npm.cmd run tauri -- dev -- --locked`. Expect one **Oxidex** window showing **Desktop shell is ready.** and **No database connections**. Close it with the window's close button or Alt+F4 and verify that the desktop process exits. Repeat with the embedded production assets using the commands below. The production process should exit with code 0 after a normal close. A failed or timed-out drain exits with code 1. Forced task termination bypasses the coordinated close path.
+
+```powershell
+npm.cmd run tauri -- build --no-bundle -- --locked
+(Start-Process -FilePath .\target\release\oxidex.exe -Wait -PassThru).ExitCode
+```
+
+The desktop test exercises the one-shot shutdown gate and terminal registration state with an idle session. The core tests cover active cleanup and timeouts with controlled loopback peers. See the [trust boundary and lifecycle](architecture.md#desktop-foundation-and-lifecycle-31-and-32) for production permissions, the loopback development policy and the A21 gate. Installer packaging and signing remain future work.
+
+### Desktop verification record
+
+On Windows x64, the locked all-target workspace build, Rustfmt and Clippy with warnings denied passed. The workspace ran 88 standard tests, including the new desktop lifecycle test. Three opt-in ephemeral TLS tests passed separately with OpenSSL 3.5.9. The independent TLS experiment passed its locked build, formatting, Clippy and test commands. It contains zero tests. The live PostgreSQL fixtures and release benchmarks were outside this desktop run.
+
+`npm ci`, typecheck, lint and the frontend production build passed. The Vite server bound to IPv4 loopback, supplied the development CSP, and returned HTTP 403 for `Cargo.toml` and `src-tauri/tauri.conf.json`. Tauri built the release executable with embedded assets and without installer bundling. Windows UI Automation observed both shell messages in development and in the release executable with Vite stopped. Both processes exited with code 0 after a native close request. The updated GitHub workflow still awaits its first run on a published revision.
 
 ## Verification record
 

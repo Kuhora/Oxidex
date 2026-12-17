@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "The local shell needs no IPC permissions.",
+  "windows": ["main"],
+  "permissions": []
+}

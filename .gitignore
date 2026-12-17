@@ -6,6 +6,7 @@ dist-ssr/
 build/
 coverage/
 *.tsbuildinfo
+/src-tauri/gen/
 
 # Local environment and credentials
 .env

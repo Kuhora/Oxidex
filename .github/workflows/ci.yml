@@ -14,10 +14,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - package: Core workspace
+          - package: Workspace (core and desktop)
             directory: .
+            desktop: true
           - package: PostgreSQL TLS experiment
             directory: experiments/postgres-tls
+            desktop: false
     defaults:
       run:
         working-directory: ${{ matrix.directory }}
@@ -29,10 +31,31 @@ jobs:
           persist-credentials: false
       - name: Install Rust stable with Rustfmt and Clippy
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Set up Node.js
+        if: matrix.desktop
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - name: Install locked frontend dependencies
+        if: matrix.desktop
+        run: npm ci
+      - name: Type check frontend
+        if: matrix.desktop
+        run: npm run typecheck
+      - name: Lint frontend
+        if: matrix.desktop
+        run: npm run lint
+      - name: Build frontend
+        if: matrix.desktop
+        run: npm run build
       - name: Fetch locked dependencies
         run: cargo +stable fetch --locked --target x86_64-pc-windows-msvc
       - name: Build all targets
         run: cargo +stable build --workspace --all-targets --locked
+      - name: Check desktop with embedded production assets
+        if: matrix.desktop
+        run: cargo +stable check --locked -p oxidex-desktop --features custom-protocol
       - name: Check formatting
         run: cargo +stable fmt --all --check
       - name: Run Clippy

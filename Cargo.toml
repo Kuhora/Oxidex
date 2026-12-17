@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/oxidex-core"]
+members = ["crates/oxidex-core", "src-tauri"]
 exclude = ["vendor/tokio-postgres"]
 resolver = "3"
 

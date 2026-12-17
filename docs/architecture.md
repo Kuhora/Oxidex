@@ -1,17 +1,17 @@
 # Oxidex architecture
 
-This document records the design baseline for Sprint 00 and the candidates that still need evaluation. The first release targets PostgreSQL on Windows. See the [product requirements](requirements.md) for acceptance criteria and the [roadmap](roadmap.md) for implementation progress.
+This document records the implemented design and candidates that still need evaluation. The first release targets PostgreSQL on Windows. See the [product requirements](requirements.md) for acceptance criteria and the [roadmap](roadmap.md) for implementation progress.
 
 ## Application and repository boundaries
 
 Oxidex is a local-first desktop modular monolith. The Tauri shell and its React webview ship as one application. The Rust core connects directly to the database selected by the user. Core workflows require no intermediary server or Oxidex account.
 
-| Planned location | Responsibility |
+| Location | Responsibility |
 | --- | --- |
 | Root Cargo workspace | Manage the Rust packages together. |
 | `crates/oxidex-core` | Own sessions, database connections, query execution, metadata, result types, and limits. This crate builds and can be tested independently of Tauri. |
-| `src-tauri` | Depend on the core and adapt it to Tauri 2. Own application lifecycle, IPC validation and routing, and desktop capabilities. |
-| `src/` | Own the React interface, editor state, and presentation. Access databases through typed IPC requests to the Rust side. |
+| `src-tauri` | Own the Tauri application state, window lifecycle and capabilities. Future IPC validation and routing belong here. |
+| `src/` | Render the React shell and own presentation state. Future database operations will use typed IPC to the Rust adapter. |
 
 Use Tokio for asynchronous I/O and session tasks. Keep related functionality in core modules first. Add modules as their behavior is implemented and extract a crate when it needs an independent dependency, a test boundary, or a second consumer. Begin with PostgreSQL-specific internals. Extract shared driver behavior when a second database provides concrete evidence for the boundary. Keep database-specific types and capabilities available as the abstraction evolves.
 
@@ -204,7 +204,7 @@ The default 60 seconds includes producer scheduling, prepare and type lookup, bi
 
 This section records the 2.5A audit of the unmodified driver. The [2.5B decision](#driver-architectural-safeguards-25b) supersedes the initial treatments of A09, A10, A12, A14 and A16.
 
-**Decision.** Keep tokio-postgres 0.7.19 and the existing Rustls adapter. Prefer small upstream extensions. Block Sprint 03 pending the checks below. The current public API is insufficient for several observations. Replacing the driver solely to correct one of them would reopen previously tested connection, protocol and cancellation paths.
+**Decision.** Keep tokio-postgres 0.7.19 and the existing Rustls adapter. Prefer small upstream extensions. The checks below were prerequisites for Sprint 03. The current public API is insufficient for several observations. Replacing the driver solely to correct one of them would reopen previously tested connection, protocol and cancellation paths.
 
 | Option | Evidence and trade-off |
 | --- | --- |
@@ -303,13 +303,25 @@ Keep the localized 0.7.19 adaptation and its maintenance procedure. The final re
 
 Verified TLS remains mandatory by default. Cancellation uses the selected endpoint and its verification configuration. The ephemeral TLS and cancellation tests cover refusal without downgrade. The application must keep the driver log filter upstream of any log bridge, use role permissions, and preserve outcome and transaction distinctions during integration.
 
-**Sprint 02 closeout.** Local approval is recorded after the developer's Windows run and favorable independent review. Final closure depends on both CI jobs passing on the final 2.5C revision. The 2.5B CI already passed. The 4 MiB frame latency anomaly recurred without a functional failure. Accept that risk provisionally and keep the samples for follow-up. See the [2.5C verification record](development.md#25c-verification-record).
+**Sprint 02 closeout.** Both Windows jobs passed for `7f99af9` in [CI run 48945550937](https://github.com/Kuhora/Oxidex/actions/runs/48945550937), closing Sprint 02 after the developer's Windows run and favorable independent review. The 4 MiB frame latency anomaly recurred without a functional failure. Accept that risk provisionally and keep the samples for follow-up. See the [2.5C verification record](development.md#25c-verification-record).
 
 **Provisional capacity and memory budget.** Keep five connections per profile and twenty globally. Adopt 256 MiB as an experimental working-set budget for future stress tests of the isolated Rust process. At twenty sessions, one 4 MiB frame per session represents 80 MiB of wire data and the 6 MiB pending allowance per session represents 120 MiB of accounted data. These figures motivate testing with headroom for TLS, allocator behavior, driver buffers and retained values. The figures may overlap and omit other costs. Their sum cannot predict resident memory. The 256 MiB budget serves as a test criterion for the isolated process. It provides no guaranteed cap and does not cover the desktop application as a whole.
 
 **Sprint 03 capacity gate.** Before releasing a definitive capacity policy, exercise large fields and concurrent sessions together with slow consumers and IPC retention. Measure isolated Rust and desktop working sets separately, and verify backpressure and resource release. A21 is mandatory before IPC deserialization can allocate request structures.
 
+## Desktop foundation and lifecycle (3.1 and 3.2)
+
+The `oxidex-desktop` workspace member depends on `oxidex-core` by path. At startup Tauri owns one `AppState` with one `SessionManager::default()`. The application registry inherits the provisional limits of five connections per profile and twenty globally. The shell opens zero connections at startup and holds zero credentials. The Rust host installs `DriverLogFilter(None)` before building Tauri. Future diagnostics must preserve this filter upstream of any log bridge.
+
+The main window's native close request and a Tauri exit request without a code defer exit. An atomic flag lets the first request dispatch a single shutdown task to Tauri's Tokio runtime. The task borrows the managed state through an owned clone of the `AppHandle` and awaits the existing core shutdown. The event loop stays free to process window messages. The flag only elects the task, so relaxed ordering suffices. The core owns admission, stop signals, socket cleanup and the six-second wait budget.
+
+After successful cleanup, the task exits with status 0. A shutdown error or timeout reports unconfirmed cleanup and exits with status 1. Runtime teardown on that path cannot confirm a database outcome. The explicit exit code permits the final Tauri exit event. Future native exit actions must use this shutdown path. Forced process termination and OS shutdown can bypass it.
+
 ## IPC, result flow, and trust boundaries
+
+The webview renders bundled local assets in production. It receives an empty IPC grant scoped to `main`, with no application command handlers or optional Tauri plugins. The native window restricts navigation to the current app origin and denies popups. Production CSP permits same-origin scripts and styles and blocks network requests. Vite serves development assets on `127.0.0.1:5173` with a development-only CSP for inline refresh scripts and styles and the loopback HMR socket. The application bundles its frontend assets and uses system fonts.
+
+Treat webview input and the local development origin as untrusted at the IPC boundary. Rust owns request admission, authorization, session state, credentials and database access. A21 must pass in 3.3 before IPC accepts user-provided data. Bound bytes, collection counts, nesting and structural allocations before deserialization. The following contracts describe later work.
 
 - Use Tauri commands for requests such as opening a session, executing SQL, cancelling execution, and closing a session. Use channels for ordered result batches and their terminal state. Use events for small notifications outside the result stream.
 - Apply backpressure from the React consumer through the IPC adapter to the database row stream. Bound queued batches and bytes on both sides of IPC, in addition to the rows and bytes retained for display. Validate a bounded in-flight window with consumer acknowledgments or equivalent demand signaling. Measure both processes with a paused or closed consumer before choosing the mechanism. Channel delivery alone does not establish end-to-end backpressure.
@@ -321,7 +333,7 @@ References: [Tauri commands](https://v2.tauri.app/develop/calling-rust/), [Tauri
 
 ## Frontend
 
-Use React, TypeScript with strict checking, Vite, Tailwind CSS, and Lucide icons. Adopt shadcn/ui components selectively as interface needs arise. Start with native React state and add Zustand only when concrete cross-component state needs justify it.
+The initial shell uses React, strict TypeScript, Vite, Tailwind CSS and Lucide. It shows startup status in one native window. Start with native React state as interaction is added. Evaluate shadcn/ui and Zustand when concrete interface or cross-component state needs justify them.
 
 Monaco Editor is the first candidate for the SQL editor. TanStack Table and TanStack Virtual are the first candidates for table state and future grid virtualization. Validate Windows webview behavior, startup and bundle costs, keyboard accessibility, and scrolling with representative result sizes before committing to these candidates.
 
@@ -337,4 +349,4 @@ References: [SQLite](https://www.sqlite.org/about.html), [rusqlite](https://docs
 
 ## Open validation
 
-The Windows lifecycle integration and CI closed Sprint 01. Validate future editor and application exit paths, interrupted streaming, total process memory and end-to-end backpressure across the driver and IPC. Local storage, native vault behavior, and distribution checks remain future work. See the [Sprint 01 verification record](development.md#sprint-01-closeout).
+The Windows lifecycle integration and CI closed Sprint 01. Validate editor and desktop exit with active PostgreSQL work once the adapter supports it. Measure total process memory and end-to-end backpressure across the driver and IPC. Local storage, native vault behavior, and distribution checks remain future work. See the [Sprint 01 verification record](development.md#sprint-01-closeout).

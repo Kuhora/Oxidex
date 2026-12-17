@@ -1,0 +1,8 @@
+@import "tailwindcss" source(none);
+@source "./main.tsx";
+
+@layer base {
+  body {
+    @apply bg-slate-950 font-sans text-slate-50 antialiased;
+  }
+}
