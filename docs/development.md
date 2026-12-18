@@ -749,6 +749,8 @@ The native test creates a hidden WebView2 window and modifies only the test cont
 
 ### 3.3 verification record
 
+This historical record predates the live renderer integration and Sprint 03 dependency audit.
+
 The local Windows run on the working tree based on `55d6fa7` passed the locked all-target build, Rustfmt, Clippy with warnings denied, and 99 standard workspace tests including 11 IPC tests. The separate WebView2 test passed with embedded assets. Three ephemeral TLS checks passed. The independent TLS package passed build, formatting, Clippy and its zero-test harness. The frontend passed `npm ci`, typecheck, lint and production build. The Tauri release build produced `target/release/oxidex.exe` without installer bundling. The earlier CI result applies to 3.1 and 3.2.
 
 Boundary tests compare exact limits and their first excess, including empty and NULL-heavy collections. They exercise malformed JSON, positional and duplicate fields, numeric and shape overflow, wrong owner, stale query, unsupported rebinding and sanitized errors. The real probe demonstrates rejection after Wry has buffered a body. It provides no upper bound on pre-handler transport allocations. Live PostgreSQL integration, active-session desktop shutdown and the full dependency audit remain pending.
@@ -960,6 +962,188 @@ Use the same disposable fixture commands, once with `-Engine` and once with `-Co
 | Result integrity | Exact 400,000-byte BYTEA and two 280,000-byte array elements survived fragmentation. The slow consumer reconstructed all 350,110 serialized bytes in two fragments and verified the Started, Described, Batch, CommandComplete and terminal ordering. |
 
 The locked all-target Rust build, 129 standard tests, Rustfmt, Clippy with warnings denied in both desktop configurations, frontend typecheck, lint and build, and `git diff --check` passed. Three auxiliary ephemeral TLS tests passed using Git for Windows's OpenSSL 3.5.9, and the existing WebView2 transport test passed with `custom-protocol`. The fixture observed 11 ms from requesting cancellation to retrieving the report during a pause and 12 ms for graceful shutdown with active PostgreSQL work. These are local observations. The blocked read fixture demonstrates deadline behavior, and 3.5 retains the aggregate memory and dependency audits.
+
+### WebView2 lifecycle and integration gate verification (3.4C)
+
+This historical record covers the deny-only lifecycle checkpoint before authorization was enabled on the final mapped route.
+
+The 3.4B commit `a84290d10c13b3b53e8bb09b280d44364f036bd4` passed both jobs in [CI run 50232833822](https://github.com/Kuhora/Oxidex/actions/runs/50232833822). The 3.4C work started after that run succeeded.
+
+Run `npm run dev` before invoking the validation script with `-Desktop -Development`. Build the frontend with `npm run build` before invoking it with `-Desktop` for WebView2 with embedded assets and `custom-protocol`. Both use a disposable PostgreSQL 17.12 fixture and verified TLS, and use the same desktop setup and exit handler as the executable. The test harness observes the Tauri runtime's returned exit code. Run the same script with `-Engine` for the native streaming and ownership regression.
+
+| Case | Development WebView2 | WebView2 with embedded assets |
+| --- | --- | --- |
+| Same-origin reload with a PostgreSQL query active, followed by explicit exit with a fresh active query | Old native session and query IDs denied, exit 23 | Old native session and query IDs denied, exit 23 |
+| Native window close with a PostgreSQL query active | Exit 0 | Exit 0 |
+| Engine process loss with a PostgreSQL query active | Exit 1 and cleanup unconfirmed | Exit 1 and cleanup unconfirmed |
+| Renderer requests for connect, execute, cancel and close | Denied | Denied |
+
+The engine had exited in all six cases. The native regression passed, including fragmented values, slow and abandoned consumers, revocation and process loss. Each fixture ended with zero client backends, and the six pre-existing containers retained their original IDs, names and states. The separate WebView2 transport probe passed using a test-only synthetic grant in the embedded-assets build. Neither desktop build grants sensitive commands or returns database results to the renderer.
+
+The locked all-target Rust build and 129 standard tests, Rustfmt, Clippy with warnings denied in both desktop configurations, frontend typecheck, lint and build, and `git diff --check` passed. Testing also exposed a false health-failure log when the monitor detected an engine exit just after a normal shutdown started. The monitor now logs that failure only when it wins the shutdown election. The real WebView2 checks exercise the deny path. Request-bound renderer identity, delivery and suppression of previously queued sensitive responses, and renderer fragment reassembly remain pending behind A21 and A34.
+
+### Sprint 03 release performance and dependency audit (3.5)
+
+**Release core matrix.** Run `experiments/postgres-validation.ps1 -Benchmark` against its disposable PostgreSQL 17.12 verified-TLS fixture. Rust 1.100.1 on Windows ran one warmup and three independent release processes per case, for 45 measured samples. The PostgreSQL image ID was `sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7`. The first-batch column uses the earliest stream and the Terminal column the latest stream within each sample. Throughput counts delivered rows, including drains of undisplayed rows in the elapsed time. The report retains each sample and its per-session distributions.
+
+| Case | First batch µs | Terminal µs | Delivered rows/s | Cancel to Terminal µs | Cleanup µs | Peak working set bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| rows100 | 1385–1392 | 2010–2032 | 49207.76–49738.87 | NA | 223–293 | 9129984–9158656 |
+| rows1000 | 1557–1754 | 2407–2631 | 379982.52–415420.41 | NA | 251–316 | 9162752–9175040 |
+| rows10000 | 2103–2475 | 4981–5186 | 192815.69–200758.87 | NA | 267–320 | 9154560–9302016 |
+| rows100000 | 9704–11443 | 38537–43841 | 22809.7–25949.02 | NA | 236–300 | 9277440–9535488 |
+| rows1000000 | 58642–63651 | 340199–361849 | 2763.58–2939.45 | NA | 242–252 | 9441280–9564160 |
+| field64k | 1954–2416 | 2744–3148 | 317.61–364.43 | NA | 252–332 | 9236480–9408512 |
+| field1m | 11001–13341 | 11711–14092 | 70.96–85.39 | NA | 244–274 | 11157504–12316672 |
+| field16m | NA | 94372–112767 | 0–0 | NA | 48–61 | 9060352–9076736 |
+| parallel5 | 2976–4239 | 9347–10882 | 459436.36–534896.66 | NA | 470–617 | 10039296–10227712 |
+| parallel10 | 2984–5005 | 13548–17852 | 560151.91–738105.43 | NA | 1215–2525 | 10346496–10948608 |
+| parallel20 | 4545–6540 | 29202–35311 | 566384.51–684865.83 | NA | 1723–2196 | 11649024–12259328 |
+| slow | 1646–2153 | 308202–320053 | 3124.48–3244.62 | NA | 371–487 | 9154560–9207808 |
+| pause | 751294–770105 | 752676–786023 | 1272.23–1328.59 | NA | 290–812 | 9129984–9183232 |
+| cancel-execute | NA | 9760–10483 | 0–0 | 6485–6921 | 316–396 | 9314304–9375744 |
+| cancel-stream | 3827–8855 | 11805–21993 | 13640.33–25411.02 | 7978–13137 | 243–381 | 9216000–9347072 |
+
+The core 16 MiB field had no delivered batch, retired its session and reported incomplete output and Unknown. Its 94–113 ms to Terminal includes server work and TLS transport up to receipt of the oversized header. Connection setup precedes the timed interval. The 4 MiB loopback control isolates a legal frame at the cap. Ten independent measured samples in `-BenchmarkSmoke -SmokeFocus frame-limit` all completed with expected display truncation and zero rows. Terminal was 14,096–27,493 µs with a median of 15,110.5 µs. Working set peaked at 17,215,488–17,264,640 bytes. The 27,493 µs sample remains in the record. The earlier intermittent high latency was not reproduced at its recorded magnitude. The PostgreSQL and loopback cases differ in their source and transport and cannot isolate the cause of the old anomaly.
+
+**Release desktop and native pipe.** Build the frontend, then run `experiments/postgres-validation.ps1 -Desktop -Load`. Sample 0 warms up; samples 1–3 use fresh desktop, engine and WebView2 processes on the same disposable PostgreSQL 17.12 TLS server. Four concurrent native queries each stream eight 350,000-byte text rows. The fixture requests one frame per Poll, validates fragment sequence, offset, declared length and query ID, and discards each decoded result after checking the payload. It waits 20 ms between rounds of polls. A second load holds four partial events for six seconds, retrieves incomplete reports, abandons the consumers, closes the sessions and verifies recovery on a fifth connected session. The rows, result data and credentials never enter WebView2. The separate lifecycle fixtures verify actual WebView2 reload revocation and exit codes.
+
+The first run completed each 11.2 MB result set in 418–426 ms with 64 fragments and 26.3–26.8 MB/s delivered. First reassembled batches took 38–41 ms. Abandonment, cleanup and a successful spare query took 22.9–23.8 ms after observing the paused terminals. A second run added a one-second idle snapshot. WebView2 child commit reached 154.1–156.8 MiB with no query running. This reproduced the rise seen during the first run's initial query phase and rules out attributing the entire rise to PostgreSQL data. A second increase in WebView2 working set after the pause remains unassigned.
+
+Second-run snapshots below show working set and private commit in MiB. Seven WebView2 descendants were observed in each sample. Aggregate values sum the same phase's individual process counters and can count shared resident pages multiple times. Per-process peak counters cover the lifetime up to observation, and the snapshots do not establish a time-continuous aggregate peak.
+
+| Phase | Desktop WS / commit | Engine WS / commit | WebView2 children WS / commit | Aggregate WS / commit |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 26.0–26.1 / 5.1–5.4 | 8.0–8.1 / 1.5–1.6 | 299.8–313.6 / 130.7–156.2 | 333.9–347.7 / 137.7–162.9 |
+| Idle after one second | 26.0–26.1 / 5.1–5.4 | 8.0–8.1 / 1.5–1.6 | 313.0–314.4 / 154.1–156.8 | 347.0–348.5 / 161.0–163.8 |
+| Four initial fragments | 26.7–27.0 / 5.7–6.0 | 12.6–18.0 / 7.7–13.6 | 313.0–314.4 / 154.1–156.8 | 353.0–359.4 / 169.3–176.4 |
+| After slow delivery | 26.1–26.1 / 5.2–5.4 | 8.6–8.7 / 2.0–2.1 | 313.4–334.3 / 154.3–162.8 | 348.2–369.0 / 161.9–170.0 |
+| Four paused fragments | 26.7–27.0 / 5.7–6.5 | 13.5–18.0 / 8.5–13.6 | 313.4–334.5 / 154.3–162.8 | 353.7–374.7 / 168.8–177.1 |
+| After abandonment and recovery | 25.7–25.8 / 4.7–5.3 | 8.6–8.6 / 2.0–2.0 | 333.5–334.8 / 160.5–162.9 | 367.8–369.1 / 167.4–170.0 |
+
+The highest per-process working set and private commit counters were 28.3 and 7.8 MiB for the desktop, 22.9 and 19.6 MiB for the engine, and 119.0 and 85.3 MiB across individual WebView2 descendants. The engine's private commit returned close to baseline after drain and abandonment while the browser still held memory. The test confirms resource recovery for the native engine and sessions. It does not establish browser allocator recovery after document cleanup.
+
+The second run overlapped the final builds. Its slow case ranged from 417.6 to 1,427.7 ms, and one paused case took 12,649.7 ms before all terminals were observed. Both measurements are retained. The fixture waits at least six seconds before asking for a report. The core's five-second limit starts when an output send blocks, and SQL can continue draining after display output is omitted. Neither interval bounds the complete observation time. A third run without concurrent builds instrumented the pause and each report lookup. The slow case took 419.0–421.9 ms and the paused case 6,035.5–6,041.9 ms. The sleep took 6,000.1–6,000.5 ms, individual report calls took 63–171 µs, and the reports showed successful SQL with incomplete output. Capacity recovery after recognition of the paused terminal took 23.2–23.6 ms. The large outlier did not recur. The original sample lacks per-phase timing, so the additional delay cannot be assigned to scheduling, PostgreSQL drain or client work.
+
+On Windows, the audit reads the Job Object configuration and verifies a one-process limit, kill-on-close and the 256 MiB engine process commit limit on the supervisor's existing job. The engine fixture enforces five connections per profile and twenty globally, denies a fifth concurrent query, and verifies capacity recovery. These are observed admission and configuration checks. They do not certify performance at the maximum, nor do they constrain the desktop or WebView2 memory. The release measurements do not force an out-of-memory event. Driver buffers, bounded pipe copies and decoded results are included in process counters and were not separately attributed.
+
+**Dependency audit, December 18, 2026.** `cargo-audit` 0.23.0 reported exit 0 for the workspace and the independent TLS experiment. RustSec advisory DB commit `79da0be5562ad9d0ef2455b2ec0144c376375db4` contained 1,659 advisories. Both scans reported zero matching vulnerabilities and no advisory warnings. `npm audit --json` and `npm audit --omit=dev --json` with npm 11.20.0 each returned 0 and zero findings. Both JSON reports repeated the lock graph metadata counts; the counts are not evidence of the audited runtime graph size. `npm ls --omit=dev` independently located React, React DOM, Lucide and their small transitive graph. All three lockfiles matched the checkpoint. These scans use known advisories and cannot establish exploit reachability or absence of unknown vulnerabilities.
+
+Windows Cargo metadata resolved 266 workspace entries, two first-party, and 84 in the independent TLS experiment, one first-party. All dependencies declared a license. The workspace includes five MPL-2.0 entries and CDLA-Permissive-2.0 for `webpki-roots`, alongside permissive licenses. The npm lock contained 188 packages with license metadata, including 12 MPL-2.0 entries. Preserve the applicable notices and review the distributed artifact before packaging. A manifest inventory does not certify distribution compliance. Direct imports, build plugins, the CLI and configured types explain the direct dependencies. Lucide currently serves one status icon. There was no evidence for removing a direct dependency from this revision, and the benchmark only enables ToolHelp on the existing Windows dev dependency.
+
+The cached registry archive for tokio-postgres 0.7.19 had SHA-256 `fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69`, matching the pre-vendoring lockfile. Cargo resolves one local 0.7.19 in the workspace and a registry copy in the TLS experiment. Comparison against the archive showed the nine driver files already documented and the generated SQLSTATE table whitespace. Apache license bytes matched; the MIT file lacked only a trailing blank line. The vendor tree matched the 2.5B checkpoint. Version scanning does not inspect local patch behavior. The driver frame, encoding, shutdown and TLS tests provide separate behavioral evidence.
+
+### Native-granted React fixture on Windows
+
+Run `npm ci` and `npm run build` before the mapped production tests. The `-Desktop` switch includes the native-granted fixture and the exclusive browser lifecycle checks. Run `-Desktop -Renderer` for four release runs in separate desktop, engine and browser processes. Sample zero is warm-up and its observations are retained. Run `-Desktop -Development` with Vite listening on the configured loopback port to verify denied IPC, reload and lifecycle on the development route. All switches use the disposable PostgreSQL 17 TLS fixture. The native grant receives the fixture profile through standard input and verifies the server using its short-lived CA. The UI receives no credentials.
+
+The production fixture drives the compiled React controls. It exercises a bound BIGINT above JavaScript's exact integer range, a 350,000-character field requiring fragments, Statement and Script execution, transaction state, sanitized SQLSTATE 22012, early Terminal observation during pause, and abandonment. It then explicitly closes a session, opens another, attempts reload during activity and requests coordinated shutdown. Timing markers record elapsed renderer-observed milliseconds for the large field first batch, its Terminal, BEGIN, SQLSTATE, ROLLBACK, cancellation and abandonment. The Windows process counters record working set and private commit before queries and after the close/reopen sequence. Aggregated working set can count shared pages more than once. This short fixture measures response latency and memory snapshots. Sustained throughput, concurrency, queue-pressure distributions and renderer-memory peaks need separate measurements.
+
+One release sample during development observed all SQL cases and returned Windows exit 1 instead of 23 because cleanup was unconfirmed. It remains in the evidence. The candidate reports engine and browser confirmation independently. When the browser collection event arrives before its deadline, it uses only the remainder of the existing five-second budget to wait for the original process handle. Re-running alone cannot reclassify the earlier outcome as a successful shutdown.
+
+The final integrated run used PostgreSQL 17.12. Eight core tests, one supervised engine scenario, three real development WebView2 cases and five mapped production cases passed. The four release renderer runs below exited 23 and left zero fixture client backends. The comparison of Docker container IDs, names and states matched for all six existing containers. The 129 default workspace tests, three ephemeral TLS tests, locked Rust and Windows desktop builds, Rustfmt, Clippy with denied warnings, npm ci, typecheck, lint, frontend build and whitespace check passed. The refreshed root cargo-audit and npm audit each exited 0 with no reported vulnerability.
+
+| Release sample | First batch, ms | Terminal, ms | Cancel report while paused, ms | Baseline private bytes | After close/reopen private bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0, warm-up | 94 | 139 | 54 | 197984256 | 228618240 |
+| 1 | 79 | 134 | 54 | 199901184 | 230871040 |
+| 2 | 88 | 131 | 54 | 198057984 | 231034880 |
+| 3 | 86 | 129 | 158 | 198275072 | 230092800 |
+
+The 158 ms cancellation observation is retained. Tests observe the result through React's mailbox polling and cannot isolate the underlying timing components. In the final snapshots the engine and desktop contributed about 2–3 MiB and 5 MiB of private memory respectively. WebView2 descendants contributed most of the aggregate private bytes. These observations neither measure retained memory over a sustained load nor establish the provisional limits as final.
+
+### Native profile authorization and follow-up checks
+
+The standard Windows production build asks for a native session-only profile before the protected WebView2 document loads. Enter `user@host[:port]/database` in User name and enter the password separately. Cancel continues with the database controls disabled. The prompt uses `verifyFull` with the application's normal trust roots. The `profile-review` feature exposes the integration fixture's native CA injection without changing Windows trust settings. The development URL stays on the denied route.
+
+Focused tests verify that OK can construct a native grant, Cancel discards valid input and an unexpected Windows status cannot grant access. The full renderer fixture checks every character of a patterned 350,000-character value and verifies ordered results across 12 large rows. It compares uninterrupted delivery with a one-second pause. Authorized fixtures check repeated inconsistent, future and duplicate publications and recovery after an oversized request and a foreign session identity. The consumer-loss case detaches the renderer's local mapping during an active PostgreSQL query and checks the unknown outcome and process cleanup. A separate test terminates the isolated renderer while PostgreSQL is active. Development does not automate Windows credential entry.
+
+| Release sample | First batch ms | Terminal ms | 12 large rows ms | Paused 12 rows ms | Four active queries ms | Cancel ms | Aggregate private bytes during pause |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warm-up | 100 | 146 | 495 | 1728 | 1407 | 159 | 251596800 |
+| 1 | 89 | 122 | 480 | 1619 | 1433 | 54 | 253554688 |
+| 2 | 98 | 140 | 483 | 1720 | 1396 | 151 | 254996480 |
+| 3 | 99 | 143 | 485 | 1725 | 1412 | 52 | 252895232 |
+
+Throughput for the uninterrupted window was 8.66–8.75 MB/s of source field bytes, calculated from 4.2 MB divided by renderer-observed time to Terminal. The pause includes a deliberate one-second wait plus consumer scheduling. The four-query case confirmed four active React controls before all four independent Terminal reports. Each independent sample tried 101 sequence publications during the bounded pressure window. Aggregate private bytes during pressure were 211,030,016–211,656,704 for the measured samples. Retained WebView2 memory remained above baseline while the UI was open. All four release runs exited 23 and the PostgreSQL client backend count was zero after shutdown.
+
+The final navigation-ID build repeated the four release runs. All exited 23 with zero fixture backends. Measured first-batch times were 101, 97 and 78 ms, and Terminal times were 145, 142 and 134 ms. Measured 12-row deliveries took 491, 486 and 493 ms, or 8.52–8.64 MB/s of original field bytes. The paused runs took 1,745, 1,622 and 1,607 ms. Four active queries reached Terminal in 1,485, 1,397 and 1,424 ms. Aggregate private bytes during pause were 255,655,936, 249,384,960 and 252,026,880. All cancellation observations, including 192 ms in the first measured run, appear in the report.
+
+The production suite checks remote backend disappearance separately after each local case. Orderly shutdown uses a five-second server observation window. The isolated abrupt-loss case uses 40 seconds after the local test, covering its 35-second query plus observation margin. A surviving backend at five seconds is recorded in the abrupt case. Eventual disappearance passes the remote check and leaves the SQL outcome unknown. A failed local process check is still a test failure.
+
+Run `-Desktop -ParentLoss` to isolate abrupt desktop loss, or add `-DisconnectChecks` to enable a one-second check on the newly created fixture only. The complete eight-case protected suite passed with the optional server setting and confirmed zero fixture backends. The same setting was not applied to the application or to existing servers. Orderly production shutdowns separately missed the browser process-collection event within five seconds while the engine confirmed cleanup. Another hard-stop observation missed the original browser process-handle deadline. These are separate from PostgreSQL's remote backend lifetime.
+
+In the earlier isolated baseline, the original browser process was still alive at its five-second handle deadline. The server reported one client backend after the release window with `client_connection_check_interval=0`. The next observation with zero backends came 30,298 ms after the process test returned. That fixture exited 1. Current orderly teardown releases the Wry window and observes both mandatory signals within the unchanged five-second budget. The hard-kill fixture uses an independent ten-second absolute handle observation budget. It then launches the real authorized renderer again on the same fixed profile.
+
+Run `.\experiments\postgres-validation.ps1 -Desktop -Interactive` from the repository root for the real Credential UI cases. The first case prints the disposable endpoint and the command that reads its random password locally in a separate terminal. Enter those values only into the native prompt. The second case requires Cancel. The third supplies an invalid connection name. The fixture loads its disposable CA into the native grant constructor and leaves Windows trust settings untouched. Positive authorization must yield real verified-TLS PostgreSQL results from the mapped React renderer. The latter two cases require the protected page to display the disabled state.
+
+After an interactive authentication failure, run `-Desktop -DialogProbe` in isolation. It models the documented Windows target-qualified username format, then exercises the native grant, mapped React and isolated engine with disposable credentials. The probe checks `pg_stat_ssl` for the assigned connection and repeats with the fixture CA omitted to confirm rejection. In the interactive case diagnostics report whether the fixed Windows target prefix was removed and whether each input matches the fixture in memory. They emit neither input. The positive case reports a fixed outcome category such as `dialog-authentication`, `dialog-tls` or `dialog-verified-tls`. Cancel and malformed profile input remain fail-closed.
+
+The operator approved `postgres_17_native_dialog_allow` with `dialog-verified-tls`, zero remaining PostgreSQL backends and WebView2 shutdown confirmed in 359 ms. Run the two remaining cases separately to preserve that evidence.
+
+```powershell
+.\experiments\postgres-validation.ps1 -Desktop -Interactive -InteractiveCase Cancel
+.\experiments\postgres-validation.ps1 -Desktop -Interactive -InteractiveCase Invalid
+```
+
+Each command runs one exact test. Both cases require the protected React window to show that database access is disabled. The operator approved Cancel with no authorization, zero backends and WebView2 confirmation in 363 ms. The operator approved Invalid with database access disabled, zero backends and WebView2 confirmation in 607 ms. Together with Allow at 359 ms, these are the operator's manual release evidence.
+
+The default production candidate passed all eight protected desktop cases after the buffer cleanup follow-up. The initial explicit-exit run reached the existing five-second deadline with both browser signals absent and returned exit 1. Self-review found that the separate 33-credit probe kept its script buffers and timer after its exchange. It now releases both script buffers at completion. The host closes its mappings explicitly. The same explicit-exit case returned 23 with confirmed cleanup in 338 ms on the candidate. Production active-buffer shutdown and process-loss cases remain in the suite. After abrupt desktop loss the original browser signaled in 244 ms and the remote fixture backend cleared in 34,899 ms. The next case reopened the profile and executed verified-TLS queries from React.
+
+The release validation also passed 133 workspace tests, three ephemeral TLS cases, eight PostgreSQL core cases, one integrated engine case, three development WebView2 cases and both dialog probes. The probe with the fixture CA reported verified TLS and the probe without it reported the TLS failure expected by the test. The Windows production build produced both executables. The existing Docker container list and states matched across validation.
+
+### Sprint 03 independent approval
+
+The final independent review was favorable and reported no new technical findings that blocked Sprint 03 within the documented security model. The protected renderer integration, native consent, and approved validation and measurements form the publication record. The [findings matrix](architecture.md#sprint-03-findings-matrix), later findings, adverse observations and residual limitations remain in force as documented. Definitive closure requires passing CI for the publication commit on `main`.
+
+### Historical deny-path candidate
+
+The integrated default-server run passed all eight production WebView2 cases. In the explicit-exit and window-close cases controller Close returned at 16 ms, the window was destroyed at 19–20 ms, and the environment reference was released by 402 ms. In the granted renderer case the kernel handle signaled at 579 ms and the collection event arrived at 804 ms. Both orderings were observed across the suite. After abrupt desktop loss the engine and browser handles signaled at 13 and 254 ms. The server still had a client backend after five seconds and reached zero at 35,192 ms after the local test. The same profile then reopened and completed a new authorized React run. No client replay occurred.
+
+**Historical deny-path candidate validation.** The locked Windows workspace build, 129 standard tests, Rustfmt, Clippy with warnings denied, npm ci, frontend typecheck, lint and build, and Tauri release build with `--no-bundle -- --locked` passed. Three ephemeral TLS tests passed with OpenSSL 3.5.9. The integrated engine fixture, eight core PostgreSQL 17.12 fixtures, six desktop lifecycle tests across development and embedded assets, and the production synthetic ACL probe passed. Graceful desktop exit with active work returned 0 for window close and 23 for the requested explicit exit. Forced engine loss returned 1. The native and desktop fixtures checked zero remaining client backends. All disposable containers were removed and the inventory of six existing containers matched by ID, name and state. The independent review and CI of the earlier native checkpoint remain separate from this local candidate evidence.
+
+That candidate was ready for independent review of the native boundary, A24 and the deny path. At that checkpoint, closure still required trusted renderer document binding, pre-allocation admission evidence and measurements using real renderer delivery and reassembly. The [findings matrix](architecture.md#sprint-03-findings-matrix) records the final dispositions. The sample sizes do not justify changing the provisional resource limits.
+
+### Specialized WebView2 transport fixture (Sprint 03 follow-up)
+
+This historical experiment predates the authorized production renderer and its performance validation.
+
+Run `experiments/webview2-shared-buffer.ps1` for the embedded-assets configuration and add `-Development` for the development configuration. Each mode launches two hidden standalone fixture processes with fresh temporary WebView2 profiles. Both use the same inline synthetic document. Neither uses the real frontend or the engine. The runner links the locked COM artifacts without adding dependencies. Add `-Check` for standalone Clippy with warnings denied. Profiles use the fixture's private target-directory path and are removed after exit.
+
+On WebView2 159.0.4402.55, all four runs removed the stock IPC and asset resource filters from the inert controller before synthetic navigation. They received an exact 262,144-byte payload by bounded copy, rejected a 262,145-byte declared length, and discarded a pending synthetic response after changing the native navigation ID during same-URL replacement.
+
+| Mode | IsWebMessageEnabled | Native WebMessage callbacks | Shared buffer received | Host private commit before / after copy, bytes |
+| --- | --- | ---: | --- | ---: |
+| Embedded | false | 0 | Yes | 4,153,344 / 4,419,584 |
+| Embedded | true | 1 | Yes | 4,157,440 / 4,423,680 |
+| Development | false | 0 | Yes | 4,169,728 / 4,440,064 |
+| Development | true | 1 | Yes | 4,132,864 / 4,399,104 |
+
+The JavaScript notification call returned in every case. Native callback counts, rather than return values from the wrapper, establish whether a message reached the host. After native Close the host stream failed, the renderer still read a byte, and cooperative release detached its ArrayBuffer. That result rules out treating native Close as revocation of the remote mapping. The desktop private-commit snapshots rose by 260–264 KiB at the first owned copy, with 640–672 KiB of observed working-set growth. These are single fixture snapshots. They do not attribute bytes to a particular allocator, bound memory in WebView2 children, or measure the effect of an uncooperative renderer retaining views. The fixture uses one mapping per controller and a scheduled observation rather than a latency measurement.
+
+The standalone runner has no embedded executable icon resource. Wry emitted an icon diagnostic in these successful runs. The actual Windows desktop release build passed with its configured assets. The locked Rust build, 129 standard tests, workspace and fixture formatting, Clippy with warnings denied for both app configurations and fixture modes, typecheck, lint, frontend build and whitespace checks passed. Three ephemeral TLS tests and the production synthetic ACL probe passed. PostgreSQL 17.12 fixtures with verified TLS passed eight core checks, the native engine regression, and six real desktop lifecycle cases across development and embedded assets. The desktop cases retained exit codes 0, 23 and 1. Disposable fixtures were removed and all six pre-existing container IDs, names and states were preserved.
+
+The independent approval of the native 3.5 measurements and A24 is carried forward. No dependency or lockfile was changed for the specialized transport fixture. Full renderer throughput, cancellation, pressure and release measurements require proof of a safe production transport before sensitive operations can be granted.
+
+### Mapped React assets in the production controller
+
+Build the frontend and run `experiments/postgres-validation.ps1 -Desktop`. The test uses the production controller setup with the compiled React assets embedded in the test executable, extracted through the same native path as the Windows release executable. It checks the React heading on `https://oxidex.invalid`, waits for the page's CSP violations for an IPC fetch, an external-frame navigation and a Worker, and samples for an inline `srcdoc` marker. The production cases reported `mapped-policy-no-srcdoc`. The explicit exit case also checks that the same document survived a reload attempt while PostgreSQL showed active work. Development still exercises real reload and the native generation rotation with database commands denied.
+
+The six lifecycle cases passed against disposable PostgreSQL 17.12 with verified TLS. In production and development, exit status was 23 for explicit exit, 0 for window close and 1 for engine loss. The fixtures found zero remaining client backends, and the inventory of six pre-existing Docker containers was preserved. The workspace ran 129 standard tests. The locked Rust workspace build, Windows release build, Rustfmt, both Clippy configurations, frontend typecheck, lint, build and whitespace checks passed. The approved engine, core and ephemeral TLS results remain applicable to their unchanged code paths.
+
+The workspace now declares direct edges to the existing `webview2-com` 0.39.1 and `windows` 0.62.2 packages for the native controller setup. The lockfile diff changes only those two direct edges. The local RustSec database scan exited 0 with no reported vulnerabilities. Frontend dependencies and the PostgreSQL core were untouched.
+
+The tests cover asset delivery and the denied database path. No renderer result throughput, cancellation latency, fragment backlog or release measurements are reported for this revision. They require the real production reusable pool and the lifetime proof described in [the architecture](architecture.md#mapped-production-react-assets).
+
+### Exclusive browser shutdown and reusable credit fixture
+
+The mapped production window now supplies a native exclusive environment to Wry. The STA is explicitly initialized before the asynchronous environment request. A fixed private profile and an OS file reservation prevent a second Oxidex process from entering production controller setup using that profile. The runtime's exclusivity option also restricts browser sharing with other hosts. An exclusive option alone did not provide a bounded competing-instance startup in an initial run, so the application reservation occurs before the WebView2 call.
+
+The production `-Desktop` fixture verified four cases with activity observed on disposable PostgreSQL 17.12 over verified TLS. Explicit exit returned 23. Main-window close returned 0. Forced engine loss and forced browser loss each returned 1. A second Oxidex process attempting the same profile was refused while the first window remained active, and later fixture processes reopened the fixed profile after shutdown. The normal exit statuses depend on the matching `BrowserProcessExited` event and a signaled Windows process handle. The test closed the controller without waiting on the COM/STA. The fixture had zero client backends at teardown, and all six existing containers were preserved.
+
+In the same mapped React window, the fixture published two mappings once: a 256 KiB request area plus its eight-byte header, and an eight-byte read-only credit area. It exercised 33 cooperative credits including an exact-size synthetic record, a declared oversize, a future sequence and repeated observations of a consumed sequence. The host copied valid-length words into private storage and used the existing structural probe validation. The driver and the engine never received these records. The test then closed the controller with the script retaining its mapped buffers, and normal exit required browser termination confirmation. This is operational evidence for the cooperative exchange and cleanup, rather than proof of arbitrary concurrent mutation safety or full result-side backpressure.
+
+The production database grant was still gated at this checkpoint. These tests measured the asset and controller policies. The later authorized-renderer records cover SQL execution, result retention and end-to-end performance. No dependency version or lockfile changed in this follow-up.
 
 ## Verification record
 

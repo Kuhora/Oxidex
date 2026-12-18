@@ -58,37 +58,37 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 
 ## Sprint 03 work items
 
-The developer approved 3.1 and 3.2. Both Windows jobs passed for `55d6fa7` in [CI run 50139067168](https://github.com/Kuhora/Oxidex/actions/runs/50139067168). Task 3.3 adds contracts and bounded application admission. [A21 remains open at the transport boundary](architecture.md#ipc-contracts-and-input-security-33). Sensitive commands remain blocked. Tasks 3.4 and 3.5 are planned.
+At the 3.1 and 3.2 checkpoint, the developer approved the desktop foundation and both Windows jobs passed for `55d6fa7` in [CI run 50139067168](https://github.com/Kuhora/Oxidex/actions/runs/50139067168). The historical 3.3 gate kept sensitive commands disabled while 3.4 and 3.5 were pending. The [Sprint 03 closeout record](development.md#sprint-03-independent-approval) records the final independent approval.
 
 | Item | Scope | Completion criteria |
 | --- | --- | --- |
 | 3.1 | Desktop foundation and environment | Build the Windows shell with locked frontend and Rust dependencies. Run frontend type, lint and production build checks in CI. |
 | 3.2 | Application state and lifecycle | Keep one application-owned session registry and exercise coordinated shutdown without a PostgreSQL connection. Preserve the provisional connection limits. |
 | 3.3 | IPC contracts and input security | Satisfy A21 before accepting webview input. Verify permission checks, session ownership and sanitized errors at the Rust boundary. |
-| 3.3B | Isolated database engine architecture | Developer approved the [Windows foundation and the A31 and A32 corrections](development.md#isolated-engine-verification-33b). One supervised engine owns the registry. Inherited pipes enforce a handshake, bounded frames and synthetic validation only. Sensitive commands remain blocked. |
+| 3.3B | Isolated database engine architecture | Developer approved the [Windows foundation and the A31 and A32 corrections](development.md#isolated-engine-verification-33b). At this checkpoint, inherited pipes carried synthetic validation only and sensitive commands stayed disabled. |
 | 3.4 | Session and query integration | Keep the engine Tokio runtime continuously active and provide a bounded control path for cancellation during running queries. Verify explicit session opening, execution, cancellation, streaming and cleanup through the desktop adapter. |
-| 3.4A | Async engine control and synthetic ownership | [Protocol v2](architecture.md#synthetic-session-and-query-lifecycle-34a) adds correlated native controls, bounded concurrent synthetic operations, and document generation revocation. Production PostgreSQL commands remain gated. |
+| 3.4A | Async engine control and synthetic ownership | [Protocol v2](architecture.md#synthetic-session-and-query-lifecycle-34a) added correlated native controls, bounded concurrent synthetic operations, and document generation revocation. Production PostgreSQL commands were still gated at this checkpoint. |
 | 3.4B.1 | Native PostgreSQL session lifecycle | [Protocol v3](architecture.md#native-postgresql-sessions-34b1) integrates Open, State and Close with the engine's existing manager. Native session ownership and limits use the disposable PostgreSQL 17 TLS fixture. |
 | 3.4B.2 | Native PostgreSQL execution | [Protocol v4](architecture.md#native-postgresql-execution-34b2) adds bounded polling for Statement and Script, preserves core execution evidence, and addresses A35 and A36. Full streaming remains reserved for 3.4B.3. |
 | 3.4B.3 | Native streaming and cancellation | [Protocol v5](architecture.md#native-streaming-and-cancellation-34b3) adds fragment credits, separate terminal observation, and prioritized native cancellation and teardown. |
 | 3.4B.4 | Integrated native PostgreSQL audit | Independent review approved A23, A29 and A35–A39 within the native scope. A33 was approved subject to the documented transport limitations. See the [audit](architecture.md#native-postgresql-integration-audit-34b4) and [verification record](development.md#integrated-native-postgresql-audit-34b4). |
-| 3.4C | Renderer integration | Pending. Establish trusted grants and document revocation at the WebView2 boundary (A34), verify transport admission (A21) and exercise coordinated exit with explicit status codes (A24). |
-| 3.5 | End-to-end backpressure, performance and audit | Exercise large fields, concurrency, slow consumers and IPC retention together. Measure Rust and desktop working sets and audit both dependency trees. |
+| 3.4C | Renderer integration | Alternative A is active in the independently approved implementation. The operator approved Allow, Cancel and Invalid in Windows Credential UI. Database operations require a one-run native grant. Ordered process confirmation and restart checks remain separate from remote PostgreSQL recovery. |
+| 3.5 | End-to-end backpressure, performance and audit | Preserve the [approved native measurements](development.md#sprint-03-release-performance-and-dependency-audit-35) and record the independent renderer runs, throughput, backpressure, concurrent queries and process memory. Browser and OS allocations remain outside the application mailbox budget. |
 
-### Findings carried forward
+### Findings history and retained limitations
 
-- **A21** remains open. Independent review of the contracts, preflight and Rust and TypeScript types was favorable. The [20 Windows cases](development.md#a21-windows-transport-experiment) confirmed A27 and A28. The developer selected option B and provisionally accepted the residual desktop and WebView2 availability risk for continued development. [Review conditions](architecture.md#a21-disposition) apply before any sensitive webview grant or release.
-- **A23 and A24** belong to 3.4. Exercise shutdown with active work and coordinate explicit exit codes through the same shutdown path.
-- **A25** reserves the full Rust and npm dependency audit for 3.5.
+- **A21** uses alternative A in the approved production path. Earlier [Windows cases](development.md#a21-windows-transport-experiment) established the legacy route's A27 and A28 behavior. The protected mapped route and interactive native grant have separate verification evidence.
+- **A23 and A24** were exercised in 3.4 with active work and explicit exit codes through the same shutdown path.
+- **A25** was audited in 3.5 for both Rust and npm.
 - **A26** requires revisiting Tailwind source discovery when a component moves outside `main.tsx`.
-- **A27** remains blocking in the desktop host. The [native probe](development.md#a21-native-webview2-probe) limited Rust reads to 262,145 bytes, but host commit had already grown by 128.34 MiB at callback entry for a 16 MiB POST. [3.3B](architecture.md#isolated-database-engine-33b) isolates engine memory and rejects excessive lengths before body allocation. UI and system pressure remain possible.
-- **A28** records JSON materialization before the handler on fetch and WebMessage. The isolated path avoided both parsers for the tested requests, including after reload. Production transport protection remains unverified.
-- **A29** reserves live document identity, session ownership and revocation for 3.4.
-- **A30** reserves IPC result expansion and retention under backpressure for 3.5.
+- **A27** blocked the legacy route. The [native probe](development.md#a21-native-webview2-probe) limited Rust reads to 262,145 bytes, but host commit had already grown by 128.34 MiB at callback entry for a 16 MiB POST. The final mapped route bounds its own mailbox allocations. UI and system pressure remain possible.
+- **A28** records JSON materialization before the handler on legacy fetch and WebMessage paths. The final protected production path avoids both routes in the tested configuration.
+- **A29** was exercised in 3.4 for live document identity, session ownership and revocation.
+- **A30** was measured in 3.5 for IPC result expansion and retention under backpressure, within the recorded workloads.
 - **A31** closes admission at shutdown start, including while a request still owns the link.
 - **A32** bounds failed termination paths and checks the transport worker has exited before confirming cleanup.
 - **A33** checks priority control while a native read is blocked. The local fixture checks bounded failure. The 3.5 working-set and backpressure audit covers sustained load.
-- **A34** tracks the renderer handoff during navigation. Establish trusted document evidence at the adapter and discard stale replies between native invalidation and engine acknowledgement before granting any renderer operation.
+- **A34** was verified on the protected renderer handoff using native document evidence, engine acknowledgement and revocation checks.
 - **A35** closes engine admission on a detected fatal pipe error and rejects queued requests that have not crossed the admission gate.
 - **A36** requires explicit cleanup evidence from revoked native sessions. Core registry state alone cannot confirm a successful close.
 - **A37** keeps global shutdown mandatory within the engine cleanup budget and reports missing confirmation.

@@ -331,6 +331,8 @@ References: [Tauri commands](https://v2.tauri.app/develop/calling-rust/), [Tauri
 
 ## IPC contracts and input security (3.3)
 
+This section records the historical 3.3 design and its transport gate. The final production path and finding statuses are recorded under [the mapped renderer mailbox](#native-granted-database-mailbox-on-the-mapped-route) and [the Sprint 03 findings matrix](#sprint-03-findings-matrix).
+
 **Decision.** A21 remains open at the transport boundary. The application has a bounded validator for raw bytes, an application ACL manifest, zero production IPC grants and zero registered database handlers. The webview sends no application requests. Production keeps `connect-src 'none'`. The validator holds no session manager reference and returns only success or a fixed error code. Even a valid request ends at validation.
 
 ### Local desktop threat model
@@ -371,7 +373,7 @@ The Windows path was traced through the versions in the workspace lockfile. Line
 
 Removing filters does not unregister Wry. Its earlier listener still obtains the URI for resource events. Wry calls `prepare_request` only for matching scheme prefixes (lines 1085–1115 and `custom_protocol_workaround.rs:17–23`). The test uses a disjoint HTTPS origin for both the page and POSTs. This avoids dependence on which listener runs first. A second listener on the original IPC URL cannot undo an earlier read. The probe holds the gate through reload and refuses late bodies during simulated shutdown. It cannot establish safe first navigation of an ordinary app page, bound URI copies, or guarantee exclusive interception across future filters, frames and workers.
 
-**Selected direction — B.** The stock investigation ended at the pre-callback limit. [3.3B](#isolated-database-engine-33b) implements process separation for synthetic operations only. The alternatives below record the original trade-offs.
+**3.3B decision.** The stock investigation ended at the pre-callback limit. [3.3B](#isolated-database-engine-33b) implements process separation for synthetic operations only. The alternatives below record the original trade-offs. The current WebView2 decision is [specialized transport A](#specialized-transport-decision-and-remaining-gates).
 
 | Option | Security and remaining risk | Performance | Complexity and maintenance |
 | --- | --- | --- | --- |
@@ -424,7 +426,7 @@ A single Tauri shutdown task runs the blocking exchange off the UI thread. A 250
 | Transport | One bounded CHECK copy on the sender, one bounded body on the receiver, fixed control messages and additional OS pipe storage. No transfer of webview JSON trees. |
 | Engine | Separate address space, job ceiling and header-first rejection. [Tests](development.md#isolated-engine-verification-33b) cover excessive declarations and process loss. No result stream or production credential flow exists. |
 
-**A21 remains open.** The engine boundary limits synthetic input costs. UI availability, system-wide memory pressure and transaction outcomes on host loss remain subject to the provisional disposition above.
+**Historical 3.3B gate for A21.** The engine boundary limited synthetic input costs. UI availability, system-wide memory pressure and transaction outcomes on host loss remained subject to the provisional disposition above. See the final findings matrix for the production route.
 
 ## Synthetic session and query lifecycle (3.4A)
 
@@ -482,6 +484,137 @@ Revocation and shutdown request cancellation while retaining the execution strea
 - **A38 and A39.** The four-query limit covers retained streams, staged fragments and closing tasks that still hold a query charge. Cancel keeps the charge. A reusable query releases it after its ordered output is drained or explicitly abandoned and the terminal report is collected. A retired query moves to session cleanup and keeps the charge through the pending close. Close or document revocation transfers the charge to cleanup, including across document generations. A paused consumer may see incomplete output after the stall deadline and retains its slot until report collection with drain or abandonment, or until session cleanup. The producer releases the exclusive core guard before publishing completion. Early observation leaves ordered delivery intact, and the cached terminal remains readable after the single ordered Terminal event.
 
 Protocol v5 remains a private native link. For 3.4C, A34 requires trusted document identity and grants at the WebView2 adapter, invalidation on navigation, rechecking ownership at dispatch and dropping stale replies between native invalidation and engine acknowledgement. A21 still requires evidence for admission and backpressure at the actual renderer boundary. A24 still requires verification of explicit exit codes through the coordinated shutdown path. The fixture measurements describe individual cases. Sprint 3.5 owns the definitive aggregate working-set and backpressure measurements and the Rust and npm dependency audits.
+
+## WebView2 integration gate (3.4C)
+
+This section records the historical deny-only checkpoint and the release gates in effect at that point. The approved production interface is described under [the mapped renderer mailbox](#native-granted-database-mailbox-on-the-mapped-route).
+
+The [3.4B checkpoint](https://github.com/Kuhora/Oxidex/commit/a84290d10c13b3b53e8bb09b280d44364f036bd4) passed both Windows jobs in [CI run 50232833822](https://github.com/Kuhora/Oxidex/actions/runs/50232833822) before this increment began.
+
+**A34 remains open.** The top-level navigation callback checks the configured app origin and advances a native epoch before an allowed navigation, including a same-URL reload. The engine acknowledges the epoch and revokes older native sessions. Tauri's IPC envelope uses the request origin and webview handle. The engine epoch and the currently displayed URL do not identify the document that sent a queued same-origin request. WebView2 exposes a navigation ID on navigation callbacks. That ID is absent from the Tauri IPC envelope. The window labels, origin and current epoch therefore cannot authorize an IPC request across reload. See the [WebView2 navigation contract](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/navigation-events) and [Tauri 2.13.1 IPC parser](https://docs.rs/crate/tauri/2.13.1/source/src/ipc/protocol.rs).
+
+**A21 remains open.** The current build keeps the database deny permission, empty window capability and existing CSP. The prior acceptance covers the isolated development architecture with empty webview grants. The native A21 experiment observed host memory growth before the application acquired a permit or read the body. A stock invoke bridge with a capped Rust validator would retain that exposure. No database requests or responses cross the renderer boundary, including during the interval before a document rotation is acknowledged. The native Postgres operations remain available on the authenticated supervisor link. A renderer adapter needs request-bound document evidence and a successful gate review before session or result data can cross this boundary.
+
+**A24.** Main window close, explicit application exit, implicit exit and engine loss enter the same shutdown coordinator. One caller closes admission synchronously, then the blocking task obtains the existing supervisor result. The runtime accepts a final exit code only after the coordinator records it. A confirmed ordinary close returns 0, a confirmed explicit exit preserves its requested status, and an unconfirmed shutdown returns 1. The app provides no restart path. Tauri reserves a special restart code whose exit cannot be vetoed through `prevent_exit`. A31 and A32 continue to govern admission, timeout and process or worker confirmation.
+
+### Sprint 03 renderer admission decision
+
+The native engine and its authenticated, length-checked link remain the database boundary. The application keeps the deny permission, empty WebView2 capability and existing CSP. A21 and A34 block renderer database operations. The native release audit exercises the app process and WebView2 alongside the real engine with a native consumer.
+
+| Option | What it would establish | Remaining work and decision |
+| --- | --- | --- |
+| Stock invoke with origin checks and a page token | Tauri's origin authorization and a bearer value. | Reload preserves origin. The command envelope does not carry a trusted navigation generation. A token supplied by the page is insufficient by itself. Fetch and WebMessage can allocate before admission. Keep disabled. |
+| Dedicated controller per generation and a native resource handler | The controller that owns each handler can provide native generation evidence. Invalidate on navigation, check the generation at admission and before reply, and dispose of request and response state tied to the former controller. | The pinned construction path installs handlers before custom setup. A dedicated controller still needs a safe bootstrap, exclusive ingress, coverage of frames and workers, and a bound before the host allocates a large POST. The measured pre-callback amplification blocks the resource-handler approach by itself. |
+| Fixed-size native shared buffers and native-controlled credits | A candidate path for bounded copying after buffer creation. Bind buffer lifetime and the reply target to a trusted controller and generation. | A writable buffer is mutable across the trust boundary. Copy each bounded record before validation, gate submission, and prove that fallback transports and notifications cannot bypass admission. This needs a separate prototype and review of host and renderer availability before grants. |
+| Native controls with no database ingress from WebView2 | Keeps database requests on the approved native boundary. | Provides a different MVP interaction model. A materially different UI would need a product decision. The current validation window continues to show the blocked state. |
+
+Windows navigation ID correlates native navigation events. Tauri's fetch parser supplies the requesting origin. Neither API binds that ID to the delivered invoke payload. The dedicated-controller and shared-buffer proposals are design candidates. No renderer credential flow, result credit, fragment reassembly or stale-reply policy for sensitive IPC is certified. See [WebView2 navigation events](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/navigation-events), [Tauri's locked IPC parser](https://docs.rs/crate/tauri/2.13.1/source/src/ipc/protocol.rs), and [WebView2 shared buffers](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_17).
+
+### Sprint 03 findings matrix
+
+These statuses apply to the independently approved Sprint 03 implementation. A native correction only covers the native boundary.
+
+| Finding | Status | Evidence or remaining condition |
+| --- | --- | --- |
+| A01 | Corrected | Runtime loss and teardown preserve the capacity charge until slot release. |
+| A02 | Pending | Original finding text is unavailable. The 2.5C review did not infer closure. |
+| A03 | Pending | Original finding text is unavailable. Bound parameters were verified independently. |
+| A04 | Pending | Original finding text is unavailable. Diagnostic filtering was verified independently. |
+| A05 | Corrected | Execution option constructors enforce row, batch and byte bounds. |
+| A06 | Corrected | Ordered result events and a separate terminal slot preserve boundaries. |
+| A07 | Corrected | Cancellation requires the active session and query identity and preserves the first origin. |
+| A08 | Corrected | Submission, cancellation delivery and outcome remain separate. Unknown operations are never replayed. |
+| A09 | Mitigated | Preserve bytes and retire after an observed encoding change. Per-field provenance remains uncertain after unreported changes. |
+| A10 | Mitigated | Driver header admission bounds a frame before reserving its body. Other buffers still contribute to aggregate memory. |
+| A11 | Corrected | Core holds one bounded queue and a separate terminal slot. Abandonment and shutdown wake producers. |
+| A12 | Corrected | A zero-column description is distinguished from NoData. |
+| A13 | Corrected | Runtime loss preserves available execution evidence and marks incomplete delivery. Hard process loss can prevent publication. |
+| A14 | Mitigated | The driver exposes and preserves accessible raw text and array bytes. Rejected metadata may remain inaccessible. |
+| A15 | Corrected | Outcome, delivery completeness and session disposition are separately encoded. |
+| A16 | Corrected | Startup and final Sync use authoritative ReadyForQuery state. Remaining uncertainty is explicit. |
+| A17 | Corrected | Origin is frozen under the registry lock at release. |
+| A18 | Corrected | Option and admission checks cover overflow in deadline extensions. |
+| A19 | Corrected | Unsupported COPY retires the connection and keeps the charge through teardown. |
+| A20 | Corrected | SQL and Bind budgets apply before the driver copies the constructed request. |
+| A21 | Mitigated | The default executable uses the protected mapped route and a fixed mailbox gated by native consent, successful navigation and engine acknowledgement. Authorized pressure tests exercise length, integrity, sequence and ownership rejection. The remaining browser allocation behavior is covered by A27. |
+| A22 | Corrected | Independent release samples retain first-batch and Terminal distributions. See the measurement record for timing variation. |
+| A23 | Corrected | Real server activity precedes coordinated shutdown in the native and desktop fixtures. |
+| A24 | Corrected | Desktop tests exercise explicit, normal and unconfirmed exit codes. The app exposes no restart path. |
+| A25 | Mitigated | Both Rust lockfiles and the npm graph were scanned. The driver adaptation was traced to its upstream archive. Distribution notices and future advisories remain maintenance work. |
+| A26 | Accepted provisionally | Tailwind scans the single UI source file explicitly. Revisit the source list when adding a component elsewhere. |
+| A27 | Mitigated | Fixed mappings and private records bound the application's inbound storage. Release pressure and pause measurements cover the tested windows. The browser and operating system retain independent allocation budgets. |
+| A28 | Mitigated | The mapped route disables WebMessage and removes both stock filters. Authorized publication, oversize and foreign-session tests complement CSP probes for connect, frame and worker paths. |
+| A29 | Corrected | Native requests and query IDs are checked against the current document and exact session. Renderer identity is covered by A34. |
+| A30 | Mitigated | Approved native and renderer measurements include fragment integrity, bounded staging, concurrency and backpressure. They establish behavior in the measured workloads and leave longer-run browser allocation behavior outside the mailbox budget. |
+| A31 | Corrected | Shutdown closes admission synchronously and checks again at the locked link. |
+| A32 | Corrected | Forced exit and worker join checks are bounded and failures remain explicit. |
+| A33 | Mitigated | Priority controls wait behind an in-flight native read. Timeout closes admission. Mid-frame preemption and a latency guarantee remain outside the contract. |
+| A34 | Corrected | Native consent, matched top-level navigation and engine acknowledgement precede credit publication. A matching prior browser identity blocks restart admission. Reload and teardown revoke or deny accordingly. The operator verified allow, cancel and invalid input through the actual Windows dialog. |
+| A35 | Corrected | Fatal pipe failure discards queued work before the final admission check. |
+| A36 | Corrected | Independent close completion preserves evidence after revocation. |
+| A37 | Corrected | Global shutdown is attempted within a shared cleanup budget even after individual failure. |
+| A38 | Corrected | Four native query slots include pending cleanup and recover after confirmed disposition. |
+| A39 | Corrected | Multithreaded tests observe reuse only after the exclusive guard has been released. |
+
+Sprint 03 can be reviewed with native operations and the renderer deny path in scope. Sprint closure and release of sensitive commands require a reviewed solution for A21, A27, A28 and A34. Final sizing also requires measurements of actual renderer delivery, reassembly and retention.
+
+### Specialized transport decision and remaining gates
+
+The following experimental record predates the mapped production controller and the final independent review. Its blockers describe the experimental checkpoint. The final dispositions appear in the findings matrix above.
+
+The developer selected **alternative A** for the WebView2 boundary and accepted no additional residual risk. The independent review approved the native scope, A24 and the native 3.5 evidence. The existing process boundary and authenticated engine pipe remain in place.
+
+The shared-buffer fixture tests a notification-free receive path on an isolated controller. The host creates one 262,148-byte mapping, with four bytes for length and a 256 KiB payload. One host-scheduled read copies that fixed extent into private memory. The host validates the declared length and runs structural preflight on the copy. A valid record reaches only the synthetic probe validator. The fixture also checks a declaration of 262,145 payload bytes. That declaration is rejected without a larger allocation. The script deliberately uses a writable buffer. The host treats the snapshot as renderer input. An IStream read is a bounded copy and provides no transactional or atomic snapshot guarantee. Production authorization and content checks must apply to the exact private bytes that will be dispatched.
+
+WebView2 159.0.4402.55 delivered the fixed mapping with `IsWebMessageEnabled=false`. The JavaScript call to `postMessage` returned, while the native WebMessage callback count stayed at zero. The positive control with messages enabled observed one callback. The fixed clock-driven read therefore needs no incoming message. The native `Close` invalidated the host view while the page could still read the bytes. Renderer-side `releaseBuffer` detached its view in the cooperative case. The host cannot use `Close`, or a claim about release made by the renderer, as proof of Windows mapping reclamation. See [shared-buffer posting](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_17), [mapping lifetime](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2sharedbuffer), and [WebMessage settings](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2settings).
+
+The fixture binds a credit and a pending synthetic result to the controller's native navigation ID. A same-URL replacement changes the ID at navigation start, and the old result is discarded. This verifies the native comparison in the fixture. `PostSharedBufferToScript` targets the main frame and accepts no navigation ID. The fixture allocates only one credit and never reposts its mapping. A deployable adapter needs a publication path bound to a particular document, such as a dedicated controller that cannot navigate after receiving sensitive buffers, plus evidence that controller and browser teardown release the resources before replacement credits are issued. The fixture does not certify hostile retention, saturation across replacement controllers or delivery of already queued posts during navigation. A34 remains blocking.
+
+**A21, A27 and A28 stay blocking.** The fixture removes the two known Wry resource filters before loading its synthetic page with no network connection path. It proves a bounded application copy on the shared-buffer path. The desktop binary still uses the ordinary Tauri asset path. Its callbacks are installed during construction and Wry can buffer a body before application code sees the request. Removing fixture filters does not demonstrate a deployable replacement asset path. The previous native resource-handler probe also measured 128.34 MiB of host commit growth before it read a 16 MiB POST. An additional callback, a header check after that callback starts or a fixed-size shared buffer does not bound that earlier native cost. The next candidate needs a verified bootstrap without the stock inbound routes, including asset requests, frames and workers. Browser and OS allocations outside the mapping must be measured independently. See [Wry's locked WebView2 implementation](https://docs.rs/crate/wry/0.58.2/source/src/webview2/mod.rs).
+
+The remaining options within A are a dedicated WebView2 controller with an asset path that cannot deliver bodies through Wry, or a small upstream controller/protocol hook that allows both protections to be installed before untrusted content loads. Either approach must show a bounded mapping pool independent of renderer cooperation and demonstrate stale-reply suppression before grants. A larger fork or a change to the risk disposition needs a separate architectural decision. Sensitive commands stay blocked, so renderer streams, result reassembly and flow-inclusive performance measurements remain pending.
+
+### Mapped production React assets
+
+The production window starts at an inert `about:blank`. The native host extracts only the embedded index and compiled JavaScript and CSS into a fresh dedicated directory. The index has a restrictive CSP meta policy because the folder mapping serves the bytes without Tauri's response headers. The controller uses InPrivate mode, disables WebMessage and host objects with native readback, removes the locked Wry IPC and asset filters, and registers frame navigation cancellation before allowing the only top-level entry. It maps the directory through `ICoreWebView2_3::SetVirtualHostNameToFolderMapping` with cross-origin access denied. The compiled React app loads from `https://oxidex.invalid/index.html`. The gate refuses reload, redirects and other subsequent top-level navigations. The development server still uses its existing denied-command path. The mapped directory contains no secrets, database data or application profile. The application removes the extracted files on orderly teardown. See [virtual host mapping](https://learn.microsoft.com/microsoft-edge/webview2/concepts/working-with-local-content).
+
+The production test saw the React heading and actual CSP violations for connect, frame and worker loads. It also observed no fixture marker from inline `srcdoc` and confirmed that reload did not replace the document. The Windows API explicitly ignores frame cancellation for `srcdoc`, so the native callback alone cannot establish the absence of every possible child document. The result covers this CSP, runtime and tested paths. See [WebView2 navigation cancellation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2navigationstartingeventargs).
+
+The mapped asset route removes the ordinary Wry body path for this window. This narrows A21, A27 and A28. The database mailbox below uses this same route under a native fixture grant. The controller uses an exclusive process lifetime because `ICoreWebView2SharedBuffer::Close` and InPrivate mode alone cannot certify release of remote mappings.
+
+### Exclusive WebView2 process lifetime
+
+The mapped production controller uses an environment created by Oxidex before construction and passed to Tauri with `with_environment`. Oxidex sets `ICoreWebView2EnvironmentOptions2.ExclusiveUserDataFolderAccess`, reserves the fixed application-private profile with an exclusive Windows file handle, and compares the runtime-reported data folder with the expected path before creating the controller. Competing Oxidex processes fail before environment creation. The profile is reused across restarts, and an unconfirmed shutdown never chooses a new folder. The mapped asset directory remains separate.
+
+During startup the production host establishes COM STA, submits asynchronous environment creation, and schedules controller construction after the completion callback returns. Before loading React, the host records the controller's browser PID, retains a Windows handle to that process, and subscribes to `ICoreWebView2Environment5.BrowserProcessExited`. Shutdown first closes engine admission. The STA closes the controller, while blocking workers confirm engine cleanup and the matching browser exit. A successful browser check requires both the vendor's process-collection event for that PID and the signaled original process handle. The event wait has a five-second limit. Timeout produces exit 1 and never triggers automatic replacement. An unexpected browser exit coordinates shutdown of the engine. The fixed folder and file reservation cover concurrent Oxidex hosts. They do not override an external runtime policy, forcibly terminate an orphan, or make the Wry controller constructor cancellable. See [exclusive environment options](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2environmentoptions2) and [BrowserProcessExited](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2environment5).
+
+The original fixed-pool fixture exercises 33 credits and checks oversized, future and duplicate records with no database handler. It now uses bounded COM reads into private storage instead of Rust atomic references into the writable mapping. The two mappings remain visible through controller teardown. This exercise checks the process lifetime and credit rules for a cooperating renderer. The separate database fixture below exercises the full React path.
+
+### Native-granted database mailbox on the mapped route
+
+The mapped controller can install two fixed 256 KiB-plus-header mappings once after the native page completion event for its one approved top-level entry. The request bank is renderer-writable and the reply bank is renderer-read-only. The host schedules one STA read at a time and accepts only the next sequence. Each reply acknowledges one request and releases the next cooperative credit. A renderer cannot prompt additional host callbacks by writing the bank. Browser and operating-system allocation remain outside the fixed application budget.
+
+The host uses COM IStream with fixed reads and checked byte counts to copy renderer bytes into private memory. It validates lengths before allocating a snapshot and verifies the header twice and a SHA-256 digest before admitting a request. The header and digest detect torn publication for a cooperating client. They provide no evidence of authorship. Every private copy passes existing structural admission and the engine ownership checks. Rust never creates an atomic reference to the foreign writable mapping. Calling AtomicU32::from_ptr would require the host to uphold the atomic-access contract for conflicting renderer operations. JavaScript Atomics cannot enforce that contract on a renderer with a mutable mapping. See [the Rust atomic safety requirements](https://doc.rust-lang.org/stable/std/sync/atomic/type.AtomicU32.html#method.from_ptr).
+
+The native profile grant binds one document and one profile. The renderer presents no profile configuration and cannot promote identifiers into authorization evidence. The adapter admits only sessions issued under that grant and the engine independently verifies document, session and query ownership. Shutdown closes admission, takes the host-owned credential storage, drops the pool on the STA, and uses the existing process-collection and handle checks. Pending responses are discarded after admission closes. Replacement and reload remain prohibited on this controller. There is no runtime retry or automatic replay.
+
+The standard Windows production executable uses Windows Credential UI once after reserving the exclusive profile and before creating the WebView2 controller. Enter `user@host[:port]/database` and the password separately. Windows shows the prompt even if a credential already exists and receives flags that suppress saving. Cancel or invalid input leaves the window without a grant. The profile is strictly validated with `verifyFull` and the application's normal root set. The `profile-review` feature retains the isolated fixture entry point for an ephemeral private CA. The credentials stay within the native trust boundary shared by the desktop host and isolated engine. See [Windows Credential UI](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-creduipromptforcredentialsw).
+
+### Findings after A39
+
+| Finding | Status | Basis |
+| --- | --- | --- |
+| Credential UI target qualification | Corrected | The parser accepts the exact Oxidex target prefix and rejects foreign qualification. The operator verified the native grant against disposable PostgreSQL over verified TLS. |
+| WebView2 confirmation delays | Mitigated | The host closes its mappings explicitly and releases Wry window ownership. The 33-credit probe releases its script mappings when the probe ends. Product shutdown independently checks the browser event and the original process handle. The five-second deadline and unconfirmed outcome remain. |
+| Remote work after abrupt loss | Accepted for default PostgreSQL | Backend disappearance and local process exit are separate from SQL confirmation. The developer approved default server behavior. Unknown outcomes may persist and are never replayed. |
+
+The adapter matches the native top-level navigation ID from start through a successful completion and waits for exact engine acknowledgement of the document generation before posting either buffer. Periodic one-byte credits maintain a 15-second host lease. Loss of the browser-side channel stops those credits so the host can close admission and clean up the sessions and queries. A native main-renderer process failure also enters coordinated shutdown. The UI preserves an observed Terminal report and presents an unknown outcome when confirmation is lost. There is no automatic re-execution. A renderer suspended long enough to miss the lease can lose its grant and sessions.
+
+Each of up to four React session panels retains one reassembled event of up to 16 MiB, limited previews and an independent terminal report. Panels share one private mailbox exchange. They preserve wire text through display instead of coercing database numbers into JavaScript numbers. These application limits exclude WebView2, Web Crypto, runtime strings and browser allocator overhead.
+
+**Abrupt loss and default PostgreSQL.** The developer approved support for the default server configuration. An acknowledged SQL Terminal, orderly shutdown, process cleanup and disappearance of a remote backend are separate observations. After abrupt client loss an accepted operation can continue until PostgreSQL next interacts with the socket. Closing the client or observing a vanished backend cannot recover SQL confirmation. The UI preserves evidence already observed and reports an unknown outcome when confirmation is missing. Automatic reconnect and replay remain forbidden. The disposable fixture also preserves its optional one-second disconnect-check comparison. See [PostgreSQL connection checks](https://www.postgresql.org/docs/17/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL).
+
+The coordinator closes admission, drops the mailbox COM references on the STA, calls controller Close and requests native window destruction to release Wry's owning references. A separate STA subscription keeps only the environment event source alive while a blocking worker independently observes the process-collection event and the original kernel handle. The coordinator releases that subscription and COM reference on the STA after the decision. The orderly confirmation budget stays at five seconds. A missing observation yields exit 1. A fixed-profile lease stores the original browser PID and creation time before publishing any buffers. A previous matching live browser, an unreadable identity or malformed lease record prevents a new grant. The same fixed exclusive WebView2 folder is always used. The lease stores process identity only.
 
 ## Desktop application admission
 

@@ -531,6 +531,28 @@ mod tests {
     #[test]
     fn job_close_unblocks_worker_waiting_on_pipe() {
         let (engine, observed) = fixture();
+        {
+            let job = engine.job.lock().unwrap();
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        job.as_ref().unwrap().as_raw_handle(),
+                        JobObjectExtendedLimitInformation,
+                        (&raw mut limits).cast(),
+                        size_of_val(&limits) as u32,
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let required = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            assert_eq!(limits.BasicLimitInformation.LimitFlags & required, required);
+            assert_eq!(limits.BasicLimitInformation.ActiveProcessLimit, 1);
+            assert_eq!(limits.ProcessMemoryLimit, 256 * 1024 * 1024);
+        }
         engine
             .link
             .lock()

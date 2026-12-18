@@ -1,0 +1,368 @@
+//! A fixed mailbox on the mapped, single-document controller.
+use crate::{
+    ipc::{MAX_REQUEST, PublicError},
+    protocol::{SessionOp, SessionReply},
+    supervisor::Engine,
+};
+use ring::digest::{Context, Digest, SHA256, SHA256_OUTPUT_LEN};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    sync::{Mutex, OnceLock, mpsc},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager, WebviewWindow};
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use windows::{
+    Win32::System::Com::{IStream, STREAM_SEEK_SET},
+    core::{Error, Interface, Result, w},
+};
+use zeroize::Zeroizing;
+
+const FIELDS: usize = 8;
+const HEADER: usize = FIELDS + SHA256_OUTPUT_LEN;
+const DOCUMENT: u64 = 1;
+const PROFILE: u64 = 1;
+const CREDIT_IDLE: Duration = Duration::from_secs(15);
+
+fn checksum(fields: &[u8], data: &[u8]) -> Digest {
+    let mut context = Context::new(&SHA256);
+    context.update(fields);
+    context.update(data);
+    context.finish()
+}
+
+/// Native code supplies the profile configuration. It never crosses the renderer link.
+pub struct RendererGrant {
+    profile: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    started: OnceLock<()>,
+}
+
+impl RendererGrant {
+    pub fn new(profile: Zeroizing<Vec<u8>>) -> std::result::Result<Self, PublicError> {
+        drop(crate::ipc::native_config(&profile, PROFILE)?);
+        Ok(Self {
+            profile: Mutex::new(Some(profile)),
+            started: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn revoke(&self) {
+        if let Ok(mut profile) = self.profile.lock() {
+            profile.take();
+        }
+    }
+}
+
+struct Bank {
+    mapping: ICoreWebView2SharedBuffer,
+    stream: IStream,
+}
+
+impl Drop for Bank {
+    fn drop(&mut self) {
+        // Native release has no effect on script ownership; browser confirmation is still required.
+        if unsafe { self.mapping.Close() }.is_err() {
+            eprintln!("WebView2 local shared buffer close failed.");
+        }
+    }
+}
+
+impl Bank {
+    fn new(environment: &ICoreWebView2Environment12) -> Result<Self> {
+        unsafe {
+            let mapping = environment.CreateSharedBuffer((MAX_REQUEST + HEADER) as u64)?;
+            let stream = mapping.OpenStream()?;
+            Ok(Self { mapping, stream })
+        }
+    }
+
+    fn read(&self, position: i64, bytes: &mut [u8]) -> Result<()> {
+        let mut count = 0;
+        unsafe {
+            self.stream.Seek(position, STREAM_SEEK_SET, None)?;
+            // COM copies into private memory. Rust never borrows the writable mapping.
+            self.stream
+                .Read(
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len() as u32,
+                    Some(&mut count),
+                )
+                .ok()?;
+        }
+        if count as usize != bytes.len() {
+            return Err(Error::empty());
+        }
+        Ok(())
+    }
+
+    fn write(&self, position: i64, bytes: &[u8]) -> Result<()> {
+        let mut count = 0;
+        unsafe {
+            self.stream.Seek(position, STREAM_SEEK_SET, None)?;
+            self.stream
+                .Write(bytes.as_ptr().cast(), bytes.len() as u32, Some(&mut count))
+                .ok()?;
+        }
+        if count as usize != bytes.len() {
+            return Err(Error::empty());
+        }
+        Ok(())
+    }
+}
+
+struct Pool {
+    input: Bank,
+    output: Bank,
+}
+
+impl Pool {
+    fn request(
+        &self,
+        expected: u32,
+    ) -> Result<Option<std::result::Result<Zeroizing<Vec<u8>>, PublicError>>> {
+        let mut header = [0; HEADER];
+        self.input.read(0, &mut header)?;
+        let sequence = u32::from_le_bytes(header[..4].try_into().unwrap());
+        if sequence != expected {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes(header[4..FIELDS].try_into().unwrap()) as usize;
+        if !(1..=MAX_REQUEST).contains(&len) {
+            return Ok(Some(Err(PublicError::LimitExceeded)));
+        }
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        self.input.read(HEADER as i64, &mut bytes)?;
+        let mut again = [0; HEADER];
+        self.input.read(0, &mut again)?;
+        // The digest detects torn publication. Authorization always treats the copy as untrusted.
+        let intact =
+            header == again && checksum(&header[..FIELDS], &bytes).as_ref() == &header[FIELDS..];
+        Ok(intact.then_some(Ok(bytes)))
+    }
+
+    fn reply(&self, sequence: u32, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_REQUEST {
+            return Err(Error::empty());
+        }
+        let mut fields = [0; FIELDS];
+        fields[..4].copy_from_slice(&sequence.to_le_bytes());
+        fields[4..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        self.output.write(HEADER as i64, data)?;
+        self.output
+            .write(FIELDS as i64, checksum(&fields, data).as_ref())?;
+        self.output.write(4, &fields[4..])?;
+        self.output.write(0, &fields[..4])
+    }
+}
+
+thread_local! {
+    static POOL: RefCell<Option<Pool>> = const { RefCell::new(None) };
+}
+
+pub(super) fn release_pool() {
+    POOL.with(|slot| slot.replace(None));
+}
+
+fn dispatch(app: &AppHandle, sessions: &mut BTreeSet<u64>, request: &[u8]) -> SessionReply {
+    use SessionOp::*;
+    use SessionReply::Error;
+    if request == [0] {
+        return SessionReply::Pending;
+    }
+    let Ok((0, 0, operation)) = SessionOp::decode(request) else {
+        return if request == [1] {
+            if sessions.len() >= 5 {
+                return Error(PublicError::LimitExceeded);
+            }
+            let grant = app.state::<RendererGrant>();
+            let Some(config) = grant
+                .profile
+                .lock()
+                .ok()
+                .and_then(|profile| profile.clone())
+            else {
+                return Error(PublicError::Shutdown);
+            };
+            let result = app
+                .state::<Engine>()
+                .session(
+                    DOCUMENT,
+                    Open {
+                        profile: PROFILE,
+                        config: &config,
+                    },
+                )
+                .unwrap_or_else(Error);
+            if let SessionReply::Opening(id) = result {
+                sessions.insert(id);
+            }
+            result
+        } else {
+            Error(PublicError::InvalidInput)
+        };
+    };
+    let session = match operation {
+        Open { .. } => return Error(PublicError::Unauthorized),
+        State { session }
+        | Close { session }
+        | Execute { session, .. }
+        | Poll { session, .. }
+        | Report { session, .. }
+        | Cancel { session, .. }
+        | Abandon { session, .. } => session,
+    };
+    if !sessions.contains(&session) {
+        return Error(PublicError::Unauthorized);
+    }
+    let reply = app
+        .state::<Engine>()
+        .session(DOCUMENT, operation)
+        .unwrap_or_else(Error);
+    if reply == SessionReply::State(oxidex_core::SessionState::Closed) {
+        sessions.remove(&session);
+    }
+    reply
+}
+
+pub(super) fn await_confirmation(window: WebviewWindow) {
+    let mut acknowledged = window.state::<super::DocumentConfirmation>().0.subscribe();
+    tauri::async_runtime::spawn(async move {
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                acknowledged.wait_for(|epoch| *epoch == DOCUMENT)
+            )
+            .await,
+            Ok(Ok(_))
+        ) && !super::is_shutting_down(window.app_handle())
+        {
+            start(window);
+        }
+    });
+}
+
+fn start(window: WebviewWindow) {
+    if window.state::<RendererGrant>().started.set(()).is_err() {
+        return;
+    }
+    let (ready, installed) = mpsc::sync_channel(1);
+    if window
+        .with_webview({
+            let app = window.app_handle().clone();
+            move |platform| {
+                if super::is_shutting_down(&app) {
+                    return;
+                }
+                let result = (|| unsafe {
+                    let web = platform
+                        .controller()
+                        .CoreWebView2()?
+                        .cast::<ICoreWebView2_17>()?;
+                    let env = platform
+                        .environment()
+                        .cast::<ICoreWebView2Environment12>()?;
+                    let pool = Pool {
+                        input: Bank::new(&env)?,
+                        output: Bank::new(&env)?,
+                    };
+                    web.PostSharedBufferToScript(
+                        &pool.input.mapping,
+                        COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
+                        w!(r#""oxidex-request""#),
+                    )?;
+                    web.PostSharedBufferToScript(
+                        &pool.output.mapping,
+                        COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+                        w!(r#""oxidex-reply""#),
+                    )?;
+                    POOL.with(|slot| slot.replace(Some(pool)));
+                    Ok::<_, Error>(())
+                })();
+                let _ = ready.try_send(result.is_ok());
+            }
+        })
+        .is_err()
+    {
+        window.app_handle().exit(1);
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = window.app_handle();
+        if installed.recv_timeout(Duration::from_secs(2)) != Ok(true) {
+            app.exit(1);
+            return;
+        }
+        let result = serve(&window);
+        if !super::is_shutting_down(app) {
+            debug_assert!(result.is_err());
+            app.exit(1);
+        }
+    });
+}
+
+fn serve(window: &WebviewWindow) -> Result<()> {
+    let app = window.app_handle();
+    let mut sessions = BTreeSet::new();
+    for sequence in 1..u32::MAX {
+        let idle = Instant::now() + CREDIT_IDLE;
+        let request = loop {
+            if super::is_shutting_down(app) {
+                return Ok(());
+            }
+            if Instant::now() >= idle {
+                return Err(Error::empty());
+            }
+            let (send, wait) = mpsc::sync_channel(1);
+            if window
+                .with_webview(move |_| {
+                    let result = POOL.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .ok_or_else(Error::empty)?
+                            .request(sequence)
+                    });
+                    let _ = send.try_send(result);
+                })
+                .is_err()
+            {
+                return Err(Error::empty());
+            }
+            match wait.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(Some(request))) => break request,
+                Ok(Ok(None)) => std::thread::sleep(Duration::from_millis(15)),
+                _ => return Err(Error::empty()),
+            }
+        };
+        let response = request
+            .map_or_else(SessionReply::Error, |data| {
+                if super::is_shutting_down(app) {
+                    SessionReply::Error(PublicError::Shutdown)
+                } else {
+                    dispatch(app, &mut sessions, &data)
+                }
+            })
+            .encode(sequence.into());
+        let (send, wait) = mpsc::sync_channel(1);
+        let handle = app.clone();
+        if window
+            .with_webview(move |_| {
+                if super::is_shutting_down(&handle) {
+                    return;
+                }
+                let result = POOL.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .ok_or_else(Error::empty)?
+                        .reply(sequence, &response)
+                });
+                let _ = send.try_send(result.is_ok());
+            })
+            .is_err()
+            || wait.recv_timeout(Duration::from_secs(2)) != Ok(true)
+        {
+            return Err(Error::empty());
+        }
+    }
+    Err(Error::empty())
+}

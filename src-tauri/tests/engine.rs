@@ -1,5 +1,8 @@
-//! Real child processes and disposable pipe pairs. No database or WebView2 required.
+//! Real child processes and disposable Windows, pipe and database fixtures.
 #![cfg(windows)]
+
+#[path = "engine/desktop.rs"]
+mod desktop;
 
 use oxidex_desktop::{
     ipc::{MAX_REQUEST, PublicError},
@@ -614,70 +617,115 @@ fn fragmented_reply_rejects_wrong_serial_and_out_of_range_offsets() {
     assert!(protocol::session_response(&mut malformed.as_slice(), 1, 4).is_err());
 }
 
+struct PostgresFixture {
+    port: u16,
+    ca_path: String,
+    password: zeroize::Zeroizing<String>,
+    ca: String,
+}
+
+impl PostgresFixture {
+    fn read() -> Self {
+        use std::fmt::Write as _;
+        use zeroize::Zeroizing;
+        let input = std::io::stdin();
+        let mut lines = input.lock().lines();
+        let port: u16 = lines
+            .next()
+            .unwrap()
+            .unwrap()
+            .trim_start_matches('\u{feff}')
+            .parse()
+            .unwrap();
+        let ca_path = lines.next().unwrap().unwrap();
+        let password = Zeroizing::new(lines.next().unwrap().unwrap());
+        drop(lines);
+        assert_eq!(password.len(), 64);
+        assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let mut ca = String::new();
+        for byte in std::fs::read(&ca_path).unwrap() {
+            write!(ca, "{byte:02x}").unwrap();
+        }
+        Self {
+            port,
+            ca_path,
+            password,
+            ca,
+        }
+    }
+
+    fn config(&self, profile: u64, secret: &str) -> zeroize::Zeroizing<Vec<u8>> {
+        let Self { port, ca, .. } = self;
+        zeroize::Zeroizing::new(format!(
+            r#"{{"connect":{{"profileId":"{profile}","config":{{"host":"127.0.0.1","port":{port},"database":"oxidex_probe","username":"oxidex_probe","password":"{secret}","tls":"verifyFull","privateCaHex":"{ca}","timeoutMs":5000,"frameBytes":1048576}}}}}}"#
+        ).into_bytes())
+    }
+
+    fn open(&self, engine: &Engine, document: u64, profile: u64, secret: &str) -> u64 {
+        use protocol::{SessionOp, SessionReply};
+        let config = self.config(profile, secret);
+        match fixture_session(
+            engine,
+            document,
+            SessionOp::Open {
+                profile,
+                config: &config,
+            },
+        ) {
+            SessionReply::Opening(id) => id,
+            other => panic!("unexpected open status {other:?}"),
+        }
+    }
+}
+
+fn fixture_session(
+    engine: &Engine,
+    document: u64,
+    op: protocol::SessionOp<'_>,
+) -> protocol::SessionReply {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match engine.session(document, op) {
+            // Busy from the supervisor means the request did not cross admission.
+            Err(PublicError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
+fn wait_for_session(engine: &Engine, document: u64, session: u64) -> protocol::SessionReply {
+    use oxidex_core::SessionState;
+    use protocol::{SessionOp, SessionReply};
+    let start = std::time::Instant::now();
+    loop {
+        match fixture_session(engine, document, SessionOp::State { session }) {
+            SessionReply::State(SessionState::Connecting | SessionState::Closing) => {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            reply => break reply,
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the disposable PostgreSQL 17 TLS fixture"]
 fn postgres_17_engine_sessions() {
     use oxidex_core::SessionState;
     use protocol::{SessionOp, SessionReply};
-    use std::fmt::Write as _;
-    use zeroize::Zeroizing;
 
-    let input = std::io::stdin();
-    let mut lines = input.lock().lines();
-    let port: u16 = lines
-        .next()
-        .unwrap()
-        .unwrap()
-        .trim_start_matches('\u{feff}')
-        .parse()
-        .unwrap();
-    let ca_path = lines.next().unwrap().unwrap();
-    let password = Zeroizing::new(lines.next().unwrap().unwrap());
-    drop(lines);
-    assert_eq!(password.len(), 64);
-    assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let mut ca = String::new();
-    for byte in std::fs::read(&ca_path).unwrap() {
-        write!(ca, "{byte:02x}").unwrap();
-    }
+    let fixture = PostgresFixture::read();
+    let password = &fixture.password;
     let engine = Engine::launch(Path::new(EXE)).unwrap();
     assert_eq!(engine.control(Control::Document(1)), Ok(Reply::Ok));
-    let open = |document, profile, secret: &str| {
-        let config = Zeroizing::new(format!(
-            r#"{{"connect":{{"profileId":"{profile}","config":{{"host":"127.0.0.1","port":{port},"database":"oxidex_probe","username":"oxidex_probe","password":"{secret}","tls":"verifyFull","privateCaHex":"{ca}","timeoutMs":5000,"frameBytes":1048576}}}}}}"#
-        ));
-        match engine
-            .session(
-                document,
-                SessionOp::Open {
-                    profile,
-                    config: config.as_bytes(),
-                },
-            )
-            .unwrap()
-        {
-            SessionReply::Opening(id) => id,
-            other => panic!("unexpected open status {other:?}"),
-        }
-    };
-    let wait = |document, session| {
-        let start = std::time::Instant::now();
-        loop {
-            match engine
-                .session(document, SessionOp::State { session })
-                .unwrap()
-            {
-                SessionReply::State(SessionState::Connecting | SessionState::Closing) => {
-                    assert!(start.elapsed() < Duration::from_secs(8));
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                reply => break reply,
-            }
-        }
-    };
+    let open = |document, profile, secret: &str| fixture.open(&engine, document, profile, secret);
+    let wait = |document, session| wait_for_session(&engine, document, session);
+
     let active_for_loss = || {
-        let session = open(1, 1, &password);
-        let observer = open(1, 2, &password);
+        let session = open(1, 1, password);
+        let observer = open(1, 2, password);
         for id in [session, observer] {
             assert_eq!(wait(1, id), SessionReply::State(SessionState::Connected));
         }
@@ -702,7 +750,7 @@ fn postgres_17_engine_sessions() {
         assert!(!engine.shutdown());
         return;
     }
-    let first: Vec<_> = (0..5).map(|_| open(1, 1, &password)).collect();
+    let first: Vec<_> = (0..5).map(|_| open(1, 1, password)).collect();
     for &session in &first {
         assert_eq!(
             wait(1, session),
@@ -710,14 +758,14 @@ fn postgres_17_engine_sessions() {
         );
     }
     assert_eq!(
-        wait(1, open(1, 1, &password)),
+        wait(1, open(1, 1, password)),
         SessionReply::Error(PublicError::LimitExceeded)
     );
     assert_eq!(
         wait(1, open(1, 2, "invalid")),
         SessionReply::Error(PublicError::Authentication)
     );
-    let other = open(1, 2, &password);
+    let other = open(1, 2, password);
     assert_eq!(wait(1, other), SessionReply::State(SessionState::Connected));
     assert_eq!(
         engine
@@ -732,14 +780,14 @@ fn postgres_17_engine_sessions() {
         SessionReply::Closing
     );
     assert_eq!(wait(1, first[0]), SessionReply::State(SessionState::Closed));
-    let replacement = open(1, 1, &password);
+    let replacement = open(1, 1, password);
     assert_eq!(
         wait(1, replacement),
         SessionReply::State(SessionState::Connected)
     );
     let mut extra_sessions = Vec::new();
     for profile in 3..=16 {
-        let session = open(1, profile, &password);
+        let session = open(1, profile, password);
         assert_eq!(
             wait(1, session),
             SessionReply::State(SessionState::Connected)
@@ -767,7 +815,7 @@ fn postgres_17_engine_sessions() {
         );
         assert_eq!(wait(1, session), SessionReply::State(SessionState::Closed));
     }
-    let disconnected = open(1, 3, &password);
+    let disconnected = open(1, 3, password);
     assert_eq!(
         wait(1, disconnected),
         SessionReply::State(SessionState::Connected)
@@ -828,8 +876,8 @@ fn postgres_17_engine_sessions() {
             .unwrap(),
         SessionReply::Error(PublicError::Unauthorized)
     );
-    let fresh = open(2, 3, &password);
-    let observer = open(2, 4, &password);
+    let fresh = open(2, 3, password);
+    let observer = open(2, 4, password);
     assert_eq!(wait(2, fresh), SessionReply::State(SessionState::Connected));
     assert_eq!(
         wait(2, observer),
@@ -850,7 +898,7 @@ fn postgres_17_engine_sessions() {
         start.elapsed().as_millis()
     );
     assert!(!engine.running());
-    check_postgres_process_loss(port, &ca_path, &password);
+    check_postgres_process_loss(fixture.port, &fixture.ca_path, password);
 }
 
 fn check_query_capacity(engine: &Engine, sessions: &[u64]) {
@@ -1053,10 +1101,10 @@ fn start_for(
         request: &request,
     };
     assert_eq!(
-        engine.session(99, op).unwrap(),
+        fixture_session(engine, 99, op),
         SessionReply::Error(PublicError::Unauthorized)
     );
-    let SessionReply::Started(query) = engine.session(document, op).unwrap() else {
+    let SessionReply::Started(query) = fixture_session(engine, document, op) else {
         panic!("failed to start execution");
     };
     query
@@ -1086,15 +1134,14 @@ fn execute_for(
     let query = start_for(engine, document, session, sql, timeout_ms);
     let report = SessionOp::Report { session, query };
     assert_eq!(
-        engine
-            .session(
-                document,
-                SessionOp::Poll {
-                    session,
-                    query: query + 1
-                }
-            )
-            .unwrap(),
+        fixture_session(
+            engine,
+            document,
+            SessionOp::Poll {
+                session,
+                query: query + 1
+            }
+        ),
         SessionReply::Error(PublicError::Unauthorized)
     );
     let mut row = None;
@@ -1107,10 +1154,7 @@ fn execute_for(
             std::time::Instant::now() < deadline,
             "execution did not reach terminal"
         );
-        let bytes = match engine
-            .session(document, SessionOp::Poll { session, query })
-            .unwrap()
-        {
+        let bytes = match fixture_session(engine, document, SessionOp::Poll { session, query }) {
             SessionReply::Event(bytes) => {
                 assert!(fragment.is_empty());
                 bytes
@@ -1155,7 +1199,7 @@ fn execute_for(
             row = Some(batch["rows"][0].clone());
         }
     }
-    let SessionReply::Terminal(data) = engine.session(document, report).unwrap() else {
+    let SessionReply::Terminal(data) = fixture_session(engine, document, report) else {
         panic!("missing terminal report")
     };
     let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
