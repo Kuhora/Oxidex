@@ -54,10 +54,9 @@ impl Finish {
 }
 
 // A separate completion slot survives a full data queue and runtime task
-// cancellation. The guard drops before the output sender, so an observable
-// Terminal cannot race unlocking the exclusive session slot.
+// cancellation. Release the exclusive session slot before publishing completion.
 struct Producer {
-    guard: ExecutionGuard,
+    guard: Option<ExecutionGuard>,
     output: Output,
     finish: Finish,
     done: Option<oneshot::Sender<Finish>>,
@@ -74,17 +73,17 @@ impl Drop for Producer {
             finish.outcome,
             ExecutionOutcome::Unknown(UnknownReason::ProtocolLost)
         );
-        finish.report.previous_transaction = self.guard.previous_transaction;
-        let (reusable, origin) = self
-            .guard
-            .release(self.safe, discard, finish.report.transaction);
+        let mut guard = self.guard.take().expect("producer owns execution guard");
+        finish.report.previous_transaction = guard.previous_transaction;
+        let (reusable, origin) = guard.release(self.safe, discard, finish.report.transaction);
         if reusable {
             finish.report.session = SessionDisposition::Reusable;
         }
         finish.report.cancellation = origin;
         finish.tail = self.output.tail();
         finish.omitted = self.output.omitted;
-        finish.encoding_changed = self.guard.encoding_changed();
+        finish.encoding_changed = guard.encoding_changed();
+        drop(guard);
         finish.report.output_complete = !self.output.incomplete
             && finish.omitted.is_none()
             && finish.outcome == ExecutionOutcome::Succeeded;
@@ -117,6 +116,38 @@ impl ExecutionStream {
         self.report.as_ref()
     }
 
+    /// Observe completion without consuming the ordered event queue.
+    /// The ordinary terminal event remains available through recv.
+    pub fn try_terminal(&mut self) -> Option<(ExecutionEvent, ExecutionReport)> {
+        if let Some(completion) = &mut self.completion {
+            match completion.try_recv() {
+                Ok(finish) => self.finish = Some(finish),
+                Err(oneshot::error::TryRecvError::Empty) => return None,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.finish = Some(self.lost_completion());
+                }
+            }
+            self.completion = None;
+        }
+        let finish = self.finish.as_ref()?;
+        Some((
+            ExecutionEvent {
+                query_id: self.query_id,
+                request_id: self.request_id,
+                kind: ExecutionEventKind::Terminal(finish.outcome),
+            },
+            finish.report,
+        ))
+    }
+
+    fn lost_completion(&self) -> Finish {
+        let mut lost = Finish::interrupted(UnknownReason::ProtocolLost);
+        lost.report.submission = Submission::Unknown;
+        lost.report.delivery = CancelDelivery::Unknown;
+        lost.report.cancellation = self.signals.borrow().map(|s| s.origin);
+        lost
+    }
+
     async fn next_event(&mut self) -> Option<ExecutionEventKind> {
         tokio::select! {
             biased;
@@ -132,6 +163,9 @@ impl ExecutionStream {
     /// Cancellation-safe. Drain queued events before reading the producer's
     /// separate completion record. Terminal is delivered exactly once.
     pub async fn recv(&mut self) -> Option<ExecutionEvent> {
+        if self.report.is_some() {
+            return None;
+        }
         let kind = if !self.started {
             self.started = true;
             ExecutionEventKind::Started
@@ -139,13 +173,7 @@ impl ExecutionStream {
             kind
         } else {
             if let Some(completion) = &mut self.completion {
-                self.finish = Some(completion.await.unwrap_or_else(|_| {
-                    let mut lost = Finish::interrupted(UnknownReason::ProtocolLost);
-                    lost.report.submission = Submission::Unknown;
-                    lost.report.delivery = CancelDelivery::Unknown;
-                    lost.report.cancellation = self.signals.borrow().map(|s| s.origin);
-                    lost
-                }));
+                self.finish = Some(completion.await.unwrap_or_else(|_| self.lost_completion()));
                 self.completion = None;
             }
             let finish = self.finish.as_mut()?;
@@ -160,7 +188,7 @@ impl ExecutionStream {
                 ExecutionEventKind::EncodingChanged
             } else {
                 self.report = Some(finish.report);
-                ExecutionEventKind::Terminal(self.finish.take()?.outcome)
+                ExecutionEventKind::Terminal(finish.outcome)
             }
         };
         Some(ExecutionEvent {
@@ -196,7 +224,7 @@ impl SessionManager {
         let (done, completion) = oneshot::channel();
         let mut producer = Producer {
             output: Output::new(tx.clone(), request.options, guard.control.clone()),
-            guard,
+            guard: Some(guard),
             finish: Finish::interrupted(UnknownReason::ProtocolLost),
             done: Some(done),
             safe: false,
@@ -211,7 +239,7 @@ impl SessionManager {
                     }
                 },
                 _ = tx.closed() => p.finish.outcome = ExecutionOutcome::Unknown(UnknownReason::SessionClosing),
-                safe = run(&p.guard, request.sql, &mut p.output, &mut p.finish) => p.safe = safe,
+                safe = run(p.guard.as_ref().expect("live producer"), request.sql, &mut p.output, &mut p.finish) => p.safe = safe,
             }
         });
         Ok(ExecutionStream {

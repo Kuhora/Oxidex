@@ -902,6 +902,65 @@ The local Windows run passed the locked workspace build, Rustfmt, Clippy with wa
 
 The Windows child and worker limits remain provisional. Control round trips share the pipe and can contend with a frame already on the wire. Frontend-to-document authentication, real PostgreSQL ownership and cancellation, and result-stream backpressure require separate evidence. See the [3.4A architecture](architecture.md#synthetic-session-and-query-lifecycle-34a).
 
+### Native PostgreSQL session verification (3.4B.1)
+
+The independently reviewed 3.4A checkpoint passed both Windows jobs for `254ffbe768deaa9b7f68f7b34cfefcef950c8c7c` in [GitHub Actions run 50201112027](https://github.com/Kuhora/Oxidex/actions/runs/50201112027). The session-only work uses v3 of the native protocol and requires matching desktop and engine binaries.
+
+Run from the workspace root with Docker Desktop using Linux containers. The command builds the test, creates one PostgreSQL 17 container with an ephemeral port bound to loopback, and supplies fresh credentials and a private test CA over the fixture's stdin path. Cleanup removes only the container ID returned by creation and the temporary CA file.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experiments\postgres-validation.ps1 -Engine
+```
+
+The test covers verified TLS, concurrent connection establishment, the per-profile and global limits, reuse after confirmed close, sanitized authentication failure, ownership revocation and shutdown with connected sessions. The standard engine tests also reject missing or foreign ownership, mismatched profiles, synthetic IDs used as database sessions and a reserved execution opcode. SQL execution, query cancellation and streaming are reserved for later increments.
+
+The local Windows run passed 119 standard tests and the separate native session integration test against PostgreSQL 17.12. The test connected twenty sessions, rejected a twenty-first registration, released capacity after close, and finished with a confirmed engine shutdown. The Docker container inventory contained the same six pre-existing IDs before and after the run.
+
+### Native PostgreSQL execution verification (3.4B.2)
+
+Run the same disposable fixture with `-Engine`, as shown for 3.4B.1. The expanded test uses verified TLS with PostgreSQL 17 and exercises Statement binds, Script, exact numeric and bigint values, Unicode bytes, BYTEA, NULL, JSON and arrays. It also checks transaction recovery, sanitized SQLSTATE, timeout and interrupted execution, explicit oversized output omission and stale query ownership.
+
+The standard suite separately exercises fatal admission with an already queued frame, cleanup failure after the core session disappears, and close or revocation while the server stalls connection startup. Use matching v4 desktop and engine binaries. No frontend grants are involved.
+
+The local Windows fixture passed on PostgreSQL 17.12 with verified TLS. The fixture returned a sanitized division-by-zero SQLSTATE, preserved an unknown outcome after backend termination, and reported timeout origin separately from the outcome. A result event exceeding one frame produced an explicit omission and the terminal report remained available. The fixture observed a sleeping query in `pg_stat_activity` before revocation. The engine denied the old query ID and reported closure as unconfirmed after the drain expired. Container IDs matched before and after the run, including all six pre-existing containers.
+
+### Native streaming and cancellation verification (3.4B.3)
+
+Run the disposable TLS fixture with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experiments\postgres-validation.ps1 -Engine`. Use matching protocol v5 binaries. The fixture exercises two live queries through the same engine, reassembles a large BYTEA and a slow text result, collects a terminal report while a fragment remains pending, abandons another active query, revokes a document during a server-observed sleep and shuts the engine down with a real query active. It also rechecks the earlier unknown outcome, ownership, TLS, profile and global capacity cases. The script counts remaining client backends before removing the fixture.
+
+One local Windows run against PostgreSQL 17.12 produced these observations. Latencies describe this fixture only.
+
+| Observation | Result |
+| --- | ---: |
+| Fragmented BYTEA | 400,000 input bytes, 800,000 lossless hex bytes |
+| Fragmented array | Two 280,000-byte text elements preserved |
+| Slow text consumer | 350,110 serialized bytes reassembled in two fragments |
+| Engine lifetime working-set peak sampled at the pause | 14,741,504 bytes |
+| Cancel plus terminal report while paused | 10 ms |
+| Shutdown with an active backend | 11 ms |
+| Client backends remaining in the fixture | 0 |
+
+The six pre-existing Docker container IDs matched before and after the run. A consumer that requested no output received a terminal report with incomplete output after the core stall policy ran. The tests exercised control while a result still had fragments pending. They did not simulate a physically wedged pipe or establish a universal memory peak or cancellation latency.
+
+The final local Windows verification passed the locked all-target workspace build, 124 standard tests, Rustfmt, both desktop Clippy configurations with warnings denied, and the whitespace check. Three additional ephemeral TLS tests passed. The final PostgreSQL fixture completed in 7.75 seconds. Earlier validation corrected the fixture to emit its first batch before the long-running row and corrected a Clippy style diagnostic.
+
+### Integrated native PostgreSQL audit (3.4B.4)
+
+Use the same disposable fixture commands, once with `-Engine` and once with `-Core`. The December 18, 2026 Windows run used PostgreSQL 17.12 with verified TLS. The integrated engine test and eight core fixture tests passed. The engine fixture finished in 9.11 seconds and reported zero remaining client backends. Both fixtures were removed, and all six existing container IDs, names and states matched the initial inventory.
+
+| Finding or contract | Evidence |
+| --- | --- |
+| A23 and A29 | Shutdown and document revocation with server-observed activity. Wrong document, wrong session and a query ID belonging to a different live session were rejected. |
+| A33 | A local pipe fixture held a Poll read while Cancel waited and a new ordinary call received Busy. The read timed out, the waiting control received a bounded failure and the engine closed admission. |
+| A35 and A36 | Queued frames were discarded after a fatal transport signal. Close and revocation during startup were exercised. A core Closed state could not erase a pending or failed close confirmation. |
+| A37 | A failed individual confirmation kept shutdown unconfirmed. A separate test observed global shutdown starting while an individual confirmation still waited. |
+| A38 | Four real queries saturated admission. Cancel kept the fifth query blocked, and the fifth succeeded after one abandoned query's cleanup and before the other three closes. A deterministic regression kept pending close tasks charged across document generations. |
+| A39 | Two multithreaded core tests checked immediate session reuse, observation before and after ordered Terminal, and exactly one ordered Terminal. |
+| Process loss | The test separately terminated the engine and the process that owned its job, each after PostgreSQL showed a running query. Both engine processes exited. |
+| Result integrity | Exact 400,000-byte BYTEA and two 280,000-byte array elements survived fragmentation. The slow consumer reconstructed all 350,110 serialized bytes in two fragments and verified the Started, Described, Batch, CommandComplete and terminal ordering. |
+
+The locked all-target Rust build, 129 standard tests, Rustfmt, Clippy with warnings denied in both desktop configurations, frontend typecheck, lint and build, and `git diff --check` passed. Three auxiliary ephemeral TLS tests passed using Git for Windows's OpenSSL 3.5.9, and the existing WebView2 transport test passed with `custom-protocol`. The fixture observed 11 ms from requesting cancellation to retrieving the report during a pause and 12 ms for graceful shutdown with active PostgreSQL work. These are local observations. The blocked read fixture demonstrates deadline behavior, and 3.5 retains the aggregate memory and dependency audits.
+
 ## Verification record
 
 The developer reported the following versions on the prepared Windows environment. These are observations from that machine. The setup instructions use the stable channel, so later installations may show newer versions.

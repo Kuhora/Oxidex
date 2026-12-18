@@ -1,5 +1,5 @@
 use oxidex_core::{SessionState, execution as core};
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::PublicError;
 
@@ -136,13 +136,53 @@ impl From<oxidex_core::SessionError> for PublicError {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::new();
-    for byte in bytes {
-        write!(text, "{byte:02x}").expect("writing to a String");
+pub struct Hex<'a>(&'a [u8]);
+
+impl std::fmt::Display for Hex<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut buffer = [0; 512];
+        for chunk in self.0.chunks(256) {
+            for (index, byte) in chunk.iter().copied().enumerate() {
+                buffer[2 * index] = DIGITS[(byte >> 4) as usize];
+                buffer[2 * index + 1] = DIGITS[(byte & 15) as usize];
+            }
+            formatter.write_str(
+                std::str::from_utf8(&buffer[..2 * chunk.len()]).expect("hex is ASCII"),
+            )?;
+        }
+        Ok(())
     }
-    text
+}
+
+impl Serialize for Hex<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+pub struct Values<'a>(&'a [core::Value], core::TextInterpretation);
+
+impl Serialize for Values<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            sequence.serialize_element(&field(value, self.1))?;
+        }
+        sequence.end()
+    }
+}
+
+struct Rows<'a>(&'a [Vec<core::Value>], core::TextInterpretation);
+
+impl Serialize for Rows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            sequence.serialize_element(&Values(row, self.1))?;
+        }
+        sequence.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -150,16 +190,16 @@ fn hex(bytes: &[u8]) -> String {
 pub enum Label<'a> {
     Ascii(&'a str),
     AssumedUtf8(&'a str),
-    Uninterpreted(String),
-    InvalidUtf8(String),
+    Uninterpreted(Hex<'a>),
+    InvalidUtf8(Hex<'a>),
 }
 
 fn label(bytes: &[u8], policy: core::TextInterpretation) -> Label<'_> {
     match policy.interpret(bytes) {
         core::TextView::Ascii(text) => Label::Ascii(text),
         core::TextView::AssumedUtf8(text) => Label::AssumedUtf8(text),
-        core::TextView::Uninterpreted(raw) => Label::Uninterpreted(hex(raw)),
-        core::TextView::InvalidUtf8(raw) => Label::InvalidUtf8(hex(raw)),
+        core::TextView::Uninterpreted(raw) => Label::Uninterpreted(Hex(raw)),
+        core::TextView::InvalidUtf8(raw) => Label::InvalidUtf8(Hex(raw)),
     }
 }
 
@@ -186,8 +226,8 @@ pub enum Field<'a> {
         view: Label<'a>,
     },
     ScriptField(&'a str),
-    Uuid(String),
-    Bytea(String),
+    Uuid(Hex<'a>),
+    Bytea(Hex<'a>),
     Json(&'a str),
     Jsonb(&'a str),
     Date(String),
@@ -195,7 +235,7 @@ pub enum Field<'a> {
     TimestampTz(String),
     Array {
         dimensions: Vec<Dimension>,
-        elements: Vec<Option<Field<'a>>>,
+        elements: Values<'a>,
     },
     Undecodable(Issue),
 }
@@ -225,8 +265,8 @@ pub fn field(value: &core::Value, policy: core::TextInterpretation) -> Option<Fi
             view: label(bytes, policy),
         },
         ScriptField(v) => Field::ScriptField(v),
-        Uuid(v) => Field::Uuid(hex(v)),
-        Bytea(v) => Field::Bytea(hex(v)),
+        Uuid(v) => Field::Uuid(Hex(v)),
+        Bytea(v) => Field::Bytea(Hex(v)),
         Json(v) => Field::Json(v),
         Jsonb(v) => Field::Jsonb(v),
         Date(v) => Field::Date(temporal(v)),
@@ -241,11 +281,7 @@ pub fn field(value: &core::Value, policy: core::TextInterpretation) -> Option<Fi
                     length: d.length,
                 })
                 .collect(),
-            elements: v
-                .elements()
-                .iter()
-                .map(|item| field(item, policy))
-                .collect(),
+            elements: Values(v.elements(), policy),
         },
         Undecodable(issue) => Field::Undecodable((*issue).into()),
     })
@@ -328,7 +364,7 @@ enum Kind<'a> {
     },
     Batch {
         command: String,
-        rows: Vec<Vec<Option<Field<'a>>>>,
+        rows: Rows<'a>,
     },
     Truncated {
         command: String,
@@ -402,11 +438,7 @@ pub fn event(
         }
         Batch { command, rows } => Kind::Batch {
             command: command.0.to_string(),
-            rows: rows
-                .rows()
-                .iter()
-                .map(|row| row.iter().map(|v| field(v, policy)).collect())
-                .collect(),
+            rows: Rows(rows.rows(), policy),
         },
         Truncated { command, reason } => Kind::Truncated {
             command: command.0.to_string(),

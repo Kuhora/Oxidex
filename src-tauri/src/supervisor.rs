@@ -1,7 +1,7 @@
 //! Private, one-child Windows transport. No command registration.
 use crate::{
     ipc,
-    protocol::{self, Control, Reply},
+    protocol::{self, Control, Reply, SessionOp, SessionReply},
 };
 use std::{
     io::{self, ErrorKind},
@@ -13,7 +13,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::JoinHandle,
@@ -26,6 +26,7 @@ use windows_sys::Win32::{
         Threading::{CREATE_NO_WINDOW, GetExitCodeProcess, WaitForSingleObject},
     },
 };
+use zeroize::Zeroizing;
 
 const FORCE_WAIT_MS: u32 = 2_000;
 const WORKER_WAIT_MS: u32 = 2_000;
@@ -72,16 +73,48 @@ fn contain(child: &Child) -> io::Result<OwnedHandle> {
 enum Request {
     Check(Vec<u8>),
     Control(Control),
+    Session(Zeroizing<Vec<u8>>),
     Stop,
+}
+
+enum Response {
+    Control(Reply),
+    Session(SessionReply),
 }
 
 struct Link {
     send: SyncSender<Request>,
-    replies: Receiver<Option<Reply>>,
+    replies: Receiver<Option<Response>>,
+}
+
+struct Priority<'a>(&'a AtomicUsize);
+
+impl<'a> Priority<'a> {
+    fn acquire(counter: &'a AtomicUsize) -> Result<Self, ipc::PublicError> {
+        let mut waiting = counter.load(Ordering::Acquire);
+        while waiting < 4 {
+            match counter.compare_exchange_weak(
+                waiting,
+                waiting + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self(counter)),
+                Err(actual) => waiting = actual,
+            }
+        }
+        Err(ipc::PublicError::Busy)
+    }
+}
+
+impl Drop for Priority<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Link {
-    fn transact(&self, request: Request, limit: Duration) -> io::Result<Option<Reply>> {
+    fn transact(&self, request: Request, limit: Duration) -> io::Result<Option<Response>> {
         self.send
             .try_send(request)
             .map_err(|_| ErrorKind::BrokenPipe)?;
@@ -100,6 +133,7 @@ pub struct Engine {
     link: Mutex<Option<Link>>,
     worker: Mutex<Option<JoinHandle<io::Result<()>>>>,
     closing: AtomicBool,
+    priority: AtomicUsize,
     stopped: OnceLock<bool>,
 }
 
@@ -137,6 +171,7 @@ impl Engine {
             link: Mutex::new(Some(Link { send, replies })),
             worker: Mutex::new(None),
             closing: AtomicBool::new(false),
+            priority: AtomicUsize::new(0),
             stopped: OnceLock::new(),
         };
         // Only the worker owns the pipe ends. The supervisor can kill a stalled
@@ -155,7 +190,17 @@ impl Engine {
                     Ok(Request::Control(command)) => {
                         serial = serial.checked_add(1).ok_or(ErrorKind::InvalidData)?;
                         protocol::send(&mut out, protocol::CONTROL, &command.encode(serial))?;
-                        reply = Some(protocol::response(&mut input, serial, command)?);
+                        reply = Some(Response::Control(protocol::response(
+                            &mut input, serial, command,
+                        )?));
+                    }
+                    Ok(Request::Session(mut bytes)) => {
+                        serial = serial.checked_add(1).ok_or(ErrorKind::InvalidData)?;
+                        bytes[1..9].copy_from_slice(&serial.to_be_bytes());
+                        protocol::send(&mut out, protocol::DATABASE, &bytes)?;
+                        reply = Some(Response::Session(protocol::session_response(
+                            &mut input, serial, bytes[0],
+                        )?));
                     }
                     Ok(Request::Stop) => {
                         protocol::send(&mut out, protocol::STOP, &[])?;
@@ -194,7 +239,7 @@ impl Engine {
     }
 
     pub fn probe(&self, bytes: &[u8]) -> Result<(), ipc::PublicError> {
-        self.exchange(|| {
+        self.exchange(false, || {
             ipc::validate_probe(bytes)?;
             Ok(Request::Check(bytes.to_vec()))
         })
@@ -203,21 +248,74 @@ impl Engine {
 
     /// Native-only synthetic testing API. Renderer input cannot reach this link.
     pub fn control(&self, command: Control) -> Result<Reply, ipc::PublicError> {
-        self.exchange(|| Ok(Request::Control(command)))?
-            .ok_or(ipc::PublicError::Protocol)
+        match self.exchange(matches!(command, Control::Document(_)), || {
+            Ok(Request::Control(command))
+        })? {
+            Some(Response::Control(reply)) => Ok(reply),
+            _ => Err(ipc::PublicError::Protocol),
+        }
+    }
+
+    /// Native session operation. The document generation must come from native state.
+    pub fn session(
+        &self,
+        document: u64,
+        operation: SessionOp<'_>,
+    ) -> Result<SessionReply, ipc::PublicError> {
+        let priority = matches!(
+            operation,
+            SessionOp::Cancel { .. }
+                | SessionOp::Abandon { .. }
+                | SessionOp::Close { .. }
+                | SessionOp::Report { .. }
+        );
+        match self.exchange(priority, || {
+            operation.validate(document)?;
+            Ok(Request::Session(operation.encode(0, document)))
+        })? {
+            Some(Response::Session(reply)) => Ok(reply),
+            _ => Err(ipc::PublicError::Protocol),
+        }
     }
 
     fn exchange(
         &self,
+        priority: bool,
         request: impl FnOnce() -> Result<Request, ipc::PublicError>,
-    ) -> Result<Option<Reply>, ipc::PublicError> {
+    ) -> Result<Option<Response>, ipc::PublicError> {
         if self.closing.load(Ordering::Acquire) {
             return Err(ipc::PublicError::Unavailable);
         }
-        let mut slot = self.link.try_lock().map_err(|_| ipc::PublicError::Busy)?;
+        let _priority = if priority {
+            Some(Priority::acquire(&self.priority)?)
+        } else {
+            None
+        };
+        let start = Instant::now();
+        let mut slot = loop {
+            if !priority && self.priority.load(Ordering::Acquire) != 0 {
+                return Err(ipc::PublicError::Busy);
+            }
+            match self.link.try_lock() {
+                Ok(slot) => break slot,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ipc::PublicError::Unavailable);
+                }
+                Err(_) if !priority || start.elapsed() >= Duration::from_secs(6) => {
+                    return Err(ipc::PublicError::Busy);
+                }
+                Err(_) if self.closing.load(Ordering::Acquire) => {
+                    return Err(ipc::PublicError::Unavailable);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        };
         // Linearize admission here. A request already admitted may finish.
         if self.closing.load(Ordering::Acquire) || !self.running() {
             return Err(ipc::PublicError::Unavailable);
+        }
+        if !priority && self.priority.load(Ordering::Acquire) != 0 {
+            return Err(ipc::PublicError::Busy);
         }
         let link = slot.as_ref().ok_or(ipc::PublicError::Unavailable)?;
         match link.transact(request()?, Duration::from_secs(6)) {
@@ -297,6 +395,21 @@ mod tests {
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
     #[test]
+    fn control_admission_is_bounded_and_releases_capacity() {
+        let waiting = AtomicUsize::new(0);
+        let permits: Vec<_> = (0..4)
+            .map(|_| Priority::acquire(&waiting).unwrap())
+            .collect();
+        assert!(matches!(
+            Priority::acquire(&waiting),
+            Err(ipc::PublicError::Busy)
+        ));
+        drop(permits);
+        assert_eq!(waiting.load(Ordering::Acquire), 0);
+        assert!(Priority::acquire(&waiting).is_ok());
+    }
+
+    #[test]
     fn pipe_fixture() {
         if std::env::var_os("OXIDEX_SUPERVISOR_FIXTURE").is_some() {
             let _ = io::stdin().read_exact(&mut [0]);
@@ -320,7 +433,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let _stdin = stdin; // Hold the fixture in its blocking read.
             match requests.recv() {
-                Ok(Request::Check(_)) => {}
+                Ok(Request::Check(_) | Request::Session(_)) => {}
                 _ => return Err(ErrorKind::BrokenPipe.into()),
             }
             entered.send(()).unwrap();
@@ -335,6 +448,7 @@ mod tests {
                 link: Mutex::new(Some(Link { send, replies })),
                 worker: Mutex::new(Some(worker)),
                 closing: AtomicBool::new(false),
+                priority: AtomicUsize::new(0),
                 stopped: OnceLock::new(),
             },
             observed,
@@ -342,6 +456,48 @@ mod tests {
     }
 
     const SAMPLE: &[u8] = br#"{"close":{"sessionId":"2"}}"#;
+
+    #[test]
+    fn cancellation_waits_behind_blocked_read_and_fails_when_transport_expires() {
+        let (engine, observed) = fixture();
+        std::thread::scope(|scope| {
+            let start = Instant::now();
+            let poll = scope.spawn(|| {
+                engine.session(
+                    1,
+                    SessionOp::Poll {
+                        session: 1,
+                        query: 1,
+                    },
+                )
+            });
+            observed.recv_timeout(Duration::from_secs(3)).unwrap();
+            let cancel = scope.spawn(|| {
+                engine.session(
+                    1,
+                    SessionOp::Cancel {
+                        session: 1,
+                        query: 1,
+                    },
+                )
+            });
+            while engine.priority.load(Ordering::Acquire) == 0 {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::yield_now();
+            }
+            assert!(!cancel.is_finished());
+            assert_eq!(engine.probe(SAMPLE), Err(ipc::PublicError::Busy));
+            assert_eq!(poll.join().unwrap(), Err(ipc::PublicError::Timeout));
+            assert!(matches!(
+                cancel.join().unwrap(),
+                Err(ipc::PublicError::Busy | ipc::PublicError::Unavailable)
+            ));
+            assert!(start.elapsed() < Duration::from_secs(11));
+        });
+        assert!(!engine.shutdown());
+        assert!(!engine.running());
+        assert_eq!(engine.priority.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn shutdown_closes_admission_during_an_inflight_request_and_joins_after_child_loss() {

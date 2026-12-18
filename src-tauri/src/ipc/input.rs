@@ -1,8 +1,11 @@
 use std::{num::NonZeroU64, time::Duration};
 
 use oxidex_core::{
-    PostgresConfig, TlsPolicy,
-    execution::{ArrayDimension, ArrayValue, ExecutionOptions, Temporal, Value},
+    PostgresConfig, SessionId, TlsPolicy,
+    execution::{
+        ArrayDimension, ArrayValue, ExecutionOptions, ExecutionRequest, RequestId, Sql as CoreSql,
+        Temporal, Value,
+    },
 };
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -37,8 +40,7 @@ enum Request {
     },
     Execute {
         session_id: Id,
-        #[serde(rename = "requestId")]
-        _request_id: Id,
+        request_id: Id,
         sql: Sql,
         options: Options,
     },
@@ -214,7 +216,7 @@ pub(super) fn bind(parameter: Option<Parameter>) -> Result<Value, PublicError> {
 }
 
 impl Config {
-    fn validate(self) -> Result<(), PublicError> {
+    fn into_core(self) -> Result<PostgresConfig, PublicError> {
         let tls = match self.tls.as_str() {
             "verifyFull" => TlsPolicy::VerifyFull,
             "disable" if self.private_ca_hex.is_none() => TlsPolicy::Disable,
@@ -228,11 +230,20 @@ impl Config {
             .map_err(|_| InvalidInput)?
             .with_tls_policy(tls);
         if let Some(ca) = self.private_ca_hex {
-            config
+            return config
                 .with_private_ca_der(&hex(&ca)?)
-                .map_err(|_| InvalidInput)?;
+                .map_err(|_| InvalidInput);
         }
-        Ok(())
+        Ok(config)
+    }
+}
+
+pub(super) fn connect_config(bytes: &[u8], profile: u64) -> Result<PostgresConfig, PublicError> {
+    match serde_json::from_slice(bytes).map_err(|_| InvalidInput)? {
+        Request::Connect { profile_id, config } if profile_id.0.get() == profile => {
+            config.into_core()
+        }
+        _ => Err(Unauthorized),
     }
 }
 
@@ -258,29 +269,51 @@ pub(super) fn validate(bytes: &[u8], target: &Target) -> Result<(), PublicError>
         _ => return Err(Unauthorized),
     }
     match request {
-        Request::Connect { config, .. } => config.validate(),
-        Request::Execute { sql, options, .. } => {
-            ExecutionOptions::new(
-                Duration::from_millis(options.timeout_ms.into()),
-                options.max_rows,
-                options.max_bytes,
-                options.batch_rows,
-            )
-            .map_err(|_| InvalidInput)?;
-            let text = match sql {
-                Sql::Statement { text, parameters } => {
-                    for parameter in parameters {
-                        bind(parameter)?;
-                    }
-                    text
-                }
-                Sql::Script(text) => text,
-            };
-            if text.contains('\0') {
-                return Err(InvalidInput);
-            }
-            Ok(())
-        }
+        Request::Connect { config, .. } => config.into_core().map(drop),
+        Request::Execute { sql, options, .. } => compile(sql, options).map(drop),
         Request::Cancel { .. } | Request::Close { .. } => Ok(()),
+    }
+}
+
+fn compile(sql: Sql, options: Options) -> Result<(CoreSql, ExecutionOptions), PublicError> {
+    let options = ExecutionOptions::new(
+        Duration::from_millis(options.timeout_ms.into()),
+        options.max_rows,
+        options.max_bytes,
+        options.batch_rows,
+    )
+    .map_err(|_| InvalidInput)?;
+    let sql = match sql {
+        Sql::Statement { text, parameters } if !text.contains('\0') => CoreSql::Statement {
+            sql: text,
+            parameters: parameters.into_iter().map(bind).collect::<Result<_, _>>()?,
+        },
+        Sql::Script(text) if !text.contains('\0') => CoreSql::Script(text),
+        _ => return Err(InvalidInput),
+    };
+    Ok((sql, options))
+}
+
+pub(super) fn execution(
+    bytes: &[u8],
+    wire: u64,
+    core: SessionId,
+) -> Result<ExecutionRequest, PublicError> {
+    match serde_json::from_slice(bytes).map_err(|_| InvalidInput)? {
+        Request::Execute {
+            session_id,
+            request_id,
+            sql,
+            options,
+        } if session_id.0.get() == wire => {
+            let (sql, options) = compile(sql, options)?;
+            Ok(ExecutionRequest {
+                session_id: core,
+                request_id: RequestId(request_id.0),
+                sql,
+                options,
+            })
+        }
+        _ => Err(Unauthorized),
     }
 }

@@ -68,6 +68,11 @@ The developer approved 3.1 and 3.2. Both Windows jobs passed for `55d6fa7` in [C
 | 3.3B | Isolated database engine architecture | Developer approved the [Windows foundation and the A31 and A32 corrections](development.md#isolated-engine-verification-33b). One supervised engine owns the registry. Inherited pipes enforce a handshake, bounded frames and synthetic validation only. Sensitive commands remain blocked. |
 | 3.4 | Session and query integration | Keep the engine Tokio runtime continuously active and provide a bounded control path for cancellation during running queries. Verify explicit session opening, execution, cancellation, streaming and cleanup through the desktop adapter. |
 | 3.4A | Async engine control and synthetic ownership | [Protocol v2](architecture.md#synthetic-session-and-query-lifecycle-34a) adds correlated native controls, bounded concurrent synthetic operations, and document generation revocation. Production PostgreSQL commands remain gated. |
+| 3.4B.1 | Native PostgreSQL session lifecycle | [Protocol v3](architecture.md#native-postgresql-sessions-34b1) integrates Open, State and Close with the engine's existing manager. Native session ownership and limits use the disposable PostgreSQL 17 TLS fixture. |
+| 3.4B.2 | Native PostgreSQL execution | [Protocol v4](architecture.md#native-postgresql-execution-34b2) adds bounded polling for Statement and Script, preserves core execution evidence, and addresses A35 and A36. Full streaming remains reserved for 3.4B.3. |
+| 3.4B.3 | Native streaming and cancellation | [Protocol v5](architecture.md#native-streaming-and-cancellation-34b3) adds fragment credits, separate terminal observation, and prioritized native cancellation and teardown. |
+| 3.4B.4 | Integrated native PostgreSQL audit | Independent review approved A23, A29 and A35–A39 within the native scope. A33 was approved subject to the documented transport limitations. See the [audit](architecture.md#native-postgresql-integration-audit-34b4) and [verification record](development.md#integrated-native-postgresql-audit-34b4). |
+| 3.4C | Renderer integration | Pending. Establish trusted grants and document revocation at the WebView2 boundary (A34), verify transport admission (A21) and exercise coordinated exit with explicit status codes (A24). |
 | 3.5 | End-to-end backpressure, performance and audit | Exercise large fields, concurrency, slow consumers and IPC retention together. Measure Rust and desktop working sets and audit both dependency trees. |
 
 ### Findings carried forward
@@ -82,5 +87,11 @@ The developer approved 3.1 and 3.2. Both Windows jobs passed for `55d6fa7` in [C
 - **A30** reserves IPC result expansion and retention under backpressure for 3.5.
 - **A31** closes admission at shutdown start, including while a request still owns the link.
 - **A32** bounds failed termination paths and checks the transport worker has exited before confirming cleanup.
-- **A33** tracks control latency under future streaming or stalled transport. V2 avoids waiting on synthetic work and downstream consumers. Measure cancellation while a frame is in flight before adopting the same pipe path for database results.
+- **A33** checks priority control while a native read is blocked. The local fixture checks bounded failure. The 3.5 working-set and backpressure audit covers sustained load.
 - **A34** tracks the renderer handoff during navigation. Establish trusted document evidence at the adapter and discard stale replies between native invalidation and engine acknowledgement before granting any renderer operation.
+- **A35** closes engine admission on a detected fatal pipe error and rejects queued requests that have not crossed the admission gate.
+- **A36** requires explicit cleanup evidence from revoked native sessions. Core registry state alone cannot confirm a successful close.
+- **A37** keeps global shutdown mandatory within the engine cleanup budget and reports missing confirmation.
+- **A38** counts live streams and pending query cleanup against the four-query native limit.
+- **A39** publishes completion after releasing the exclusive core guard and checks immediate reuse on a multithreaded runtime.
+- **A37** gives an active query a bounded cancellation drain before core close. If a backend does not finish within the available budget, teardown remains unconfirmed.

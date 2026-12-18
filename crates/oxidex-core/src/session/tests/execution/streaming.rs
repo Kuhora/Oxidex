@@ -27,6 +27,89 @@ async fn drain(mut stream: ExecutionStream) -> Vec<Event> {
     events
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_terminal_allows_immediate_reuse_and_preserves_ordered_terminal() {
+    timeout(DEADLINE, async {
+        let (manager, id, mut peer) = setup().await;
+        let server = async {
+            for _ in 0..128 {
+                frame(&mut peer, b'Q').await;
+                command(&mut peer, 0).await;
+                finish(&mut peer).await;
+            }
+        };
+        let consumer = async {
+            let run = || {
+                manager
+                    .execute(request(id, Sql::Script("select".into())))
+                    .unwrap()
+            };
+            let mut stream = run();
+            for index in 0..128 {
+                let (early, report) = loop {
+                    if let Some(terminal) = stream.try_terminal() {
+                        break terminal;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                assert_eq!(report.session, SessionDisposition::Reusable);
+                let next = (index < 127).then(run);
+                assert!(matches!(stream.recv().await.unwrap().kind, Event::Started));
+                assert!(matches!(
+                    stream.recv().await.unwrap().kind,
+                    Event::CommandComplete { .. }
+                ));
+                let ordered = stream.recv().await.unwrap();
+                assert_eq!(early.query_id, ordered.query_id);
+                assert!(matches!(early.kind, Event::Terminal(Outcome::Succeeded)));
+                assert!(matches!(ordered.kind, Event::Terminal(Outcome::Succeeded)));
+                assert_eq!(stream.try_terminal().unwrap().1, report);
+                assert!(stream.recv().await.is_none());
+                if let Some(next) = next {
+                    stream = next;
+                }
+            }
+        };
+        tokio::join!(server, consumer);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_terminal_remains_observable_and_allows_immediate_reuse() {
+    timeout(DEADLINE, async {
+        let (manager, id, mut peer) = setup().await;
+        let server = async {
+            for _ in 0..2 {
+                frame(&mut peer, b'Q').await;
+                command(&mut peer, 0).await;
+                finish(&mut peer).await;
+            }
+        };
+        let consumer = async {
+            for _ in 0..2 {
+                let mut stream = manager
+                    .execute(request(id, Sql::Script("select".into())))
+                    .unwrap();
+                while let Some(event) = stream.recv().await {
+                    if matches!(event.kind, Event::Terminal(Outcome::Succeeded)) {
+                        let (terminal, report) = stream.try_terminal().unwrap();
+                        assert_eq!(terminal.query_id, event.query_id);
+                        assert_eq!(report.session, SessionDisposition::Reusable);
+                        break;
+                    }
+                }
+                assert!(stream.report().is_some());
+                assert!(stream.recv().await.is_none());
+            }
+        };
+        tokio::join!(server, consumer);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn paused_and_slow_consumer_preserves_order_and_result_boundaries() {
     timeout(Duration::from_secs(15), async {

@@ -10,6 +10,27 @@ use tauri::ipc::InvokeBody;
 
 pub const MAX_REQUEST: usize = preflight::MESSAGE;
 
+pub fn check_native_config(bytes: &[u8]) -> Result<(), PublicError> {
+    preflight::check(bytes)
+}
+
+pub fn native_config(
+    bytes: &[u8],
+    profile: u64,
+) -> Result<oxidex_core::PostgresConfig, PublicError> {
+    check_native_config(bytes)?;
+    input::connect_config(bytes, profile)
+}
+
+pub fn native_execution(
+    bytes: &[u8],
+    session: u64,
+    core: oxidex_core::SessionId,
+) -> Result<oxidex_core::execution::ExecutionRequest, PublicError> {
+    preflight::check(bytes)?;
+    input::execution(bytes, session, core)
+}
+
 /// A single synthetic fixture. The ID has no corresponding live session.
 pub fn validate_probe(bytes: &[u8]) -> Result<(), PublicError> {
     preflight::check(bytes)?;
@@ -25,7 +46,7 @@ pub fn validate_probe(bytes: &[u8]) -> Result<(), PublicError> {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PublicError {
     Unauthorized,

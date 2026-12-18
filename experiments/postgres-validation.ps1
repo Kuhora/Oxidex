@@ -1,8 +1,11 @@
 # Run from the repository root with Docker Desktop using Linux containers.
-param([switch]$SkipTls, [switch]$Core, [switch]$Benchmark, [switch]$BenchmarkSmoke,
+param([switch]$SkipTls, [switch]$Core, [switch]$Engine, [switch]$Benchmark, [switch]$BenchmarkSmoke,
     [ValidateSet('frame-limit','concurrency')][string]$SmokeFocus)
 
 $ErrorActionPreference = 'Stop'
+if ($Engine -and ($SkipTls -or $Core -or $Benchmark -or $BenchmarkSmoke)) {
+    throw 'Engine validation requires its own TLS fixture run.'
+}
 function Read-BenchmarkLine($Process, [string]$Prefix) {
     for ($i = 0; $i -lt 20; $i++) {
         $read = $Process.StandardOutput.ReadLineAsync()
@@ -88,7 +91,17 @@ if ($Benchmark -or $BenchmarkSmoke) {
     }
 }
 if ($Core -and $SkipTls) { throw 'Core validation requires TLS.' }
-if ($Core) {
+if ($Engine) {
+    $testBinary = cargo test --locked -p oxidex-desktop --test engine --no-run --message-format=json |
+        ForEach-Object {
+            $artifact = $_ | ConvertFrom-Json
+            if ($artifact.target.name -eq 'engine' -and $artifact.target.kind -contains 'test') {
+                $artifact.executable
+            }
+        }
+    if ($LASTEXITCODE -ne 0 -or !$testBinary) { throw 'Engine test build failed.' }
+    $testNames = @('postgres_17_engine_sessions')
+} elseif ($Core) {
     $testBinary = cargo test --locked -p oxidex-core --lib --no-run --message-format=json |
         ForEach-Object {
             $artifact = $_ | ConvertFrom-Json
@@ -116,7 +129,7 @@ if ($Core) {
     cargo build --locked --example postgres_driver
     if ($LASTEXITCODE -ne 0) { throw 'Driver example build failed.' }
 }
-if (!$Benchmark -and !$Core -and !$SkipTls) {
+if (!$Benchmark -and !$Core -and !$Engine -and !$SkipTls) {
     cargo build --locked --manifest-path experiments/postgres-tls/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'TLS experiment build failed.' }
 }
@@ -159,7 +172,7 @@ try {
         throw 'Expected a loopback port mapping.'
     }
     $port = $Matches[1]
-    if (!$Core -and !$Benchmark) {
+    if (!$Core -and !$Engine -and !$Benchmark) {
         docker exec $fixture cat /run/oxidex/password | & .\target\debug\examples\postgres_driver.exe $port
         if ($LASTEXITCODE -ne 0) { throw 'Driver validation failed.' }
     }
@@ -178,18 +191,36 @@ try {
                 docker inspect --format '{{.Image}}' $fixture | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw 'Image inspection failed.' }
                 Invoke-BenchmarkMatrix
-            } elseif ($Core) {
+            } elseif ($Core -or $Engine) {
+                if ($Engine) {
+                    $version = docker exec $fixture postgres --version
+                    if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) 17\.') { throw 'Expected PostgreSQL 17.' }
+                    Write-Host $version
+                }
                 $previousEncoding = $OutputEncoding
                 try {
                     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                    $testFlags = @('--ignored', '--exact')
+                    if ($Engine) { $testFlags += '--nocapture' }
                     foreach ($testName in $testNames) {
                         & {
                             $port
                             $caPath
                             docker exec $fixture cat /run/oxidex/password
                             if ($LASTEXITCODE -ne 0) { throw 'Could not read fixture password.' }
-                        } | & $testBinary --ignored --exact $testName
-                        if ($LASTEXITCODE -ne 0) { throw "Core validation failed for $testName." }
+                        } | & $testBinary @testFlags $testName
+                        if ($LASTEXITCODE -ne 0) { throw "Validation failed for $testName." }
+                    }
+                    if ($Engine) {
+                        $count = $null
+                        foreach ($attempt in 1..20) {
+                            $count = docker exec $fixture psql -XAt -U oxidex_probe -d oxidex_probe -c "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"
+                            if ($LASTEXITCODE -ne 0) { throw 'Could not verify backend release.' }
+                            if ($count -eq '0') { break }
+                            Start-Sleep -Milliseconds 250
+                        }
+                        if ($count -ne '0') { throw 'Fixture still has database client backends.' }
+                        Write-Host 'Fixture client backends after shutdown: 0'
                     }
                 } finally {
                     $OutputEncoding = $previousEncoding

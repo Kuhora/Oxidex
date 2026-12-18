@@ -13,7 +13,12 @@ pub const STOP: u8 = 7;
 pub const STOPPED: u8 = 8;
 pub const CONTROL: u8 = 9;
 pub const RESPONSE: u8 = 10;
-pub const VERSION: u8 = 2;
+pub const DATABASE: u8 = 11;
+pub const DATABASE_REPLY: u8 = 12;
+pub const VERSION: u8 = 5;
+pub const MAX_EVENT: usize = MAX_REQUEST - 9;
+pub const MAX_ENCODED_EVENT: usize = 16 * 1024 * 1024;
+pub const MAX_FRAGMENT: usize = MAX_EVENT - 16;
 const START: u8 = 1;
 const CHALLENGE: u8 = 2;
 const PROOF: u8 = 3;
@@ -27,6 +32,8 @@ fn length(kind: u8, n: usize) -> io::Result<()> {
         CHECK if (1..=MAX_REQUEST).contains(&n) => Ok(()),
         CONTROL if n == 33 => Ok(()),
         RESPONSE if n == 17 => Ok(()),
+        DATABASE if (33..=MAX_REQUEST).contains(&n) => Ok(()),
+        DATABASE_REPLY if (9..=MAX_REQUEST).contains(&n) => Ok(()),
         READY | ACCEPTED | STOP | STOPPED if n == 0 => Ok(()),
         _ => Err(INVALID.into()),
     }
@@ -144,6 +151,279 @@ pub enum Reply {
 
 fn word(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(bytes.try_into().unwrap())
+}
+
+use crate::ipc::PublicError;
+use oxidex_core::SessionState;
+use oxidex_core::execution::{CancelOrigin, CancelStatus};
+
+#[derive(Clone, Copy)]
+pub enum SessionOp<'a> {
+    Open { profile: u64, config: &'a [u8] },
+    State { session: u64 },
+    Execute { session: u64, request: &'a [u8] },
+    Poll { session: u64, query: u64 },
+    Report { session: u64, query: u64 },
+    Cancel { session: u64, query: u64 },
+    Abandon { session: u64, query: u64 },
+    Close { session: u64 },
+}
+
+impl<'a> SessionOp<'a> {
+    pub fn validate(self, document: u64) -> Result<(), PublicError> {
+        if document == 0 {
+            return Err(PublicError::Unauthorized);
+        }
+        match self {
+            Self::Open { profile, config }
+            | Self::Execute {
+                session: profile,
+                request: config,
+            } if profile != 0 && !config.is_empty() => {
+                if config.len() > MAX_REQUEST - 33 {
+                    return Err(PublicError::LimitExceeded);
+                }
+                crate::ipc::check_native_config(config)
+            }
+            Self::State { session } | Self::Close { session } if session != 0 => Ok(()),
+            Self::Poll { session, query }
+            | Self::Report { session, query }
+            | Self::Cancel { session, query }
+            | Self::Abandon { session, query }
+                if session != 0 && query != 0 =>
+            {
+                Ok(())
+            }
+            _ => Err(PublicError::InvalidInput),
+        }
+    }
+
+    pub(crate) fn kind(self) -> u8 {
+        match self {
+            Self::Open { .. } => 1,
+            Self::State { .. } => 2,
+            Self::Execute { .. } => 3,
+            Self::Poll { .. } => 4,
+            Self::Report { .. } => 5,
+            Self::Cancel { .. } => 6,
+            Self::Abandon { .. } => 8,
+            Self::Close { .. } => 7,
+        }
+    }
+
+    pub fn encode(self, serial: u64, document: u64) -> zeroize::Zeroizing<Vec<u8>> {
+        let (target, query, payload) = match self {
+            Self::Open { profile, config } => (profile, 0, config),
+            Self::Execute { session, request } => (session, 0, request),
+            Self::State { session } | Self::Close { session } => (session, 0, &[][..]),
+            Self::Poll { session, query }
+            | Self::Report { session, query }
+            | Self::Cancel { session, query }
+            | Self::Abandon { session, query } => (session, query, &[][..]),
+        };
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33 + payload.len()));
+        bytes.push(self.kind());
+        for value in [serial, document, target, query] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> io::Result<(u64, u64, Self)> {
+        if bytes.len() < 33 {
+            return Err(INVALID.into());
+        }
+        let target = word(&bytes[17..25]);
+        let query = word(&bytes[25..33]);
+        let op = match bytes[0] {
+            1 if bytes.len() > 33 && query == 0 => Self::Open {
+                profile: target,
+                config: &bytes[33..],
+            },
+            2 if bytes.len() == 33 && query == 0 => Self::State { session: target },
+            3 if bytes.len() > 33 && query == 0 => Self::Execute {
+                session: target,
+                request: &bytes[33..],
+            },
+            4 if bytes.len() == 33 && query != 0 => Self::Poll {
+                session: target,
+                query,
+            },
+            5 if bytes.len() == 33 && query != 0 => Self::Report {
+                session: target,
+                query,
+            },
+            6 if bytes.len() == 33 && query != 0 => Self::Cancel {
+                session: target,
+                query,
+            },
+            8 if bytes.len() == 33 && query != 0 => Self::Abandon {
+                session: target,
+                query,
+            },
+            7 if bytes.len() == 33 && query == 0 => Self::Close { session: target },
+            _ => return Err(INVALID.into()),
+        };
+        Ok((word(&bytes[1..9]), word(&bytes[9..17]), op))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionReply {
+    Opening(u64),
+    State(SessionState),
+    Closing,
+    Error(PublicError),
+    Started(u64),
+    Pending,
+    Event(Vec<u8>),
+    Omitted,
+    End,
+    Terminal(Vec<u8>),
+    Fragment {
+        event: u64,
+        offset: u32,
+        total: u32,
+        bytes: Vec<u8>,
+    },
+    Cancellation(CancelStatus),
+    Abandoned,
+}
+
+impl SessionReply {
+    pub fn encode(self, serial: u64) -> Vec<u8> {
+        let mut frame = serial.to_be_bytes().to_vec();
+        match self {
+            Self::Opening(id) => {
+                frame.push(1);
+                frame.extend(id.to_be_bytes());
+            }
+            Self::State(state) => frame.extend([
+                2,
+                match state {
+                    SessionState::Disconnected => 0,
+                    SessionState::Connecting => 1,
+                    SessionState::Connected => 2,
+                    SessionState::Closing => 3,
+                    SessionState::Closed => 4,
+                },
+            ]),
+            Self::Closing => frame.push(5),
+            Self::Started(query) => {
+                frame.push(3);
+                frame.extend(query.to_be_bytes());
+            }
+            Self::Pending => frame.push(4),
+            Self::Omitted => frame.push(6),
+            Self::End => frame.push(7),
+            Self::Event(data) => {
+                frame.push(8);
+                frame.extend(data);
+            }
+            Self::Terminal(data) => {
+                frame.push(10);
+                frame.extend(data);
+            }
+            Self::Fragment {
+                event,
+                offset,
+                total,
+                bytes,
+            } => {
+                frame.push(11);
+                frame.extend(event.to_be_bytes());
+                frame.extend(offset.to_be_bytes());
+                frame.extend(total.to_be_bytes());
+                frame.extend(bytes);
+            }
+            Self::Cancellation(status) => frame.extend([
+                12,
+                match status {
+                    CancelStatus::NotActive => 0,
+                    CancelStatus::Requested(CancelOrigin::User) => 1,
+                    CancelStatus::Requested(CancelOrigin::Timeout) => 2,
+                },
+            ]),
+            Self::Abandoned => frame.push(13),
+            Self::Error(error) => {
+                frame.push(9);
+                frame.extend(serde_json::to_vec(&error).expect("fixed public error tag"));
+            }
+        }
+        frame
+    }
+}
+
+pub fn session_response(
+    input: &mut impl Read,
+    serial: u64,
+    operation: u8,
+) -> io::Result<SessionReply> {
+    let mut first = [0];
+    input.read_exact(&mut first)?;
+    let (kind, n) = header(input, first[0])?;
+    if kind != DATABASE_REPLY {
+        return Err(INVALID.into());
+    }
+    let mut prefix = [0; 9];
+    input.read_exact(&mut prefix)?;
+    if word(&prefix[..8]) != serial {
+        return Err(INVALID.into());
+    }
+    let len = n - 9;
+    let tag = prefix[8];
+    if len > 64 && !matches!((tag, operation), (8 | 11, 4) | (10, 5)) {
+        return Err(INVALID.into());
+    }
+    let mut body = vec![0; len];
+    input.read_exact(&mut body)?;
+    Ok(match (tag, body.as_slice(), operation) {
+        (1, bytes, 1) if bytes.len() == 8 && word(bytes) == serial => SessionReply::Opening(serial),
+        (2, &[code], 2) => SessionReply::State(match code {
+            0 => SessionState::Disconnected,
+            1 => SessionState::Connecting,
+            2 => SessionState::Connected,
+            3 => SessionState::Closing,
+            4 => SessionState::Closed,
+            _ => return Err(INVALID.into()),
+        }),
+        (5, [], 7) => SessionReply::Closing,
+        (3, bytes, 3) if bytes.len() == 8 && word(bytes) != 0 => SessionReply::Started(word(bytes)),
+        (4, [], 4 | 5) => SessionReply::Pending,
+        (6, [], 4) => SessionReply::Omitted,
+        (7, [], 4) => SessionReply::End,
+        (8, data, 4) if !data.is_empty() => SessionReply::Event(body),
+        (10, data, 5) if !data.is_empty() => SessionReply::Terminal(body),
+        (11, data, 4) if data.len() > 16 => {
+            let event = word(&data[..8]);
+            let offset = u32::from_be_bytes(data[8..12].try_into().unwrap());
+            let total = u32::from_be_bytes(data[12..16].try_into().unwrap());
+            if event == 0
+                || total as usize > MAX_ENCODED_EVENT
+                || offset
+                    .checked_add((data.len() - 16) as u32)
+                    .is_none_or(|end| end > total)
+            {
+                return Err(INVALID.into());
+            }
+            SessionReply::Fragment {
+                event,
+                offset,
+                total,
+                bytes: body.split_off(16),
+            }
+        }
+        (12, &[status], 6) => SessionReply::Cancellation(match status {
+            0 => CancelStatus::NotActive,
+            1 => CancelStatus::Requested(CancelOrigin::User),
+            2 => CancelStatus::Requested(CancelOrigin::Timeout),
+            _ => return Err(INVALID.into()),
+        }),
+        (13, [], 8) => SessionReply::Abandoned,
+        (9, _, _) => SessionReply::Error(serde_json::from_slice(&body).map_err(|_| INVALID)?),
+        _ => return Err(INVALID.into()),
+    })
 }
 
 impl Control {

@@ -1,4 +1,7 @@
 //! The only process that owns the database registry.
+#[path = "engine/sessions.rs"]
+mod sessions;
+
 use oxidex_core::{SessionManager, execution::DriverLogFilter};
 use oxidex_desktop::{
     ipc,
@@ -10,10 +13,16 @@ use std::{
     io::{self, ErrorKind, Read},
     os::windows::io::{AsHandle, AsRawHandle},
     process::ExitCode,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender},
+    },
     time::Duration,
 };
-use tokio::{sync::mpsc as async_channel, time::Instant};
+use tokio::{
+    sync::{mpsc as async_channel, watch},
+    time::Instant,
+};
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use zeroize::Zeroizing;
 
@@ -152,10 +161,11 @@ impl Documents {
 enum Frame {
     Check(Zeroizing<Vec<u8>>),
     Control(u64, Control),
+    Session(Zeroizing<Vec<u8>>),
     Stop,
 }
 
-fn read_frames(mut input: impl Read, frames: async_channel::Sender<Frame>) -> io::Result<()> {
+fn read_frames(mut input: impl Read, frames: &async_channel::Sender<Frame>) -> io::Result<()> {
     let timer = Deadline::start()?;
     loop {
         timer.set(None)?;
@@ -175,6 +185,12 @@ fn read_frames(mut input: impl Read, frames: async_channel::Sender<Frame>) -> io
                 let (serial, control) = Control::decode(&data)?;
                 Frame::Control(serial, control)
             }
+            (protocol::DATABASE, n) => {
+                let mut bytes = Zeroizing::new(vec![0; n]);
+                input.read_exact(&mut bytes)?;
+                protocol::SessionOp::decode(&bytes)?;
+                Frame::Session(bytes)
+            }
             _ => return Err(ErrorKind::InvalidData.into()),
         };
         let stop = matches!(frame, Frame::Stop);
@@ -185,11 +201,13 @@ fn read_frames(mut input: impl Read, frames: async_channel::Sender<Frame>) -> io
     }
 }
 
-type Output = (u8, Option<[u8; 17]>);
+type Output = (u8, Vec<u8>);
 
 async fn serve(
     mut frames: async_channel::Receiver<Frame>,
     replies: &async_channel::Sender<Output>,
+    sessions: &mut sessions::Registry,
+    mut failed: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut documents = Documents::default();
     let mut last_serial = 0;
@@ -202,6 +220,8 @@ async fn serve(
             .map(|operation| operation.deadline)
             .min();
         let frame = tokio::select! {
+            biased;
+            _ = failed.changed() => return Err(ErrorKind::BrokenPipe.into()),
             () = replies.closed() => return Err(ErrorKind::BrokenPipe.into()),
             frame = frames.recv() => frame.ok_or(ErrorKind::BrokenPipe)?,
             () = async {
@@ -214,24 +234,44 @@ async fn serve(
                 continue;
             }
         };
+        let permit = replies.try_reserve().map_err(|_| ErrorKind::BrokenPipe)?;
+        // Admission is the final gate read. Failures observed later do not undo it.
+        if *failed.borrow() {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
         let reply = match frame {
             Frame::Stop => return Ok(()),
             Frame::Check(bytes) => {
                 ipc::validate_probe(&bytes).map_err(|_| ErrorKind::PermissionDenied)?;
-                (protocol::ACCEPTED, None)
+                (protocol::ACCEPTED, Vec::new())
             }
             Frame::Control(serial, command) => {
                 if serial <= last_serial {
                     return Err(ErrorKind::InvalidData.into());
                 }
                 last_serial = serial;
+                let reply = documents.apply(serial, command);
+                if let (Reply::Ok, Control::Document(document)) = (reply, command) {
+                    sessions.rotate(document);
+                }
+                (protocol::RESPONSE, reply.encode(serial).to_vec())
+            }
+            Frame::Session(bytes) => {
+                let (serial, document, operation) = protocol::SessionOp::decode(&bytes)?;
+                if serial <= last_serial {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                last_serial = serial;
                 (
-                    protocol::RESPONSE,
-                    Some(documents.apply(serial, command).encode(serial)),
+                    protocol::DATABASE_REPLY,
+                    sessions
+                        .dispatch(serial, document, operation)
+                        .await
+                        .encode(serial),
                 )
             }
         };
-        replies.try_send(reply).map_err(|_| ErrorKind::BrokenPipe)?;
+        permit.send(reply);
     }
 }
 
@@ -250,30 +290,39 @@ fn run() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let sessions = SessionManager::default();
+    let sessions = Arc::new(SessionManager::default());
     let (send, frames) = async_channel::channel(1);
     let (replies, mut receive) = async_channel::channel::<Output>(1);
+    let (fault, failed) = watch::channel(false);
     protocol::ready(&mut output)?;
-    std::thread::Builder::new().spawn(move || read_frames(input, send))?;
+    let read_fault = fault.clone();
+    std::thread::Builder::new().spawn(move || {
+        if read_frames(input, &send).is_err() {
+            read_fault.send_replace(true);
+        }
+    })?;
     timer.set(None)?;
     let writer = std::thread::Builder::new().spawn(move || -> io::Result<()> {
-        while let Some((kind, body)) = receive.blocking_recv() {
-            timer.set(Some(5))?;
-            protocol::send(
-                &mut output,
-                kind,
-                body.as_ref().map_or(&[], |body| &body[..]),
-            )?;
-            timer.set(None)?;
+        let result = (|| {
+            while let Some((kind, body)) = receive.blocking_recv() {
+                timer.set(Some(5))?;
+                protocol::send(&mut output, kind, &body)?;
+                timer.set(None)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            fault.send_replace(true);
         }
-        Ok(())
+        result
     })?;
     let result = runtime.block_on(async {
-        let result = serve(frames, &replies).await;
-        sessions.shutdown().await.map_err(|_| ErrorKind::Other)?;
+        let mut registry = sessions::Registry::new(sessions.clone());
+        let result = serve(frames, &replies, &mut registry, failed).await;
+        registry.shutdown().await?;
         result?;
         replies
-            .try_send((protocol::STOPPED, None))
+            .try_send((protocol::STOPPED, Vec::new()))
             .map_err(|_| ErrorKind::BrokenPipe)?;
         Ok::<_, io::Error>(())
     });
@@ -296,6 +345,24 @@ mod tests {
     use super::*;
     use oxidex_core::{ProfileId, SessionError};
 
+    #[tokio::test]
+    async fn fatal_transport_discards_unadmitted_frame() {
+        let (send, frames) = async_channel::channel(1);
+        let (replies, mut output) = async_channel::channel(1);
+        let (fault, failed) = watch::channel(false);
+        send.try_send(Frame::Check(Zeroizing::new(vec![]))).unwrap();
+        fault.send_replace(true);
+        let mut registry = sessions::Registry::new(Arc::new(SessionManager::default()));
+        assert_eq!(
+            serve(frames, &replies, &mut registry, failed)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert!(output.try_recv().is_err());
+    }
+
     #[test]
     fn pipelined_frames_over_capacity_fail_closed() {
         let (send, mut receive) = async_channel::channel(1);
@@ -309,9 +376,10 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            read_frames(wire.as_slice(), send).unwrap_err().kind(),
+            read_frames(wire.as_slice(), &send).unwrap_err().kind(),
             ErrorKind::BrokenPipe
         );
+        drop(send);
         assert!(matches!(
             receive.try_recv(),
             Ok(Frame::Control(1, Control::Open(1)))

@@ -19,6 +19,82 @@ use windows_sys::Win32::{
     System::{JobObjects::*, ProcessStatus::*, Threading::*},
 };
 
+#[test]
+fn close_and_revocation_during_postgres_startup() {
+    use oxidex_core::SessionState;
+    use protocol::{SessionOp, SessionReply};
+
+    let engine = Engine::launch(Path::new(EXE)).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = format!(
+        r#"{{"connect":{{"profileId":"1","config":{{"host":"127.0.0.1","port":{port},"database":"fixture","username":"fixture","tls":"disable","timeoutMs":15000,"frameBytes":1048576}}}}}}"#
+    );
+    for document in 1..=2 {
+        assert_eq!(engine.control(Control::Document(document)), Ok(Reply::Ok));
+        let SessionReply::Opening(session) = engine
+            .session(
+                document,
+                SessionOp::Open {
+                    profile: 1,
+                    config: config.as_bytes(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected opening")
+        };
+        let start = std::time::Instant::now();
+        let (socket, _) = loop {
+            match listener.accept() {
+                Ok(accepted) => break accepted,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(start.elapsed() < Duration::from_secs(4));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_eq!(
+            engine
+                .session(document, SessionOp::State { session })
+                .unwrap(),
+            SessionReply::State(SessionState::Connecting)
+        );
+        if document == 1 {
+            assert_eq!(
+                engine
+                    .session(document, SessionOp::Close { session })
+                    .unwrap(),
+                SessionReply::Closing
+            );
+            let start = std::time::Instant::now();
+            loop {
+                match engine
+                    .session(document, SessionOp::State { session })
+                    .unwrap()
+                {
+                    SessionReply::State(SessionState::Closed) => break,
+                    SessionReply::State(SessionState::Closing) => {
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    other => panic!("unexpected state {other:?}"),
+                }
+            }
+        } else {
+            assert_eq!(engine.control(Control::Document(3)), Ok(Reply::Ok));
+            assert_eq!(
+                engine.session(3, SessionOp::State { session }).unwrap(),
+                SessionReply::Error(PublicError::Unauthorized)
+            );
+            assert!(engine.shutdown());
+        }
+        drop(socket);
+    }
+}
+
 const EXE: &str = env!("CARGO_BIN_EXE_oxidex-engine");
 const SAMPLE: &[u8] = br#"{"close":{"sessionId":"2"}}"#;
 
@@ -175,9 +251,9 @@ fn authenticated_peer_cannot_grant_itself_database_requests() {
 fn malformed_version_opcode_lengths_and_premature_eof() {
     for bytes in [
         *b"OX\x01\x05\0\0\0\x01",
-        *b"XX\x02\x05\0\0\0\x01",
-        *b"OX\x02\x0b\0\0\0\x01",
-        *b"OX\x02\x07\0\0\0\x01",
+        *b"XX\x05\x05\0\0\0\x01",
+        *b"OX\x05\x0d\0\0\0\x01",
+        *b"OX\x05\x07\0\0\0\x01",
         header(0),
         header(MAX_REQUEST as u32 + 1),
         header(u32::MAX),
@@ -186,7 +262,7 @@ fn malformed_version_opcode_lengths_and_premature_eof() {
         raw.write(&bytes);
         assert_eq!(raw.exit(3000), 1);
     }
-    for prefix in [b"".as_slice(), b"OX", b"OX\x02\x05\0\0\0\x09abc"] {
+    for prefix in [b"".as_slice(), b"OX", b"OX\x05\x05\0\0\0\x09abc"] {
         let mut raw = Raw::connect();
         raw.write(prefix);
         drop(raw.0.stdin.take());
@@ -451,5 +527,981 @@ fn parent_loss_leaves_no_engine() {
     assert_eq!(
         unsafe { WaitForSingleObject(handle.as_raw_handle(), 3000) },
         WAIT_OBJECT_0
+    );
+}
+
+#[test]
+fn native_session_interface_requires_document_and_matching_profile() {
+    use protocol::{SessionOp, SessionReply};
+    let engine = Engine::launch(Path::new(EXE)).unwrap();
+    let request = br#"{"connect":{"profileId":"2","config":{"host":"127.0.0.1","database":"test","username":"test","port":5432,"tls":"disable","timeoutMs":100,"frameBytes":16384}}}"#;
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Open {
+                    profile: 1,
+                    config: request
+                }
+            )
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    assert_eq!(engine.control(Control::Document(1)), Ok(Reply::Ok));
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Open {
+                    profile: 1,
+                    config: request
+                }
+            )
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    let synthetic = created(engine.control(Control::Open(1)).unwrap());
+    assert_eq!(
+        engine
+            .session(1, SessionOp::Close { session: synthetic })
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    assert_eq!(
+        engine.session(1, SessionOp::State { session: 0 }),
+        Err(PublicError::InvalidInput)
+    );
+    assert!(engine.shutdown());
+}
+
+#[test]
+fn reserved_opcode_is_rejected_by_session_protocol() {
+    let mut raw = Raw::connect();
+    let mut body = protocol::SessionOp::State { session: 1 }.encode(1, 1);
+    body[0] = 14;
+    protocol::send(raw.0.stdin.as_mut().unwrap(), protocol::DATABASE, &body).unwrap();
+    assert_eq!(raw.exit(3000), 1);
+}
+
+#[test]
+fn fragmented_reply_rejects_wrong_serial_and_out_of_range_offsets() {
+    let fragment = || protocol::SessionReply::Fragment {
+        event: 1,
+        offset: 8,
+        total: 10,
+        bytes: vec![1, 2],
+    };
+    let mut wire = Vec::new();
+    protocol::send(&mut wire, protocol::DATABASE_REPLY, &fragment().encode(1)).unwrap();
+    assert!(protocol::session_response(&mut wire.as_slice(), 2, 4).is_err());
+    assert_eq!(
+        protocol::session_response(&mut wire.as_slice(), 1, 4).unwrap(),
+        fragment()
+    );
+    let mut malformed = Vec::new();
+    let fragment = protocol::SessionReply::Fragment {
+        event: 1,
+        offset: u32::MAX,
+        total: 10,
+        bytes: vec![1, 2],
+    };
+    protocol::send(
+        &mut malformed,
+        protocol::DATABASE_REPLY,
+        &fragment.encode(1),
+    )
+    .unwrap();
+    assert!(protocol::session_response(&mut malformed.as_slice(), 1, 4).is_err());
+}
+
+#[test]
+#[ignore = "requires the disposable PostgreSQL 17 TLS fixture"]
+fn postgres_17_engine_sessions() {
+    use oxidex_core::SessionState;
+    use protocol::{SessionOp, SessionReply};
+    use std::fmt::Write as _;
+    use zeroize::Zeroizing;
+
+    let input = std::io::stdin();
+    let mut lines = input.lock().lines();
+    let port: u16 = lines
+        .next()
+        .unwrap()
+        .unwrap()
+        .trim_start_matches('\u{feff}')
+        .parse()
+        .unwrap();
+    let ca_path = lines.next().unwrap().unwrap();
+    let password = Zeroizing::new(lines.next().unwrap().unwrap());
+    drop(lines);
+    assert_eq!(password.len(), 64);
+    assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let mut ca = String::new();
+    for byte in std::fs::read(&ca_path).unwrap() {
+        write!(ca, "{byte:02x}").unwrap();
+    }
+    let engine = Engine::launch(Path::new(EXE)).unwrap();
+    assert_eq!(engine.control(Control::Document(1)), Ok(Reply::Ok));
+    let open = |document, profile, secret: &str| {
+        let config = Zeroizing::new(format!(
+            r#"{{"connect":{{"profileId":"{profile}","config":{{"host":"127.0.0.1","port":{port},"database":"oxidex_probe","username":"oxidex_probe","password":"{secret}","tls":"verifyFull","privateCaHex":"{ca}","timeoutMs":5000,"frameBytes":1048576}}}}}}"#
+        ));
+        match engine
+            .session(
+                document,
+                SessionOp::Open {
+                    profile,
+                    config: config.as_bytes(),
+                },
+            )
+            .unwrap()
+        {
+            SessionReply::Opening(id) => id,
+            other => panic!("unexpected open status {other:?}"),
+        }
+    };
+    let wait = |document, session| {
+        let start = std::time::Instant::now();
+        loop {
+            match engine
+                .session(document, SessionOp::State { session })
+                .unwrap()
+            {
+                SessionReply::State(SessionState::Connecting | SessionState::Closing) => {
+                    assert!(start.elapsed() < Duration::from_secs(8));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                reply => break reply,
+            }
+        }
+    };
+    let active_for_loss = || {
+        let session = open(1, 1, &password);
+        let observer = open(1, 2, &password);
+        for id in [session, observer] {
+            assert_eq!(wait(1, id), SessionReply::State(SessionState::Connected));
+        }
+        let sql = "SELECT pg_sleep(3) /* process-loss fixture */";
+        start_sql(&engine, session, serde_json::json!({"script":sql}), 10_000);
+        wait_for_sleep(&engine, 1, observer, sql);
+    };
+    if let Ok(mode) = std::env::var("OXIDEX_POSTGRES_LOSS") {
+        active_for_loss();
+        println!("OXIDEX_PID={}", engine.id());
+        std::io::stdout().flush().unwrap();
+        if mode == "parent" {
+            std::thread::sleep(Duration::from_secs(10));
+            panic!("fixture parent was not terminated");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while engine.running() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.probe(SAMPLE), Err(PublicError::Unavailable));
+        assert!(!engine.shutdown());
+        return;
+    }
+    let first: Vec<_> = (0..5).map(|_| open(1, 1, &password)).collect();
+    for &session in &first {
+        assert_eq!(
+            wait(1, session),
+            SessionReply::State(SessionState::Connected)
+        );
+    }
+    assert_eq!(
+        wait(1, open(1, 1, &password)),
+        SessionReply::Error(PublicError::LimitExceeded)
+    );
+    assert_eq!(
+        wait(1, open(1, 2, "invalid")),
+        SessionReply::Error(PublicError::Authentication)
+    );
+    let other = open(1, 2, &password);
+    assert_eq!(wait(1, other), SessionReply::State(SessionState::Connected));
+    assert_eq!(
+        engine
+            .session(2, SessionOp::Close { session: other })
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    assert_eq!(
+        engine
+            .session(1, SessionOp::Close { session: first[0] })
+            .unwrap(),
+        SessionReply::Closing
+    );
+    assert_eq!(wait(1, first[0]), SessionReply::State(SessionState::Closed));
+    let replacement = open(1, 1, &password);
+    assert_eq!(
+        wait(1, replacement),
+        SessionReply::State(SessionState::Connected)
+    );
+    let mut extra_sessions = Vec::new();
+    for profile in 3..=16 {
+        let session = open(1, profile, &password);
+        assert_eq!(
+            wait(1, session),
+            SessionReply::State(SessionState::Connected)
+        );
+        extra_sessions.push(session);
+    }
+    let extra = br#"{"connect":{"profileId":"17","config":{"host":"127.0.0.1","database":"unused","username":"unused","port":1,"tls":"disable","timeoutMs":100,"frameBytes":1048576}}}"#;
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Open {
+                    profile: 17,
+                    config: extra
+                }
+            )
+            .unwrap(),
+        SessionReply::Error(PublicError::LimitExceeded)
+    );
+    check_query_capacity(&engine, &extra_sessions[..5]);
+    for session in extra_sessions.into_iter().skip(5) {
+        assert_eq!(
+            engine.session(1, SessionOp::Close { session }).unwrap(),
+            SessionReply::Closing
+        );
+        assert_eq!(wait(1, session), SessionReply::State(SessionState::Closed));
+    }
+    let disconnected = open(1, 3, &password);
+    assert_eq!(
+        wait(1, disconnected),
+        SessionReply::State(SessionState::Connected)
+    );
+    check_real_execution(&engine, replacement, other, disconnected);
+    check_streaming(&engine, first[1], first[2], first[3], first[4]);
+    let active = start_sql(
+        &engine,
+        replacement,
+        serde_json::json!({"script":"SELECT pg_sleep(20)"}),
+        30_000,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (row, terminal, _) = execute_sql(
+            &engine,
+            first[1],
+            serde_json::json!({
+                "statement": {
+                    "text": "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(20)' AND wait_event = 'PgSleep')",
+                    "parameters": []
+                }
+            }),
+            2000,
+        );
+        assert_eq!(terminal["outcome"], "succeeded");
+        if row.unwrap()[0]["bool"] == true {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected an active PostgreSQL query before revocation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(engine.control(Control::Document(2)), Ok(Reply::Ok));
+    assert_eq!(
+        engine
+            .session(1, SessionOp::State { session: other })
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    assert_eq!(
+        engine
+            .session(2, SessionOp::Close { session: other })
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    assert_eq!(
+        engine
+            .session(
+                2,
+                SessionOp::Poll {
+                    session: replacement,
+                    query: active
+                }
+            )
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    let fresh = open(2, 3, &password);
+    let observer = open(2, 4, &password);
+    assert_eq!(wait(2, fresh), SessionReply::State(SessionState::Connected));
+    assert_eq!(
+        wait(2, observer),
+        SessionReply::State(SessionState::Connected)
+    );
+    start_for(
+        &engine,
+        2,
+        fresh,
+        serde_json::json!({"script":"SELECT pg_sleep(21)"}),
+        30_000,
+    );
+    wait_for_sleep(&engine, 2, observer, "SELECT pg_sleep(21)");
+    let start = std::time::Instant::now();
+    assert!(engine.shutdown());
+    println!(
+        "Active shutdown confirmed in {} ms",
+        start.elapsed().as_millis()
+    );
+    assert!(!engine.running());
+    check_postgres_process_loss(port, &ca_path, &password);
+}
+
+fn check_query_capacity(engine: &Engine, sessions: &[u64]) {
+    use oxidex_core::{SessionState, execution::CancelStatus};
+    use protocol::{SessionOp, SessionReply};
+    use serde_json::json;
+
+    let sql = "SELECT pg_sleep(20) /* capacity fixture */";
+    let query = start_sql(engine, sessions[0], json!({"script":sql}), 30_000);
+    wait_for_sleep(engine, 1, sessions[4], sql);
+    let other_query = start_sql(engine, sessions[1], json!({"script":sql}), 30_000);
+    assert_ne!(query, other_query);
+    for op in [
+        SessionOp::Poll {
+            session: sessions[1],
+            query,
+        },
+        SessionOp::Cancel {
+            session: sessions[1],
+            query,
+        },
+        SessionOp::Abandon {
+            session: sessions[1],
+            query,
+        },
+        SessionOp::Report {
+            session: sessions[1],
+            query,
+        },
+    ] {
+        assert_eq!(
+            engine.session(1, op).unwrap(),
+            SessionReply::Error(PublicError::Unauthorized)
+        );
+    }
+    for &session in &sessions[2..4] {
+        start_sql(engine, session, json!({"script":sql}), 30_000);
+    }
+    let request = serde_json::to_vec(&json!({
+        "execute": {"sessionId":sessions[4].to_string(), "requestId":"1", "sql":{"script":"SELECT 1"},
+            "options":{"timeoutMs":2000,"maxRows":10,"maxBytes":1024,"batchRows":1}}
+    })).unwrap();
+    let spare = SessionOp::Execute {
+        session: sessions[4],
+        request: &request,
+    };
+    assert_eq!(
+        engine.session(1, spare).unwrap(),
+        SessionReply::Error(PublicError::Busy)
+    );
+    assert!(matches!(
+        engine
+            .session(
+                1,
+                SessionOp::Cancel {
+                    session: sessions[0],
+                    query
+                }
+            )
+            .unwrap(),
+        SessionReply::Cancellation(CancelStatus::Requested(_))
+    ));
+    assert_eq!(
+        engine.session(1, spare).unwrap(),
+        SessionReply::Error(PublicError::Busy)
+    );
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Abandon {
+                    session: sessions[0],
+                    query
+                }
+            )
+            .unwrap(),
+        SessionReply::Abandoned
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        match engine
+            .session(
+                1,
+                SessionOp::Report {
+                    session: sessions[0],
+                    query,
+                },
+            )
+            .unwrap()
+        {
+            SessionReply::Pending => {}
+            SessionReply::Terminal(bytes) => {
+                let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(report["deliveryComplete"], false);
+                assert_eq!(report["transportOutputOmitted"], true);
+                break;
+            }
+            reply => panic!("unexpected abandonment report {reply:?}"),
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for &session in &sessions[..4] {
+        assert_eq!(
+            engine.session(1, SessionOp::Close { session }).unwrap(),
+            SessionReply::Closing
+        );
+        loop {
+            let state = engine.session(1, SessionOp::State { session }).unwrap();
+            if state == SessionReply::State(SessionState::Closed) {
+                break;
+            }
+            assert_eq!(state, SessionReply::State(SessionState::Closing));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if session == sessions[0] {
+            let (_, terminal, _) =
+                execute_sql(engine, sessions[4], json!({"script":"SELECT 1"}), 2000);
+            assert_eq!(terminal["outcome"], "succeeded");
+        }
+    }
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Close {
+                    session: sessions[4]
+                }
+            )
+            .unwrap(),
+        SessionReply::Closing
+    );
+}
+
+fn check_postgres_process_loss(port: u16, ca_path: &str, password: &str) {
+    for kill_parent in [false, true] {
+        let mut host = Raw(Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "postgres_17_engine_sessions",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(
+                "OXIDEX_POSTGRES_LOSS",
+                if kill_parent { "parent" } else { "engine" },
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap());
+        writeln!(
+            host.0.stdin.take().unwrap(),
+            "{port}\n{ca_path}\n{password}"
+        )
+        .unwrap();
+        let mut output = BufReader::new(host.0.stdout.take().unwrap());
+        let id = (&mut output)
+            .lines()
+            .find_map(|line| {
+                line.unwrap()
+                    .split_once("OXIDEX_PID=")
+                    .and_then(|(_, id)| id.parse().ok())
+            })
+            .expect("host reported an active query before process loss");
+        let handle = watch(id, PROCESS_TERMINATE);
+        if kill_parent {
+            host.0.kill().unwrap();
+            host.0.wait().unwrap();
+        } else {
+            assert_ne!(unsafe { TerminateProcess(handle.as_raw_handle(), 4) }, 0);
+        }
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 3000) },
+            WAIT_OBJECT_0
+        );
+        if !kill_parent {
+            assert_eq!(host.exit(6000), 0);
+        }
+    }
+    println!("Engine and parent loss each confirmed after PostgreSQL observed an active query.");
+}
+
+fn start_for(
+    engine: &Engine,
+    document: u64,
+    session: u64,
+    sql: serde_json::Value,
+    timeout_ms: u32,
+) -> u64 {
+    use protocol::{SessionOp, SessionReply};
+    let request = serde_json::to_vec(&serde_json::json!({
+        "execute": {"sessionId":session.to_string(), "requestId":"9007199254740993", "sql":sql,
+             "options":{"timeoutMs":timeout_ms,"maxRows":1000,"maxBytes":16777216,"batchRows":1}}
+    }))
+    .unwrap();
+    let op = SessionOp::Execute {
+        session,
+        request: &request,
+    };
+    assert_eq!(
+        engine.session(99, op).unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    let SessionReply::Started(query) = engine.session(document, op).unwrap() else {
+        panic!("failed to start execution");
+    };
+    query
+}
+
+fn start_sql(engine: &Engine, session: u64, sql: serde_json::Value, timeout_ms: u32) -> u64 {
+    start_for(engine, 1, session, sql, timeout_ms)
+}
+
+fn execute_sql(
+    engine: &Engine,
+    session: u64,
+    sql: serde_json::Value,
+    timeout_ms: u32,
+) -> (Option<serde_json::Value>, serde_json::Value, bool) {
+    execute_for(engine, 1, session, sql, timeout_ms)
+}
+
+fn execute_for(
+    engine: &Engine,
+    document: u64,
+    session: u64,
+    sql: serde_json::Value,
+    timeout_ms: u32,
+) -> (Option<serde_json::Value>, serde_json::Value, bool) {
+    use protocol::{SessionOp, SessionReply};
+    let query = start_for(engine, document, session, sql, timeout_ms);
+    let report = SessionOp::Report { session, query };
+    assert_eq!(
+        engine
+            .session(
+                document,
+                SessionOp::Poll {
+                    session,
+                    query: query + 1
+                }
+            )
+            .unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    let mut row = None;
+    let mut omitted = false;
+    let mut fragment = Vec::new();
+    let mut fragment_event = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "execution did not reach terminal"
+        );
+        let bytes = match engine
+            .session(document, SessionOp::Poll { session, query })
+            .unwrap()
+        {
+            SessionReply::Event(bytes) => {
+                assert!(fragment.is_empty());
+                bytes
+            }
+            SessionReply::Fragment {
+                event,
+                offset,
+                total,
+                bytes,
+            } => {
+                if offset == 0 {
+                    assert!(fragment.is_empty() && event > fragment_event);
+                    fragment_event = event;
+                }
+                assert_eq!(event, fragment_event);
+                assert_eq!(offset as usize, fragment.len());
+                fragment.extend_from_slice(&bytes);
+                if fragment.len() < total as usize {
+                    continue;
+                }
+                assert_eq!(fragment.len(), total as usize);
+                std::mem::take(&mut fragment)
+            }
+            SessionReply::Omitted => {
+                omitted = true;
+                continue;
+            }
+            SessionReply::Pending => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            SessionReply::End => {
+                assert!(fragment.is_empty());
+                break;
+            }
+            other => panic!("unexpected poll state {other:?}"),
+        };
+        let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(event["queryId"], query.to_string());
+        assert_eq!(event["requestId"], "9007199254740993");
+        if let Some(batch) = event["kind"].get("batch") {
+            row = Some(batch["rows"][0].clone());
+        }
+    }
+    let SessionReply::Terminal(data) = engine.session(document, report).unwrap() else {
+        panic!("missing terminal report")
+    };
+    let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(data["event"]["queryId"], query.to_string());
+    assert_eq!(data["transportOutputOmitted"], omitted);
+    assert_eq!(
+        engine.session(document, report).unwrap(),
+        SessionReply::Error(PublicError::Unauthorized)
+    );
+    (row, data["event"]["kind"]["terminal"].clone(), omitted)
+}
+
+fn check_real_execution(engine: &Engine, session: u64, timeout_session: u64, disconnected: u64) {
+    use serde_json::json;
+    let statement = |text: &str| json!({"statement": {"text":text, "parameters":[]}});
+    let script = |text: &str| json!({"script":text});
+    let bind = json!([
+        {"numeric":"12345678901234567890.00100"}, {"bigInt":"9223372036854775807"},
+        {"text":"Olá 🦀"}, {"bytea":"00ff80"}, null, {"json":"{\"integer\":9007199254740993}"},
+        {"array":{"dimensions":[{"lowerBound":-2,"length":2}],"elements":[{"int32":42},null]}}
+    ]);
+    let (row, terminal, omitted) = execute_sql(
+        engine,
+        session,
+        json!({
+          "statement":{"text":"SELECT $1::numeric, $2::int8, $3::text, $4::bytea, $5::text, $6::json, $7::int4[]",
+                       "parameters":bind}
+        }),
+        4000,
+    );
+    assert!(!omitted);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let row = row.unwrap();
+    for index in [0, 1, 3, 4, 6] {
+        assert_eq!(row[index], bind[index]);
+    }
+    assert_eq!(
+        row[2],
+        json!({"unverifiedText":{"format":"text","view":{"uninterpreted":"4f6cc3a120f09fa680"}}})
+    );
+    assert!(row[5].to_string().contains("9007199254740993"));
+    let (_, begin, _) = execute_sql(engine, session, script("BEGIN; SELECT 1;"), 4000);
+    assert_eq!(begin["report"]["transaction"], "inTransaction");
+    let (_, error, _) = execute_sql(engine, session, statement("SELECT 1/0"), 4000);
+    assert_eq!(error["report"]["sqlstate"], "22012");
+    assert_eq!(error["report"]["transaction"], "failedTransaction");
+    assert!(!error.to_string().contains("division by zero"));
+    let (_, rollback, _) = execute_sql(engine, session, script("ROLLBACK"), 4000);
+    assert_eq!(rollback["report"]["transaction"], "idle");
+    let (large, terminal, omitted) = execute_sql(
+        engine,
+        session,
+        statement("SELECT decode(repeat('abcd', 200000), 'hex')"),
+        4000,
+    );
+    assert!(!omitted);
+    assert_eq!(terminal["outcome"], "succeeded");
+    assert_eq!(
+        large.unwrap()[0]["bytea"].as_str().unwrap(),
+        "abcd".repeat(200000)
+    );
+    println!("Lossless fragmented BYTEA: 400000 raw bytes and 800000 hex bytes.");
+    let (large, terminal, omitted) = execute_sql(
+        engine,
+        session,
+        statement("SELECT ARRAY[repeat('a', 280000), repeat('b', 280000)]"),
+        4000,
+    );
+    assert!(!omitted);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let array = large.unwrap();
+    let values = &array[0]["array"]["elements"];
+    assert_eq!(values[0]["text"].as_str().unwrap(), "a".repeat(280000));
+    assert_eq!(values[1]["text"].as_str().unwrap(), "b".repeat(280000));
+    println!("Lossless fragmented array: two 280000-byte elements.");
+    let (_, timeout, _) = execute_sql(
+        engine,
+        timeout_session,
+        statement("SELECT pg_sleep(3)"),
+        250,
+    );
+    assert_eq!(timeout["report"]["cancellation"], "timeout");
+    assert!(timeout["outcome"] == "cancelled" || timeout["outcome"].get("unknown").is_some());
+    let (_, lost, _) = execute_sql(
+        engine,
+        disconnected,
+        script("SELECT pg_terminate_backend(pg_backend_pid())"),
+        4000,
+    );
+    assert!(lost["outcome"].get("unknown").is_some());
+    assert_eq!(lost["report"]["transaction"], "unknown");
+}
+
+fn wait_for_sleep(engine: &Engine, document: u64, observer: u64, sql: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let (row, terminal, _) = execute_for(
+            engine,
+            document,
+            observer,
+            serde_json::json!({
+                "statement": {
+                    "text": "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE query = $1 AND wait_event = 'PgSleep')",
+                    "parameters": [{"text":sql}]
+                }
+            }),
+            2000,
+        );
+        assert_eq!(terminal["outcome"], "succeeded");
+        if row.unwrap()[0]["bool"] == true {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected an active PostgreSQL query"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn check_streaming(engine: &Engine, observer: u64, paused: u64, natural: u64, abandoned: u64) {
+    use oxidex_core::execution::{CancelOrigin, CancelStatus};
+    use protocol::{SessionOp, SessionReply};
+    use serde_json::{Value, json};
+
+    let first_fragment = |session, query| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut prefix = Vec::new();
+        loop {
+            let reply = engine
+                .session(1, SessionOp::Poll { session, query })
+                .unwrap();
+            match reply {
+                SessionReply::Pending => {}
+                SessionReply::Event(bytes) => {
+                    let event: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(event["queryId"], query.to_string());
+                    prefix.push(event["kind"].clone());
+                }
+                SessionReply::Fragment {
+                    offset: 0,
+                    event,
+                    total,
+                    bytes,
+                } => {
+                    assert_eq!(event, 3);
+                    assert_eq!(prefix.len(), 2);
+                    assert_eq!(prefix[0], "started");
+                    assert_eq!(prefix[1]["described"]["command"], "0");
+                    break (event, total, bytes);
+                }
+                other => panic!("unexpected first fragment {other:?}"),
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let report = |session, query| -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match engine
+                .session(1, SessionOp::Report { session, query })
+                .unwrap()
+            {
+                SessionReply::Pending => {}
+                SessionReply::Terminal(report) => break serde_json::from_slice(&report).unwrap(),
+                other => panic!("unexpected report {other:?}"),
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let query = start_sql(
+        engine,
+        natural,
+        json!({"script":"SELECT repeat('x', 350000)"}),
+        10_000,
+    );
+    let (event, total, mut payload) = first_fragment(natural, query);
+    let process = watch(engine.id(), PROCESS_QUERY_INFORMATION | PROCESS_VM_READ);
+    let mut memory = PROCESS_MEMORY_COUNTERS::default();
+    assert_ne!(
+        unsafe {
+            K32GetProcessMemoryInfo(
+                process.as_raw_handle(),
+                &mut memory,
+                size_of_val(&memory) as u32,
+            )
+        },
+        0
+    );
+    let early = report(natural, query);
+    assert_eq!(early["deliveryComplete"], false);
+    let mut fragments = 1;
+    let mut completed = false;
+    let started = std::time::Instant::now();
+    loop {
+        let reply = engine
+            .session(
+                1,
+                SessionOp::Poll {
+                    session: natural,
+                    query,
+                },
+            )
+            .unwrap();
+        match reply {
+            SessionReply::Fragment {
+                event: actual,
+                offset,
+                total: declared,
+                bytes,
+            } => {
+                assert!(!completed);
+                assert_eq!(
+                    (actual, offset, declared),
+                    (event, payload.len() as u32, total)
+                );
+                payload.extend(bytes);
+                fragments += 1;
+            }
+            SessionReply::Pending => {}
+            SessionReply::Event(bytes) => {
+                assert_eq!(payload.len(), total as usize);
+                assert!(!completed);
+                let event: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(event["queryId"], query.to_string());
+                assert_eq!(event["kind"]["commandComplete"]["command"], "0");
+                completed = true;
+            }
+            SessionReply::End => {
+                assert!(completed);
+                break;
+            }
+            other => panic!("unexpected resumed poll {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    assert_eq!(payload.len(), total as usize);
+    let batch: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(batch["queryId"], query.to_string());
+    assert_eq!(batch["kind"]["batch"]["command"], "0");
+    assert_eq!(
+        batch["kind"]["batch"]["rows"][0][0]["scriptField"],
+        "x".repeat(350000)
+    );
+    assert_eq!(report(natural, query)["deliveryComplete"], true);
+    println!(
+        "Slow consumer reassembled {total} bytes in {fragments} fragments. Engine peak working set at pause: {} bytes.",
+        memory.PeakWorkingSetSize
+    );
+
+    let stalled = start_sql(
+        engine,
+        natural,
+        json!({"script":"SELECT generate_series(1,500)"}),
+        15_000,
+    );
+    let stalled_report = report(natural, stalled);
+    assert_eq!(stalled_report["deliveryComplete"], false);
+    assert_eq!(
+        stalled_report["event"]["kind"]["terminal"]["report"]["outputComplete"],
+        false
+    );
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Abandon {
+                    session: natural,
+                    query: stalled
+                }
+            )
+            .unwrap(),
+        SessionReply::Abandoned
+    );
+    assert_eq!(report(natural, stalled)["transportOutputOmitted"], true);
+
+    let command = "SELECT CASE WHEN n = 1 THEN repeat('p', 370000) ELSE pg_sleep(22)::text END FROM generate_series(1, 2) AS n";
+    let query = start_sql(
+        engine,
+        paused,
+        json!({"statement":{"text":command,"parameters":[]}}),
+        30_000,
+    );
+    first_fragment(paused, query);
+    wait_for_sleep(engine, 1, observer, command);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Cancel {
+                    session: paused,
+                    query
+                }
+            )
+            .unwrap(),
+        SessionReply::Cancellation(CancelStatus::Requested(CancelOrigin::User))
+    );
+    let early = report(paused, query);
+    assert_eq!(early["deliveryComplete"], false);
+    assert_eq!(
+        early["event"]["kind"]["terminal"]["report"]["cancellation"],
+        "user"
+    );
+    let outcome = &early["event"]["kind"]["terminal"]["outcome"];
+    assert!(outcome == "cancelled" || outcome.get("unknown").is_some());
+    println!(
+        "Cancellation report while paused in {} ms",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Abandon {
+                    session: paused,
+                    query
+                }
+            )
+            .unwrap(),
+        SessionReply::Abandoned
+    );
+    assert_eq!(report(paused, query)["transportOutputOmitted"], true);
+
+    let command = "SELECT pg_sleep(23)";
+    let query = start_sql(engine, abandoned, json!({"script":command}), 30_000);
+    wait_for_sleep(engine, 1, observer, command);
+    assert_eq!(
+        engine
+            .session(
+                1,
+                SessionOp::Abandon {
+                    session: abandoned,
+                    query
+                }
+            )
+            .unwrap(),
+        SessionReply::Abandoned
+    );
+    let discarded = report(abandoned, query);
+    assert_eq!(discarded["deliveryComplete"], false);
+    assert_eq!(
+        discarded["event"]["kind"]["terminal"]["report"]["cancellation"],
+        "user"
     );
 }

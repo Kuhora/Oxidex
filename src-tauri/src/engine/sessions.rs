@@ -1,0 +1,648 @@
+use oxidex_core::{
+    ProfileId, SessionId, SessionManager, SessionState,
+    execution::{
+        ExecutionEvent, ExecutionEventKind, ExecutionReport, ExecutionStream, SessionDisposition,
+        TextInterpretation,
+    },
+};
+use oxidex_desktop::{
+    ipc::{self, PublicError},
+    protocol::{SessionOp, SessionReply},
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+const SESSION_LIMIT: usize = 20;
+const QUERY_LIMIT: usize = 4;
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+const CLEANUP_BUDGET: Duration = Duration::from_millis(8100);
+type Completion = oneshot::Receiver<Result<(), PublicError>>;
+
+enum Transition {
+    Opening(Completion),
+    Ready,
+    Closing { completion: Completion, query: bool },
+    Closed,
+    CloseFailed { error: PublicError, query: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revoked_closed_state_does_not_hide_pending_or_failed_cleanup() {
+        let mut registry = Registry::new(Arc::new(SessionManager::default()));
+        let core_profile = ProfileId::new();
+        let id = registry.manager.create_session(core_profile).unwrap();
+        registry.manager.close(id).await.unwrap();
+        let (sender, receiver) = oneshot::channel();
+        registry.document = 2;
+        registry.sessions.insert(
+            1,
+            Session {
+                document: 1,
+                profile: 1,
+                core_profile,
+                id,
+                transition: Transition::Closing {
+                    completion: receiver,
+                    query: false,
+                },
+                query: None,
+            },
+        );
+        registry.reap_closures();
+        assert_eq!(registry.sessions.len(), 1);
+        sender.send(Err(PublicError::Shutdown)).unwrap();
+        registry.reap_closures();
+        assert!(registry.sessions.is_empty());
+        assert!(registry.shutdown().await.is_err());
+        assert!(matches!(
+            registry.manager.create_session(core_profile),
+            Err(oxidex_core::SessionError::ShuttingDown)
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_and_revoked_queries_hold_capacity_until_completion() {
+        let manager = Arc::new(SessionManager::default());
+        let mut registry = Registry::new(manager.clone());
+        registry.document = 2;
+        let core_profile = ProfileId::new();
+        let mut pending = Vec::new();
+        for serial in 1..=4 {
+            let id = manager.create_session(core_profile).unwrap();
+            manager.close(id).await.unwrap();
+            let (sender, completion) = oneshot::channel();
+            pending.push(sender);
+            registry.sessions.insert(
+                serial,
+                Session {
+                    document: if serial == 4 { 2 } else { 1 },
+                    profile: 1,
+                    core_profile,
+                    id,
+                    transition: Transition::Closing {
+                        completion,
+                        query: true,
+                    },
+                    query: None,
+                },
+            );
+        }
+        registry.sessions.insert(
+            5,
+            Session {
+                document: 2,
+                profile: 1,
+                core_profile,
+                id: manager.create_session(core_profile).unwrap(),
+                transition: Transition::Ready,
+                query: None,
+            },
+        );
+        let execute = SessionOp::Execute {
+            session: 5,
+            request: b"{}",
+        };
+        assert_eq!(
+            registry.dispatch(6, 2, execute).await,
+            SessionReply::Error(PublicError::Busy)
+        );
+        pending.pop().unwrap().send(Ok(())).unwrap();
+        assert_eq!(
+            registry.dispatch(7, 2, execute).await,
+            SessionReply::Error(PublicError::InvalidInput)
+        );
+        assert_eq!(
+            registry
+                .dispatch(8, 2, SessionOp::State { session: 4 })
+                .await,
+            SessionReply::State(SessionState::Closed),
+        );
+    }
+
+    #[tokio::test]
+    async fn global_shutdown_starts_while_individual_confirmation_is_pending() {
+        let manager = Arc::new(SessionManager::default());
+        let mut registry = Registry::new(manager.clone());
+        let core_profile = ProfileId::new();
+        let id = manager.create_session(core_profile).unwrap();
+        let (sender, completion) = oneshot::channel();
+        registry.sessions.insert(
+            1,
+            Session {
+                document: 1,
+                profile: 1,
+                core_profile,
+                id,
+                transition: Transition::Closing {
+                    completion,
+                    query: true,
+                },
+                query: None,
+            },
+        );
+        let observe = async {
+            while manager.state(id) != SessionState::Closed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sender.send(Err(PublicError::Shutdown)).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(registry.shutdown(), observe)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+}
+
+struct Session {
+    document: u64,
+    profile: u64,
+    core_profile: ProfileId,
+    id: SessionId,
+    transition: Transition,
+    query: Option<Query>,
+}
+
+struct Query {
+    stream: ExecutionStream,
+    terminal: Option<(ExecutionEvent, ExecutionReport)>,
+    fragment: Option<Fragment>,
+    event: u64,
+    drained: bool,
+    omitted: bool,
+    abandoned: bool,
+}
+
+struct Fragment {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+#[derive(Default)]
+struct EventBuffer(Vec<u8>);
+
+impl Write for EventBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        use oxidex_desktop::protocol::MAX_ENCODED_EVENT;
+        let used = self.0.len();
+        let required = used
+            .checked_add(data.len())
+            .filter(|&required| required <= MAX_ENCODED_EVENT)
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        if required > self.0.capacity() {
+            let capacity = self
+                .0
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .clamp(256, MAX_ENCODED_EVENT);
+            self.0
+                .try_reserve_exact(capacity - used)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Query {
+    fn fragment(&mut self) -> Option<SessionReply> {
+        let fragment = self.fragment.as_mut()?;
+        let total = fragment.bytes.len();
+        let offset = fragment.offset;
+        let end = total.min(offset + oxidex_desktop::protocol::MAX_FRAGMENT);
+        let reply = SessionReply::Fragment {
+            event: self.event,
+            offset: offset as u32,
+            total: total as u32,
+            bytes: fragment.bytes[offset..end].to_vec(),
+        };
+        fragment.offset = end;
+        if end == total {
+            self.fragment = None;
+        }
+        Some(reply)
+    }
+
+    async fn poll(&mut self) -> Result<SessionReply, PublicError> {
+        if self.drained || self.abandoned {
+            return Ok(SessionReply::End);
+        }
+        if let Some(fragment) = self.fragment() {
+            return Ok(fragment);
+        }
+        let next = tokio::select! {
+            biased;
+            next = self.stream.recv() => next,
+            () = std::future::ready(()) => return Ok(SessionReply::Pending),
+        };
+        let next = next.ok_or(PublicError::Protocol)?;
+        if matches!(next.kind, ExecutionEventKind::Terminal(_)) {
+            self.terminal = Some((next, *self.stream.report().ok_or(PublicError::Protocol)?));
+            self.drained = true;
+            return Ok(SessionReply::End);
+        }
+        self.event = self.event.checked_add(1).ok_or(PublicError::Protocol)?;
+        let event = ipc::output::event(&next, None, TextInterpretation::PreserveBytes)?;
+        let mut bytes = EventBuffer::default();
+        if let Err(error) = serde_json::to_writer(&mut bytes, &event) {
+            self.omitted = true;
+            if error.io_error_kind() != Some(io::ErrorKind::FileTooLarge) {
+                return Err(PublicError::Unavailable);
+            }
+            return Ok(SessionReply::Omitted);
+        }
+        if bytes.0.len() <= oxidex_desktop::protocol::MAX_EVENT {
+            return Ok(SessionReply::Event(bytes.0));
+        }
+        self.fragment = Some(Fragment {
+            bytes: bytes.0,
+            offset: 0,
+        });
+        self.fragment().ok_or(PublicError::Protocol)
+    }
+
+    fn report(&mut self) -> Result<SessionReply, PublicError> {
+        if self.terminal.is_none() {
+            self.terminal = self.stream.try_terminal();
+        }
+        let Some((event, report)) = &self.terminal else {
+            return Ok(SessionReply::Pending);
+        };
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Terminal<'a> {
+            event: ipc::output::Event<'a>,
+            transport_output_omitted: bool,
+            delivery_complete: bool,
+        }
+        let event = ipc::output::event(event, Some(*report), TextInterpretation::PreserveBytes)?;
+        let bytes = serde_json::to_vec(&Terminal {
+            event,
+            transport_output_omitted: self.omitted || self.abandoned,
+            delivery_complete: self.drained
+                && !self.omitted
+                && !self.abandoned
+                && report.output_complete,
+        })
+        .map_err(|_| PublicError::Protocol)?;
+        Ok(SessionReply::Terminal(bytes))
+    }
+
+    async fn wait_for_cancellation(mut self) {
+        if self.terminal.is_some() {
+            return;
+        }
+        self.fragment.take();
+        let _ = tokio::time::timeout(CANCEL_GRACE, async {
+            while let Some(event) = self.stream.recv().await {
+                if matches!(event.kind, ExecutionEventKind::Terminal(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+}
+
+pub struct Registry {
+    manager: Arc<SessionManager>,
+    document: u64,
+    sessions: BTreeMap<u64, Session>,
+    cleanup_failed: Arc<AtomicBool>,
+}
+
+impl Registry {
+    pub fn new(manager: Arc<SessionManager>) -> Self {
+        Self {
+            manager,
+            document: 0,
+            sessions: BTreeMap::new(),
+            cleanup_failed: Arc::default(),
+        }
+    }
+
+    pub fn rotate(&mut self, document: u64) {
+        self.document = document;
+        for session in self.sessions.values_mut() {
+            Self::close(&self.manager, session);
+        }
+    }
+
+    fn close(manager: &Arc<SessionManager>, session: &mut Session) {
+        if matches!(
+            session.transition,
+            Transition::Closing { .. } | Transition::Closed
+        ) {
+            return;
+        }
+        let manager = manager.clone();
+        let query = session.query.take();
+        if let Some(query) = &query {
+            manager.cancel(session.id, query.stream.query_id());
+        }
+        let id = session.id;
+        let (send, receive) = oneshot::channel();
+        let query_held = query.is_some()
+            || matches!(
+                session.transition,
+                Transition::CloseFailed { query: true, .. }
+            );
+        let previous = std::mem::replace(
+            &mut session.transition,
+            Transition::Closing {
+                completion: receive,
+                query: query_held,
+            },
+        );
+        tokio::spawn(async move {
+            if let Some(query) = query {
+                query.wait_for_cancellation().await;
+            }
+            let closing = manager.close(id);
+            let result = if let Transition::Opening(opening) = previous {
+                let (closed, opened) = tokio::join!(closing, opening);
+                closed
+                    .map_err(PublicError::from)
+                    .and_then(|()| opened.map(|_| ()).map_err(|_| PublicError::Unavailable))
+            } else {
+                closing.await.map_err(PublicError::from)
+            };
+            let _ = send.send(result);
+        });
+    }
+
+    fn reap_closures(&mut self) {
+        self.sessions.retain(|_, session| {
+            if let Transition::Closing { completion, query } = &mut session.transition {
+                match completion.try_recv() {
+                    Ok(Ok(())) => session.transition = Transition::Closed,
+                    Err(oneshot::error::TryRecvError::Empty) => return true,
+                    result => {
+                        self.cleanup_failed.store(true, Ordering::Release);
+                        session.transition = Transition::CloseFailed {
+                            error: result
+                                .ok()
+                                .and_then(Result::err)
+                                .unwrap_or(PublicError::Unavailable),
+                            query: *query,
+                        };
+                    }
+                }
+            }
+            session.document == self.document
+                || (!matches!(session.transition, Transition::Closed)
+                    && self.manager.state(session.id) != SessionState::Closed)
+        });
+    }
+
+    async fn confirm_closures(&mut self) -> bool {
+        for session in self.sessions.values_mut() {
+            if let Transition::Closing { completion, .. } = &mut session.transition
+                && !matches!(completion.await, Ok(Ok(())))
+            {
+                self.cleanup_failed.store(true, Ordering::Release);
+            }
+        }
+        !self.cleanup_failed.load(Ordering::Acquire)
+    }
+
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        let manager = self.manager.clone();
+        let start = tokio::time::Instant::now();
+        self.rotate(0);
+        let mut closes = std::pin::pin!(self.confirm_closures());
+        // Allow cancellation to reach PostgreSQL before globally stopping the sessions.
+        let early = tokio::time::timeout_at(start + CANCEL_GRACE, closes.as_mut()).await;
+        let confirmed = tokio::time::timeout_at(start + CLEANUP_BUDGET, async {
+            let (individual, global) = tokio::join!(
+                async {
+                    match early {
+                        Ok(result) => result,
+                        Err(_) => closes.await,
+                    }
+                },
+                manager.shutdown(),
+            );
+            individual && global.is_ok()
+        })
+        .await;
+        if !matches!(confirmed, Ok(true)) {
+            eprintln!("Native session cleanup is unconfirmed.");
+            return Err(io::ErrorKind::Other.into());
+        }
+        Ok(())
+    }
+
+    pub async fn dispatch(
+        &mut self,
+        serial: u64,
+        document: u64,
+        op: SessionOp<'_>,
+    ) -> SessionReply {
+        self.apply(serial, document, op)
+            .await
+            .unwrap_or_else(SessionReply::Error)
+    }
+
+    async fn apply(
+        &mut self,
+        serial: u64,
+        document: u64,
+        op: SessionOp<'_>,
+    ) -> Result<SessionReply, PublicError> {
+        if document == 0 || document != self.document {
+            return Err(PublicError::Unauthorized);
+        }
+        self.reap_closures();
+        match op {
+            SessionOp::Open { profile, config } => {
+                if self.sessions.len() >= SESSION_LIMIT {
+                    return Err(PublicError::LimitExceeded);
+                }
+                let config = ipc::native_config(config, profile)?;
+                let core_profile = self
+                    .sessions
+                    .values()
+                    .find(|s| s.profile == profile)
+                    .map_or_else(ProfileId::new, |s| s.core_profile);
+                let id = self.manager.create_session(core_profile)?;
+                let manager = self.manager.clone();
+                let (send, receive) = oneshot::channel();
+                let cleanup_failed = self.cleanup_failed.clone();
+                tokio::spawn(async move {
+                    let result = manager.connect(id, config).await.map_err(PublicError::from);
+                    if result.is_err() && manager.close(id).await.is_err() {
+                        cleanup_failed.store(true, Ordering::Release);
+                    }
+                    let _ = send.send(result);
+                });
+                self.sessions.insert(
+                    serial,
+                    Session {
+                        document,
+                        profile,
+                        core_profile,
+                        id,
+                        transition: Transition::Opening(receive),
+                        query: None,
+                    },
+                );
+                Ok(SessionReply::Opening(serial))
+            }
+            SessionOp::Execute { session, request } => {
+                let full = self
+                    .sessions
+                    .values()
+                    .filter(|entry| {
+                        entry.query.is_some()
+                            || matches!(entry.transition, Transition::Closing { query: true, .. })
+                            || (matches!(
+                                entry.transition,
+                                Transition::CloseFailed { query: true, .. }
+                            ) && self.manager.state(entry.id) != SessionState::Closed)
+                    })
+                    .count()
+                    >= QUERY_LIMIT;
+                let entry = self
+                    .sessions
+                    .get_mut(&session)
+                    .filter(|entry| entry.document == document)
+                    .ok_or(PublicError::Unauthorized)?;
+                if full || entry.query.is_some() || !matches!(entry.transition, Transition::Ready) {
+                    return Err(PublicError::Busy);
+                }
+                let request = ipc::native_execution(request, session, entry.id)?;
+                let stream = self.manager.execute(request).map_err(PublicError::from)?;
+                let id = stream.query_id().get();
+                entry.query = Some(Query {
+                    stream,
+                    terminal: None,
+                    omitted: false,
+                    fragment: None,
+                    event: 0,
+                    drained: false,
+                    abandoned: false,
+                });
+                Ok(SessionReply::Started(id))
+            }
+            SessionOp::Poll { session, query }
+            | SessionOp::Report { session, query }
+            | SessionOp::Cancel { session, query }
+            | SessionOp::Abandon { session, query } => {
+                let entry = self
+                    .sessions
+                    .get_mut(&session)
+                    .filter(|entry| entry.document == document)
+                    .ok_or(PublicError::Unauthorized)?;
+                let active = entry
+                    .query
+                    .as_mut()
+                    .filter(|active| active.stream.query_id().get() == query)
+                    .ok_or(PublicError::Unauthorized)?;
+                match op {
+                    SessionOp::Poll { .. } => active.poll().await,
+                    SessionOp::Report { .. } => {
+                        let report = active.report()?;
+                        if matches!(report, SessionReply::Terminal(_))
+                            && (active.drained || active.abandoned)
+                        {
+                            if active.terminal.as_ref().is_some_and(|(_, report)| {
+                                report.session == SessionDisposition::Retired
+                            }) {
+                                Self::close(&self.manager, entry);
+                            } else {
+                                entry.query = None;
+                            }
+                        }
+                        Ok(report)
+                    }
+                    SessionOp::Cancel { .. } => Ok(SessionReply::Cancellation(
+                        self.manager.cancel(entry.id, active.stream.query_id()),
+                    )),
+                    SessionOp::Abandon { .. } => {
+                        active.abandoned = true;
+                        active.fragment.take();
+                        self.manager.cancel(entry.id, active.stream.query_id());
+                        Ok(SessionReply::Abandoned)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            SessionOp::State { session } | SessionOp::Close { session } => {
+                let entry = self
+                    .sessions
+                    .get_mut(&session)
+                    .filter(|entry| entry.document == document)
+                    .ok_or(PublicError::Unauthorized)?;
+                if matches!(op, SessionOp::Close { .. }) {
+                    Self::close(&self.manager, entry);
+                    return Ok(SessionReply::Closing);
+                }
+                let result = match &mut entry.transition {
+                    Transition::Closed => {
+                        self.sessions.remove(&session);
+                        return Ok(SessionReply::State(SessionState::Closed));
+                    }
+                    Transition::CloseFailed { error, .. } => {
+                        let error = *error;
+                        if self.manager.state(entry.id) == SessionState::Closed {
+                            self.sessions.remove(&session);
+                        }
+                        return Err(error);
+                    }
+                    Transition::Ready => {
+                        let state = self.manager.state(entry.id);
+                        if state == SessionState::Closed && entry.query.is_none() {
+                            self.sessions.remove(&session);
+                        }
+                        return Ok(SessionReply::State(state));
+                    }
+                    Transition::Opening(result) => result,
+                    Transition::Closing { .. } => {
+                        return Ok(SessionReply::State(SessionState::Closing));
+                    }
+                };
+                match result.try_recv() {
+                    Ok(Ok(())) => {
+                        entry.transition = Transition::Ready;
+                        Ok(SessionReply::State(self.manager.state(entry.id)))
+                    }
+                    Ok(Err(error)) if self.manager.state(entry.id) != SessionState::Closed => {
+                        entry.transition = Transition::Ready;
+                        Err(error)
+                    }
+                    Ok(result) => {
+                        self.sessions.remove(&session);
+                        result.map(|()| SessionReply::State(SessionState::Closed))
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        Ok(SessionReply::State(SessionState::Connecting))
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        // Keep ownership until an explicit close can confirm cleanup.
+                        entry.transition = Transition::Ready;
+                        Err(PublicError::Unavailable)
+                    }
+                }
+            }
+        }
+    }
+}
