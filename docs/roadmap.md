@@ -58,12 +58,26 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 
 ## Sprint 03 work items
 
-Tasks 3.1 and 3.2 are implemented in the [Windows desktop shell](development.md#windows-desktop-31-and-32). Tasks 3.3 through 3.5 are planned.
+The developer approved 3.1 and 3.2. Both Windows jobs passed for `55d6fa7` in [CI run 50139067168](https://github.com/Kuhora/Oxidex/actions/runs/50139067168). Task 3.3 adds contracts and bounded application admission. [A21 remains open at the transport boundary](architecture.md#ipc-contracts-and-input-security-33). Sensitive commands remain blocked. Tasks 3.4 and 3.5 are planned.
 
 | Item | Scope | Completion criteria |
 | --- | --- | --- |
 | 3.1 | Desktop foundation and environment | Build the Windows shell with locked frontend and Rust dependencies. Run frontend type, lint and production build checks in CI. |
 | 3.2 | Application state and lifecycle | Keep one application-owned session registry and exercise coordinated shutdown without a PostgreSQL connection. Preserve the provisional connection limits. |
 | 3.3 | IPC contracts and input security | Satisfy A21 before accepting webview input. Verify permission checks, session ownership and sanitized errors at the Rust boundary. |
-| 3.4 | Session and query integration | Verify explicit session opening, execution, cancellation, streaming and cleanup through the desktop adapter. |
+| 3.3B | Isolated database engine architecture | Developer approved the [Windows foundation and the A31 and A32 corrections](development.md#isolated-engine-verification-33b). One supervised engine owns the registry. Inherited pipes enforce a handshake, bounded frames and synthetic validation only. Sensitive commands remain blocked. |
+| 3.4 | Session and query integration | Keep the engine Tokio runtime continuously active and provide a bounded control path for cancellation during running queries. Verify explicit session opening, execution, cancellation, streaming and cleanup through the desktop adapter. |
 | 3.5 | End-to-end backpressure, performance and audit | Exercise large fields, concurrency, slow consumers and IPC retention together. Measure Rust and desktop working sets and audit both dependency trees. |
+
+### Findings carried forward
+
+- **A21** remains open. Independent review of the contracts, preflight and Rust and TypeScript types was favorable. The [20 Windows cases](development.md#a21-windows-transport-experiment) confirmed A27 and A28. The developer selected option B and provisionally accepted the residual desktop and WebView2 availability risk for continued development. [Review conditions](architecture.md#a21-disposition) apply before any sensitive webview grant or release.
+- **A23 and A24** belong to 3.4. Exercise shutdown with active work and coordinate explicit exit codes through the same shutdown path.
+- **A25** reserves the full Rust and npm dependency audit for 3.5.
+- **A26** requires revisiting Tailwind source discovery when a component moves outside `main.tsx`.
+- **A27** remains blocking in the desktop host. The [native probe](development.md#a21-native-webview2-probe) limited Rust reads to 262,145 bytes, but host commit had already grown by 128.34 MiB at callback entry for a 16 MiB POST. [3.3B](architecture.md#isolated-database-engine-33b) isolates engine memory and rejects excessive lengths before body allocation. UI and system pressure remain possible.
+- **A28** records JSON materialization before the handler on fetch and WebMessage. The isolated path avoided both parsers for the tested requests, including after reload. Production transport protection remains unverified.
+- **A29** reserves live document identity, session ownership and revocation for 3.4.
+- **A30** reserves IPC result expansion and retention under backpressure for 3.5.
+- **A31** closes admission at shutdown start, including while a request still owns the link.
+- **A32** bounds failed termination paths and checks the transport worker has exited before confirming cleanup.

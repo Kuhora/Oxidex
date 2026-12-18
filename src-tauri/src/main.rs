@@ -2,20 +2,18 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use oxidex_core::{SessionManager, execution::DriverLogFilter};
+use oxidex_core::execution::DriverLogFilter;
+use oxidex_desktop::supervisor::Engine;
 use tauri::{Manager, RunEvent, WebviewWindowBuilder, WindowEvent, webview::NewWindowResponse};
 
 static DRIVER_LOG_FILTER: DriverLogFilter = DriverLogFilter(None);
 
 #[derive(Default)]
-struct AppState {
-    sessions: SessionManager,
-    shutting_down: AtomicBool,
-}
+struct Shutdown(AtomicBool);
 
-impl AppState {
+impl Shutdown {
     fn begin_shutdown(&self) -> bool {
-        !self.shutting_down.swap(true, Ordering::Relaxed)
+        !self.0.swap(true, Ordering::Relaxed)
     }
 }
 
@@ -24,8 +22,18 @@ fn main() {
         .install()
         .expect("Could not install the database driver log filter");
 
+    let path = std::env::current_exe()
+        .expect("Desktop location unavailable")
+        .with_file_name("oxidex-engine.exe");
+    let Ok(engine) = Engine::launch(&path) else {
+        eprintln!("Database engine startup failed.");
+        std::process::exit(1);
+    };
+
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(engine)
+        .manage(Shutdown::default())
+        .manage(oxidex_desktop::ipc::Ingress::default())
         .setup(|app| {
             let app_url = if tauri::is_dev() {
                 app.config().build.dev_url.clone().expect("Missing dev URL")
@@ -37,6 +45,25 @@ fn main() {
                 .on_navigation(move |url| url.origin() == origin)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .build()?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let gate = handle.state::<Shutdown>();
+                    if gate.0.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !handle.state::<Engine>().running() && gate.begin_shutdown() {
+                        handle.state::<Engine>().close_admission();
+                        eprintln!("Database engine lost. Cleanup is unconfirmed.");
+                        tauri::async_runtime::spawn_blocking(move || {
+                            handle.state::<Engine>().shutdown();
+                            handle.exit(1);
+                        });
+                        break;
+                    }
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -55,14 +82,15 @@ fn main() {
                 _ => return,
             }
 
-            if app.state::<AppState>().begin_shutdown() {
+            if app.state::<Shutdown>().begin_shutdown() {
+                app.state::<Engine>().close_admission();
                 let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let result = app.state::<AppState>().sessions.shutdown().await;
-                    if result.is_err() {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let confirmed = app.state::<Engine>().shutdown();
+                    if !confirmed {
                         eprintln!("Session shutdown failed or timed out. Cleanup is unconfirmed.");
                     }
-                    app.exit(i32::from(result.is_err()));
+                    app.exit(i32::from(!confirmed));
                 });
             }
         });
@@ -71,21 +99,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxidex_core::{ProfileId, SessionError};
 
     #[test]
-    fn shutdown_starts_once_and_closes_admission_without_a_database() {
-        let state = AppState::default();
-        let profile = ProfileId::new();
-        state.sessions.create_session(profile).unwrap();
-
-        assert!(state.begin_shutdown());
-        assert!(!state.begin_shutdown());
-        tauri::async_runtime::block_on(state.sessions.shutdown()).unwrap();
-        assert!(matches!(
-            state.sessions.create_session(profile),
-            Err(SessionError::ShuttingDown)
-        ));
-        assert!(!state.begin_shutdown());
+    fn only_one_shutdown_task_wins() {
+        let gate = Shutdown::default();
+        assert!(gate.begin_shutdown());
+        assert!(!gate.begin_shutdown());
     }
 }

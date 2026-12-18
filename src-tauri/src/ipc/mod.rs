@@ -1,0 +1,135 @@
+mod input;
+pub mod output;
+mod preflight;
+
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde::Serialize;
+use tauri::ipc::InvokeBody;
+
+pub const MAX_REQUEST: usize = preflight::MESSAGE;
+
+/// A single synthetic fixture. The ID has no corresponding live session.
+pub fn validate_probe(bytes: &[u8]) -> Result<(), PublicError> {
+    preflight::check(bytes)?;
+    if bytes.trim_ascii() != br#"{"close":{"sessionId":"2"}}"# {
+        return Err(PublicError::Unauthorized);
+    }
+    input::validate(
+        bytes,
+        &Target::Session {
+            session: NonZeroU64::new(2).unwrap(),
+            active_query: None,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PublicError {
+    Unauthorized,
+    RawRequired,
+    LimitExceeded,
+    InvalidInput,
+    Busy,
+    Unavailable,
+    Authentication,
+    Tls,
+    Transport,
+    Timeout,
+    Shutdown,
+    InvalidParameters,
+    InvalidSql,
+    Unsupported,
+    Protocol,
+    ServerRejected,
+}
+
+// Native evidence only. The renderer never supplies an owner, grant or ACL decision.
+pub struct Caller<'a> {
+    pub window: &'a str,
+    pub webview: &'a str,
+    pub origin: &'a tauri::Url,
+    pub document: NonZeroU64,
+    pub acl_allowed: bool,
+}
+
+pub struct Grant {
+    pub owner: NonZeroU64,
+    pub target: Target,
+}
+
+pub enum Target {
+    Profile(NonZeroU64),
+    Session {
+        session: NonZeroU64,
+        active_query: Option<NonZeroU64>,
+    },
+}
+
+const CONCURRENT: usize = 4;
+
+#[derive(Default)]
+pub struct Ingress {
+    active: AtomicUsize,
+}
+
+struct Permit<'a>(&'a AtomicUsize);
+
+impl<'a> Permit<'a> {
+    fn acquire(active: &'a AtomicUsize) -> Result<Self, PublicError> {
+        let mut count = active.load(Ordering::Relaxed);
+        loop {
+            let next = count
+                .checked_add(1)
+                .filter(|&n| n <= CONCURRENT)
+                .ok_or(PublicError::Busy)?;
+            match active.compare_exchange_weak(count, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(Self(active)),
+                Err(actual) => count = actual,
+            }
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Ingress {
+    /// Validate only. No SessionManager handle, command handler or dispatch callback.
+    pub fn inspect(
+        &self,
+        caller: &Caller<'_>,
+        grant: Option<&Grant>,
+        body: &InvokeBody,
+    ) -> Result<(), PublicError> {
+        let grant = grant.ok_or(PublicError::Unauthorized)?;
+        let origin = if tauri::is_dev() {
+            "http://127.0.0.1:5173"
+        } else {
+            "http://tauri.localhost"
+        };
+        if !caller.acl_allowed
+            || caller.window != "main"
+            || caller.webview != "main"
+            || caller.origin.origin().ascii_serialization() != origin
+            || caller.origin.scheme() != "http"
+            || grant.owner != caller.document
+        {
+            return Err(PublicError::Unauthorized);
+        }
+        let InvokeBody::Raw(bytes) = body else {
+            return Err(PublicError::RawRequired);
+        };
+        let _permit = Permit::acquire(&self.active)?;
+        preflight::check(bytes)?;
+        input::validate(bytes, &grant.target)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -311,17 +311,15 @@ Verified TLS remains mandatory by default. Cancellation uses the selected endpoi
 
 ## Desktop foundation and lifecycle (3.1 and 3.2)
 
-The `oxidex-desktop` workspace member depends on `oxidex-core` by path. At startup Tauri owns one `AppState` with one `SessionManager::default()`. The application registry inherits the provisional limits of five connections per profile and twenty globally. The shell opens zero connections at startup and holds zero credentials. The Rust host installs `DriverLogFilter(None)` before building Tauri. Future diagnostics must preserve this filter upstream of any log bridge.
+At the 3.1 and 3.2 checkpoint Tauri owned a single session manager. [3.3B](#isolated-database-engine-33b) moves that registry into a supervised child. The provisional limits remain five connections per profile and twenty globally. Both processes install `DriverLogFilter(None)` before further initialization. Preserve this filter upstream of any log bridge.
 
-The main window's native close request and a Tauri exit request without a code defer exit. An atomic flag lets the first request dispatch a single shutdown task to Tauri's Tokio runtime. The task borrows the managed state through an owned clone of the `AppHandle` and awaits the existing core shutdown. The event loop stays free to process window messages. The flag only elects the task, so relaxed ordering suffices. The core owns admission, stop signals, socket cleanup and the six-second wait budget.
-
-After successful cleanup, the task exits with status 0. A shutdown error or timeout reports unconfirmed cleanup and exits with status 1. Runtime teardown on that path cannot confirm a database outcome. The explicit exit code permits the final Tauri exit event. Future native exit actions must use this shutdown path. Forced process termination and OS shutdown can bypass it.
+The main window's native close request and a Tauri exit request without a code defer exit. An atomic flag elects one shutdown task. A confirmed drain and clean child exit produce status 0. An error or timeout produces status 1. Explicit exit codes still require the A24 review.
 
 ## IPC, result flow, and trust boundaries
 
 The webview renders bundled local assets in production. It receives an empty IPC grant scoped to `main`, with no application command handlers or optional Tauri plugins. The native window restricts navigation to the current app origin and denies popups. Production CSP permits same-origin scripts and styles and blocks network requests. Vite serves development assets on `127.0.0.1:5173` with a development-only CSP for inline refresh scripts and styles and the loopback HMR socket. The application bundles its frontend assets and uses system fonts.
 
-Treat webview input and the local development origin as untrusted at the IPC boundary. Rust owns request admission, authorization, session state, credentials and database access. A21 must pass in 3.3 before IPC accepts user-provided data. Bound bytes, collection counts, nesting and structural allocations before deserialization. The following contracts describe later work.
+Treat webview input and the local development origin as untrusted at the IPC boundary. Rust owns request admission, authorization, session state, credentials and database access. The design below guides the eventual integration. The [3.3 assessment](#ipc-contracts-and-input-security-33) keeps sensitive commands blocked.
 
 - Use Tauri commands for requests such as opening a session, executing SQL, cancelling execution, and closing a session. Use channels for ordered result batches and their terminal state. Use events for small notifications outside the result stream.
 - Apply backpressure from the React consumer through the IPC adapter to the database row stream. Bound queued batches and bytes on both sides of IPC, in addition to the rows and bytes retained for display. Validate a bounded in-flight window with consumer acknowledgments or equivalent demand signaling. Measure both processes with a paused or closed consumer before choosing the mechanism. Channel delivery alone does not establish end-to-end backpressure.
@@ -330,6 +328,128 @@ Treat webview input and the local development origin as untrusted at the IPC bou
 - Use Rust `Result` and `thiserror` for typed errors. Map them to stable, sanitized IPC errors that preserve distinctions such as timeout, cancellation requested, cancellation confirmed, and unknown outcome. Treat `tracing` as a candidate for local diagnostics. Always exclude credentials and connection strings. Exclude sensitive SQL, parameters, and result values by default.
 
 References: [Tauri commands](https://v2.tauri.app/develop/calling-rust/), [Tauri channels and events](https://v2.tauri.app/develop/calling-frontend/), [Tauri capabilities](https://v2.tauri.app/security/capabilities/), [PostgreSQL privileges](https://www.postgresql.org/docs/current/ddl-priv.html), [Serde](https://serde.rs/), [serde_json](https://docs.rs/serde_json/), [thiserror](https://docs.rs/thiserror/), [tracing](https://docs.rs/tracing/).
+
+## IPC contracts and input security (3.3)
+
+**Decision.** A21 remains open at the transport boundary. The application has a bounded validator for raw bytes, an application ACL manifest, zero production IPC grants and zero registered database handlers. The webview sends no application requests. Production keeps `connect-src 'none'`. The validator holds no session manager reference and returns only success or a fixed error code. Even a valid request ends at validation.
+
+### Local desktop threat model
+
+Protect the Rust process, its session state and secrets, and the availability of the UI. Trust the installed native code and OS security boundary. Treat every renderer input as hostile, even from the expected window and origin.
+
+| Source or failure | Assumption and consequence |
+| --- | --- |
+| Legitimate frontend | A large paste, repeated click or retry can exceed a budget. Client checks improve feedback. Only native admission can enforce a limit. |
+| Compromised frontend | Script running in the authorized document can bypass the client, call either bridge, control headers and body shape and issue bursts. An invoke key, CSP and origin checks cannot establish intent or limit allocations. |
+| Malicious PostgreSQL content | Names, values and errors are untrusted data. Preserve bytes and render as inert text. Script injection would grant the previous capabilities. Output expansion and retention are separate A30 risks. |
+| External local process | A process outside the webview has no ordinary HTTP listener for the in-process IPC scheme. It can compete for resources or a development port. Arbitrary native code injection, binary replacement and OS compromise are outside this boundary. |
+| Compromised development origin | Code served at the allowed loopback origin can be hostile even when its URL matches. Keep development grants empty and production independent of Vite. |
+| Rust exhaustion | Native request copies, JSON trees and queued work can exhaust the host before validation, even for denied commands. Process loss may interrupt sessions without coordinated shutdown or a known outcome. |
+| WebView2 exhaustion | Scripts, serialization, browser buffers and renderer queues can exhaust [browser processes](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) independently of Rust. The UI can disappear while native work continues. A [memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_19) is best effort. |
+
+### Locked transport evidence
+
+The Windows path was traced through the versions in the workspace lockfile. Line numbers refer to the downloaded crate sources.
+
+| Stage | Observed behavior |
+| --- | --- |
+| Tauri 2.13.1 `scripts/process-ipc-message-fn.js` and `scripts/ipc-protocol.js:37–84` | Typed bytes use an octet-stream fetch. A failed fetch can switch to the postMessage envelope, including conversion of typed bytes into a JSON array. Frontend checks and CSP cannot guarantee the shape of a hostile message. |
+| Wry 0.58.2 [WebView2 handler](https://docs.rs/crate/wry/0.58.2/source/src/webview2/mod.rs) lines 1189–1234 | Wry copies headers and reads the WebView2 content stream in 1,024-byte blocks into a growing vector before constructing the Rust HTTP request. The callback already owns the whole body. WebView2 buffering, native copies, untrusted headers and concurrent delivery precede application admission. |
+| Tauri [IPC protocol](https://docs.rs/crate/tauri/2.13.1/source/src/ipc/protocol.rs) lines 434–548 | `parse_invoke_request` receives `Request<Vec<u8>>`, decodes the command and reads headers. Octet-stream transfers the vector into `InvokeBody::Raw`. JSON builds a complete `serde_json::Value`, potentially losing duplicate keys. Both precede `Webview::on_message`. |
+| Alternative route | Wry lines 1006–1033 copy the WebMessage URL and string. Tauri protocol lines 200–314 deserialize the envelope including its JSON value and optional header map before dispatch. Rejecting `InvokeBody::Json` cannot recover that memory or the original syntax. |
+| Tauri [webview dispatch](https://docs.rs/crate/tauri/2.13.1/source/src/webview/mod.rs) lines 2157–2318 | The invoke key check, locality, ACL lookup and handler dispatch follow transport parsing. `InvokeMessage::payload()` and [Request::body](https://docs.rs/tauri/2.13.1/tauri/ipc/struct.Request.html) expose the selected representation. A typed command argument would add another deserialization step. |
+
+**A27 — allocation before admission.** Both synchronous and asynchronous [Tauri protocol callbacks](https://docs.rs/crate/tauri/2.13.1/source/src/app.rs) receive a buffered request. The asset response hook also runs too late. Wry registers resource filters for its schemes, including worker sources on newer runtimes (lines 1055–1115). It calls `prepare_request` before user code. A permit in a protocol callback can bound subsequent work only. Cover every reachable scheme, including asset requests carrying unexpected bodies.
+
+**A28 — early JSON parsing.** In this version, [Tauri's webview manager](https://docs.rs/crate/tauri/2.13.1/source/src/manager/webview.rs) registers user schemes first and skips the default `ipc` protocol if replaced (231–295). That can reject JSON before the fetch parser. It independently sets the message handler (576). [tauri-runtime-wry 2.14.0](https://docs.rs/crate/tauri-runtime-wry/2.14.0/source/src/lib.rs) installs both hooks (4921, 4954). `Builder::invoke_system` replaces the initialization script only. The [Windows experiment](development.md#a21-windows-transport-experiment) observed a complete 4 MiB POST in the override and a parsed string via WebMessage after a CORS failure. An HTTP error with a readable response need not trigger fallback. A hostile renderer need not wait for a fetch failure.
+
+### A21 disposition
+
+**Keep sensitive commands blocked. The stock native approach failed the process memory criterion.** The [isolated WebView2 probe](development.md#a21-native-webview2-probe) bounded the Rust buffer and observed no WebMessage delivery. For one 16 MiB POST the host had already committed an additional 128.34 MiB at native callback entry, before the probe accessed the request. This rules out relying on a capped stream read to enforce a host memory budget. It does not identify a particular native allocation or prove a fixed amplification factor.
+
+**Startup and ordering.** Wry 0.58.2 installs its message and resource handlers, discards their registration tokens and starts navigation inside construction (WebView2 backend lines 512–549 and 628–646). Tauri's `with_webview` cannot configure the controller before that first navigation. The probe starts at inert `about:blank`. It checks [IsWebMessageEnabled](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2settings) is false, [removes the matching filters](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_22) for `http://ipc.*` and `http://tauri.*`, installs its own listener, then navigates to the test document. A failed setup prevents that navigation.
+
+Removing filters does not unregister Wry. Its earlier listener still obtains the URI for resource events. Wry calls `prepare_request` only for matching scheme prefixes (lines 1085–1115 and `custom_protocol_workaround.rs:17–23`). The test uses a disjoint HTTPS origin for both the page and POSTs. This avoids dependence on which listener runs first. A second listener on the original IPC URL cannot undo an earlier read. The probe holds the gate through reload and refuses late bodies during simulated shutdown. It cannot establish safe first navigation of an ordinary app page, bound URI copies, or guarantee exclusive interception across future filters, frames and workers.
+
+**Selected direction — B.** The stock investigation ended at the pre-callback limit. [3.3B](#isolated-database-engine-33b) implements process separation for synthetic operations only. The alternatives below record the original trade-offs.
+
+| Option | Security and remaining risk | Performance | Complexity and maintenance |
+| --- | --- | --- | --- |
+| A. Minimal Wry/Tauri adaptation | A pre-read permit, bounded raw stream and disabled message bridge could bound Rust parsing and remove fallback. A hook at the same WebView2 event cannot promise a cap on earlier native costs. | Avoids an extra hop and reduces Rust copying. Native amplification may remain. | Moderate implementation work. Requires upstream support or recurring patch review and Windows regression tests. |
+| B. Separate core process | Give the core exclusive ownership of sessions. Require an authenticated private channel, permits before bounded frame reads, structural preflight, explicit authorization and revocation on disconnect. Constrain the disposable UI host and its children independently. UI exhaustion and system pressure remain risks. | Extra framing, copying, startup and scheduling. Measure streaming costs before release. | Highest complexity. Requires supervision, quotas, crash handling, cancellation and reconciliation of unknown outcomes. |
+| C. Explicit residual risk acceptance | Retain deny-by-default grants, narrow CSP, raw preflight, concurrency limits and admission monitoring. Restrict deployment and require explicit acknowledgement of host loss, interrupted work and unknown outcomes. These controls cannot prevent pre-callback exhaustion. | Lowest additional runtime cost. Preserves the observed memory exposure. | Least code. Requires an owner, exact scope, review date and retesting on runtime changes. |
+
+The developer approved 3.3B and the A31 and A32 corrections, selected option B, and provisionally accepted the residual availability risk in the Windows desktop host and WebView2 for continued development. A hostile renderer may still exhaust host resources before admission. Host loss can terminate the engine and leave operation outcomes unknown. This acceptance applies to development with the existing engine safeguards and empty webview grants. It authorizes neither production PostgreSQL commands nor relaxation of engine authentication, framing, admission limits or shutdown deadlines.
+
+Review the decision before enabling sensitive webview grants or releasing the application, after a Tauri, Wry or WebView2 change that affects ingress, and after any observed resource exhaustion or containment regression. The review must recheck both native ingress paths, host and engine memory under bursts, bounded credit and queues, and behavior on reload, host loss and shutdown. Record the evidence and obtain a fresh decision for any residual release risk.
+
+## Isolated database engine (3.3B)
+
+The two Windows executables belong to one Cargo package. `oxidex.exe` owns Tauri, the webview, the four-slot ingress validator and one supervisor. It resolves `oxidex-engine.exe` beside its own executable before creating the window. The engine starts no renderer and creates exactly one session registry after authentication. Both binaries link the shared validation library. `oxidex-core` remains an independent library. No startup connection, credential storage, webview command or database dispatch exists.
+
+### Private transport and authority
+
+[Inherited anonymous pipes](https://learn.microsoft.com/en-us/windows/win32/ipc/anonymous-pipe-operations) fit one parent and one child. The parent creates two one-way streams through `Stdio::piped()` before WebView2 starts. No TCP port, discoverable application listener or reconnect operation exists. Only the worker holds the parent's ends. The engine checks both standard handles are pipe handles and uses unbuffered file reads. OS pipe buffers still exist. A [named pipe](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights) could support independently connecting clients, overlapped I/O and multiple instances. That would require endpoint creation and takeover defenses, explicit access controls, remote rejection and peer authentication. Both options need application framing and correlation for multiplexing. V1 deliberately permits one outstanding request and no multiplexing.
+
+The trust anchor is the installed sibling and the kernel-granted handles. A fresh 32-byte OS random secret passes only through the private input pipe. The engine returns a fresh 32-byte nonce and [HMAC-SHA256](https://docs.rs/ring/0.17.14/ring/hmac/) of `OX || version || challenge-kind || nonce`. The parent verifies it and proves possession with the proof-kind byte instead. The engine verifies the proof before constructing the registry or returning READY. The bootstrap buffer is zeroized on drop. Secrets stay out of arguments, environment, files and logs. This authenticates possession of the paired endpoints. It does not attest a binary, authenticate an OS user, or authorize a database session. A separate local launch can own only its own synthetic instance. There is no route into an already running engine from that instance. Code injection, handle duplication by a privileged peer, replacement of the trusted installation and OS compromise are outside this boundary.
+
+Every frame starts with two ASCII bytes `OX`, version 1 and a one-byte kind, followed by a big-endian u32 body length. Checked conversions and exact reads avoid offset arithmetic. Both endpoints enforce kind, phase and length. A malformed frame terminates the channel with no resynchronization or retry.
+
+| Kind | Direction | Body |
+| --- | --- | --- |
+| 1 START, 3 PROOF | Desktop to engine | Exactly 32 bytes each |
+| 2 CHALLENGE | Engine to desktop | Exactly 64 bytes |
+| 4 READY, 6 ACCEPTED, 8 STOPPED | Engine to desktop | Empty |
+| 5 CHECK | Desktop to engine | 1 through 262,144 bytes |
+| 7 STOP | Desktop to engine | Empty |
+
+The desktop takes a nonblocking mutex before validating and copying a CHECK. A single worker exchanges it through one-slot request and reply channels while the caller retains the mutex. Contention returns Busy without queueing more bodies. The engine reads just eight header bytes before deciding whether to allocate a CHECK body, processes one frame at a time and uses a zeroizing buffer. Both sides independently apply the existing preflight, a literal synthetic fixture allowlist and the strict typed request validator. Only the padded `{"close":{"sessionId":"2"}}` fixture is recognized. It never calls the manager. No caller-provided grant or executable SQL is accepted. Real command and ownership authorization remains A29.
+
+### Lifetime and resource limits
+
+An unnamed, non-inheritable [Windows Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) permits one active process, kills it on last handle close and sets a provisional [process commit ceiling](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information) of 256 MiB. This ceiling is a guard for synthetic traffic, not a tested database capacity. Exhaustion can abort the child. Assignment happens after spawn and before any bootstrap secret is sent. Failed assignment or handshake aborts startup. In the short pre-assignment interval, input closure and the startup watchdog cover parent loss. Assignment is not atomic with creation.
+
+The engine watchdog covers authentication and readiness in five seconds. Idle time between frames is unrestricted. From the first byte, five seconds cover the rest of a frame, validation and reply. The parent allows six seconds for handshake or CHECK. EOF or protocol failure after authentication initiates core shutdown without a success reply. STOP starts the same drain, including the core's six-second cleanup budget. The watchdog allows eight seconds for shutdown. The parent allows nine seconds for STOPPED and another second for clean process exit. A watchdog exit, missing acknowledgement, job termination or nonzero exit leaves cleanup unconfirmed.
+
+A31 closes admission atomically before Tauri schedules the shutdown task. The supervisor checks the gate again while holding the link lock. One already admitted CHECK can finish. Shutdown gives it up to seven seconds to release the link. Concurrent shutdown callers share the cached result.
+
+A32 replaces unbounded process waits. Failed job assignment closes the bootstrap pipes, attempts termination and allows two seconds to observe process exit. Once assigned, the supervisor drops the last job handle on teardown and checks the process handle for up to two seconds. It then waits up to two seconds for the transport thread to signal exit and joins it only after that signal. These paths also cover failed startup and unexpected engine loss. Success requires STOPPED, a zero child exit code and a successful worker join. If Windows does not signal the process or thread within the budget, the supervisor reports unconfirmed cleanup.
+
+A single Tauri shutdown task runs the blocking exchange off the UI thread. A 250 ms liveness check routes unexpected engine loss through teardown and exits the shell with failure. Forced desktop termination can end the engine before graceful cleanup. V1 has no reconnect or replay. The current-thread Tokio runtime drives shutdown only. Before adding database work in 3.4, keep the engine runtime continuously active and provide a bounded control path that can receive cancellation while a query is running.
+
+| Memory domain | 3.3B disposition |
+| --- | --- |
+| WebView2 processes | Renderer allocations and queues remain outside the engine job. A compromised renderer can still exhaust resources. |
+| Desktop host | A27 and A28 remain upstream of admission. The previous 16 MiB native probe measured 128.34 MiB additional commit before the application's read. The host can still fail and take its child down. |
+| Transport | One bounded CHECK copy on the sender, one bounded body on the receiver, fixed control messages and additional OS pipe storage. No transfer of webview JSON trees. |
+| Engine | Separate address space, job ceiling and header-first rejection. [Tests](development.md#isolated-engine-verification-33b) cover excessive declarations and process loss. No result stream or production credential flow exists. |
+
+**A21 remains open.** The engine boundary limits synthetic input costs. UI availability, system-wide memory pressure and transaction outcomes on host loss remain subject to the provisional disposition above.
+
+## Desktop application admission
+
+One Tauri-managed `Ingress` shares four validation slots across the application. A native caller must present an ACL decision, both `main` labels, the exact build origin and an owner matching a native document identity. The authorizer separately compares the requested profile or session and, for cancellation, the active query. An ID is a lookup key. Trusted grants cannot be deserialized from a request. Tests supply synthetic grants. Live ownership issuance, revocation on reload or close and atomic rechecking at dispatch remain prerequisites for 3.4.
+
+Tauri checks a local application command against its ACL when an application manifest exists. An empty window capability alone can otherwise leave custom local commands outside this check. The deny permission in `src-tauri/permissions/database.toml` causes tauri-build 2.8.1 to emit that manifest (`src/acl.rs:421–425`). The main capability grants nothing. Tauri matches window or webview labels at ACL resolution, so the native policy requires both. The invoke key provides no session ownership. The [capability model](https://v2.tauri.app/security/capabilities/) also leaves browser and transport resource limits to other layers.
+
+The validator accepts an octet stream containing one UTF-8 JSON request. A borrowed-slice scan precedes Serde and uses bounded recursion, checked counters and zero input-sized allocations. Serde then enforces syntax, types, required fields and duplicate or unknown field rejection. Object keys use literal names. Arrays are admitted only in named collection fields. The limits below are provisional admission limits for the desktop adapter.
+
+| Charge | Ceiling | Reason |
+| --- | --- | --- |
+| Raw message | 256 KiB including whitespace | Four admitted bodies represent at most 1 MiB of input. Transport queues and allocated capacities are additional. |
+| Nesting and object width | 12 containers, 16 members per object | Fits an execution with multidimensional array metadata and leaves bounded stack and field work. |
+| Structural work | 4,096 slots per request | Every value, container and object key costs one slot, including NULLs and empty values. This bounds vector growth independently of payload size. |
+| Strings and keys | 64 KiB per encoded string, 32 bytes per key | Count escapes before unescaping. Hex BYTEA and private CA data therefore fit at most 32 KiB each. UUID uses exactly 32 hex digits. |
+| Bind values | 128 parameters, 96 KiB per encoded array item, six dimensions and 1,024 flat elements per array | Leaves room for shape metadata and bounded batches of small values. Checked shape products and lower bounds use the core array constructor. |
+| Concurrent validation | Four slots, immediate busy rejection | Limits simultaneous parsing and typed allocation. A Rust drop guard returns capacity on each exit path. This budget ends before any future database work. |
+
+### Wire fidelity and privacy
+
+The desktop library keeps inbound Serde DTOs private and serializes dedicated output types. TypeScript uses branded identifier strings, tagged unions and separate bind and output types. Identifiers are canonical nonzero decimal u64 strings. Counts, indices, BIGINT, 64-bit float bits and temporal offsets use decimal strings. Float32 bits fit exactly in a JavaScript number. Dates count days and timestamps count microseconds since 2000-01-01. Separate timestamp tags preserve wall time and UTC instants. Temporal infinities and NUMERIC special values use explicit strings. Decimal scale and JSON/JSONB source text survive conversion. SQL NULL uses JSON null, and JSON null data uses the tagged string `{"json":"null"}`.
+
+Arrays carry dimensions with lower bounds and flat row-major elements. Hex preserves binary bytes. Label and unverified text views distinguish ASCII, explicitly assumed UTF-8, uninterpreted bytes and invalid UTF-8. Script fields, unverified views and undecodable markers are output-only. Statement columns preserve PostgreSQL type identity and modifiers. The terminal event requires a report containing independent submission, cancellation, delivery, SQLSTATE, output completeness, transaction and session disposition evidence. A sent cancel can still end in an unknown outcome.
+
+Request DTOs have no Debug or Serialize implementation. Owned passwords enter a zeroizing wrapper and move into validated core configuration. Raw transport memory and parser scratch can retain copies. Public errors contain only fixed codes. The adapter discards parser details, SQL, secrets, raw server diagnostics and paths. Tauri's own pre-handler diagnostics remain outside that mapping. Keep the driver filter first and tracing disabled. Outbound serialization, hex expansion and consumer retention require 3.5 measurements.
 
 ## Frontend
 

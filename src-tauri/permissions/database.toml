@@ -1,0 +1,5 @@
+# An application ACL manifest makes Tauri check local custom commands too.
+[[permission]]
+identifier = "deny-database"
+description = "Reserve the database command namespace until transport admission is verified."
+commands.deny = ["connect", "execute", "cancel", "close"]

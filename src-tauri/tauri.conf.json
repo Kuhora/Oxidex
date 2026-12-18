@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "identifier": "io.github.kuhora.oxidex",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "cargo build --locked -p oxidex-desktop --bin oxidex-engine && npm run dev",
     "devUrl": "http://127.0.0.1:5173",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"

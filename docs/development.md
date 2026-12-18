@@ -717,13 +717,174 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 (Start-Process -FilePath .\target\release\oxidex.exe -Wait -PassThru).ExitCode
 ```
 
-The desktop test exercises the one-shot shutdown gate and terminal registration state with an idle session. The core tests cover active cleanup and timeouts with controlled loopback peers. See the [trust boundary and lifecycle](architecture.md#desktop-foundation-and-lifecycle-31-and-32) for production permissions, the loopback development policy and the A21 gate. Installer packaging and signing remain future work.
+The desktop test exercises the one-shot shutdown gate. The [engine test](#isolated-engine-verification-33b) covers terminal registration with an idle session. The core tests cover active cleanup and timeouts with controlled loopback peers. See the [trust boundary and lifecycle](architecture.md#desktop-foundation-and-lifecycle-31-and-32) for production permissions, the loopback development policy and the A21 gate. Installer packaging and signing remain future work.
 
 ### Desktop verification record
 
 On Windows x64, the locked all-target workspace build, Rustfmt and Clippy with warnings denied passed. The workspace ran 88 standard tests, including the new desktop lifecycle test. Three opt-in ephemeral TLS tests passed separately with OpenSSL 3.5.9. The independent TLS experiment passed its locked build, formatting, Clippy and test commands. It contains zero tests. The live PostgreSQL fixtures and release benchmarks were outside this desktop run.
 
-`npm ci`, typecheck, lint and the frontend production build passed. The Vite server bound to IPv4 loopback, supplied the development CSP, and returned HTTP 403 for `Cargo.toml` and `src-tauri/tauri.conf.json`. Tauri built the release executable with embedded assets and without installer bundling. Windows UI Automation observed both shell messages in development and in the release executable with Vite stopped. Both processes exited with code 0 after a native close request. The updated GitHub workflow still awaits its first run on a published revision.
+`npm ci`, typecheck, lint and the frontend production build passed. The Vite server bound to IPv4 loopback, supplied the development CSP, and returned HTTP 403 for `Cargo.toml` and `src-tauri/tauri.conf.json`. Tauri built the release executable with embedded assets and without installer bundling. Windows UI Automation observed both shell messages in development and in the release executable with Vite stopped. Both processes exited with code 0 after a native close request.
+
+The developer approved 3.1 and 3.2 after favorable independent review, confirming the functional development and production shell and native close. The agent ran the 88 standard tests and three ephemeral TLS tests above. Both Windows jobs passed on `55d6fa72b09c77fa2cc9f75303cb300a98597381` in [CI run 50139067168](https://github.com/Kuhora/Oxidex/actions/runs/50139067168).
+
+## IPC contracts and input security (3.3)
+
+Read the [transport findings and limits](architecture.md#ipc-contracts-and-input-security-33) before changing a capability, the CSP or a command handler. The validation library lives under `src-tauri/src/ipc/`. The managed admission counter and native authorization check are in `mod.rs`, the bounded byte scan in `preflight.rs`, inbound DTOs and core validation in `input.rs` and outbound conversions in `output.rs`. The matching TypeScript declarations are in `src/ipc/requests.ts` and `src/ipc/results.ts`. These files contain no invoke client. The library has no path to the application session registry.
+
+The desktop now declares three existing locked crates directly. Serde 1.0.230 derives strict inbound and serialize-only outbound types. serde_json 1.0.157 reads the checked slice and formats wire values. The Serde feature of zeroize 1.9.1 protects the owned password during deserialization and early returns. This change adds no packages or version upgrades to the lockfile. The frontend dependency set is unchanged.
+
+Rust uses borrowed byte slices, checked counters, a drop guard for permits, nonzero identifiers and exhaustive matches over core outcomes. TypeScript distinguishes ID roles with branded strings and narrows tagged unions before accessing fields. The compiler cannot authenticate an ID. Treat every external request as untrusted. When changing the schema, update both representations and the exact-value tests together.
+
+Run the [frontend checks](#windows-desktop-31-and-32) and [workspace checks](#continuous-integration), then run the following from the repository root. The opt-in native test requires Windows, WebView2 and the built `dist/` directory.
+
+```powershell
+cargo test --locked -p oxidex-desktop --lib
+cargo clippy --locked -p oxidex-desktop --features custom-protocol --all-targets -- -D warnings
+cargo test --locked -p oxidex-desktop --features custom-protocol --lib webview2_transport -- --ignored --nocapture
+npm.cmd run tauri -- build --no-bundle -- --locked
+git diff --check
+```
+
+The native test creates a hidden WebView2 window and modifies only the test context. It uses a Tauri internal ACL helper to grant one synthetic probe and permits only the local IPC fetch endpoint in that test. Recheck the helper on Tauri upgrades. The test requires ACL denial of a database command before the handler, typed rejection of a JSON body, malformed raw data and 262,145 raw bytes, then successful validation of a synthetic close request. The test process owns no session manager. Its synthetic owner and active query are fixtures. Native ownership resolution and database operations remain gated.
+
+### 3.3 verification record
+
+The local Windows run on the working tree based on `55d6fa7` passed the locked all-target build, Rustfmt, Clippy with warnings denied, and 99 standard workspace tests including 11 IPC tests. The separate WebView2 test passed with embedded assets. Three ephemeral TLS checks passed. The independent TLS package passed build, formatting, Clippy and its zero-test harness. The frontend passed `npm ci`, typecheck, lint and production build. The Tauri release build produced `target/release/oxidex.exe` without installer bundling. The earlier CI result applies to 3.1 and 3.2.
+
+Boundary tests compare exact limits and their first excess, including empty and NULL-heavy collections. They exercise malformed JSON, positional and duplicate fields, numeric and shape overflow, wrong owner, stale query, unsupported rebinding and sanitized errors. The real probe demonstrates rejection after Wry has buffered a body. It provides no upper bound on pre-handler transport allocations. Live PostgreSQL integration, active-session desktop shutdown and the full dependency audit remain pending.
+
+### A21 Windows transport experiment
+
+Run from the repository root with an interactive Windows desktop, WebView2, CIM access and cached locked Rust dependencies. Use a checkout you trust. The runner builds the release test binary with embedded assets. It runs only the ignored `ipc::tests::measurement::measure_ingress` test. No PostgreSQL command, session manager, server, new dependency or production permission is involved.
+
+```powershell
+npm.cmd run build
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experiments\ipc-transport.ps1
+```
+
+Each case starts a hidden window in a fresh process with an empty profile under `target/`. The runner requires 2 GiB of free physical memory before each launch. Rust allows only the fixed sizes below and at most four 1 MiB requests in a burst. The runner stops above 1 GiB of sampled combined working set or 20 seconds of sampling. The app requests exit after 30 seconds. These checks can miss brief spikes. Avoid running under memory pressure. The runner waits for the observed children to exit and removes its generated profile.
+
+The test checks the command, body variant, length, expected transport headers and every validation result. Only this test context grants `sample` and `complete`. The latter reports success after all promises settle. No payloads are logged.
+
+- **raw** allows IPC fetch in the test CSP. A UTF-8 synthetic close request padded with spaces passes at 262,144 bytes. Every larger raw request returns `limitExceeded`.
+- **json** sends an ASCII string over fetch. **fallback** keeps the production CSP and exercises the stock WebMessage retry. Sizes include two JSON quotes and exclude envelope and header overhead. Both deliver a parsed string and return `rawRequired`.
+- **bytes** sends 262,144 zero bytes through fallback. The handler receives an array of 262,144 JSON values and returns `rawRequired`. Larger byte arrays were excluded for safety.
+- **override** replaces the test `ipc` protocol. OPTIONS allows the POST. The callback sees all 4 MiB and responds with 413 without a readable CORS response. The stock sender retries through WebMessage and receives `rawRequired`. The test counts both deliveries. The header distinction is an observation of this sender with no custom headers, never an authorization rule.
+
+**One local Windows x64 run, 20 cases.** Working sets in MiB, rounded to one decimal. Base is after page load and before sending. Rust peak is the process lifetime high-water mark, including startup (pre-send peaks ranged from 26.8 to 27.4 MiB). Web max is the largest sampled sum across six WebView2 descendants. PID sets matched before and after each case. After is approximately one second after the completion signal with the window still alive. The script emits CSV in bytes.
+
+| Route | Input bytes | Rust base | Rust peak | Rust after | Web base | Web max | Web after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| raw | 262,144 | 25.7 | 28.0 | 25.5 | 310.6 | 311.4 | 311.4 |
+| raw | 262,145 | 24.8 | 27.7 | 25.0 | 312.5 | 314.2 | 312.8 |
+| raw | 1,048,576 | 25.3 | 33.4 | 25.0 | 314.5 | 318.7 | 318.7 |
+| raw | 4,194,304 | 25.2 | 57.4 | 25.0 | 312.8 | 333.9 | 320.2 |
+| raw | 16,777,216 | 24.9 | 153.5 | 25.5 | 312.8 | 518.2 | 320.4 |
+| raw | 4 × 1,048,576 | 24.8 | 33.9 | 25.0 | 312.9 | 340.6 | 321.1 |
+| json | 262,144 | 25.2 | 27.7 | 24.9 | 312.8 | 314.4 | 312.8 |
+| json | 262,145 | 25.2 | 27.6 | 24.9 | 312.4 | 314.7 | 314.6 |
+| json | 1,048,576 | 25.2 | 33.9 | 24.9 | 313.1 | 317.8 | 317.8 |
+| json | 4,194,304 | 25.2 | 60.9 | 24.9 | 315.1 | 338.7 | 327.1 |
+| json | 16,777,216 | 25.2 | 168.9 | 24.9 | 311.1 | 538.1 | 362.2 |
+| json | 4 × 1,048,576 | 25.3 | 34.6 | 25.5 | 312.6 | 334.3 | 325.1 |
+| fallback | 262,144 | 24.8 | 27.2 | 25.0 | 313.9 | 318.1 | 318.1 |
+| fallback | 262,145 | 24.8 | 27.2 | 25.0 | 311.4 | 315.6 | 313.4 |
+| fallback | 1,048,576 | 25.3 | 34.4 | 25.1 | 315.1 | 322.2 | 321.0 |
+| fallback | 4,194,304 | 24.8 | 61.0 | 25.0 | 315.9 | 337.9 | 337.8 |
+| fallback | 16,777,216 | 25.2 | 169.4 | 25.5 | 314.2 | 412.3 | 352.0 |
+| fallback | 4 × 1,048,576 | 25.2 | 36.4 | 25.5 | 315.1 | 337.6 | 337.6 |
+| bytes | 262,144 | 25.2 | 35.6 | 25.0 | 309.4 | 328.8 | 328.8 |
+| override | 4,194,304 | 25.2 | 60.9 | 25.0 | 313.4 | 338.4 | 336.1 |
+
+The runner sleeps 5 ms between observations. Only 2–7 observations including baseline occurred through detected completion. Web maxima can miss transients and sums can count shared pages more than once. Four calls were issued together using `Promise.all`. This proves overlapping outstanding requests at the sender, without establishing parallel native parsing. No sustained flood or deliberate exhaustion was attempted.
+
+The Rust working set returned near baseline in these cases. WebView2 still showed 362.2 MiB against 311.1 MiB at baseline after the 16 MiB JSON fetch. These observations cannot identify individual allocations, prove a leak or guarantee recovery under sustained load. All cases exited successfully and the temporary profiles were removed. See the [A21 disposition](architecture.md#a21-disposition) for the release gate.
+
+### A21 native WebView2 probe
+
+This separate Windows x64 experiment exercises stock Tauri 2.13.1, Wry 0.58.2, webview2-com 0.39.1 and windows 0.62.2. The earlier 20-case matrix was not repeated. Run from the repository root after the frontend build, with an interactive desktop, a WebView2 runtime supporting `ICoreWebView2_22`, cached dependencies and Clippy installed.
+
+```powershell
+rustfmt --edition 2024 --check experiments/webview2-native.rs
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experiments\webview2-native.ps1 -Check
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experiments\webview2-native.ps1
+```
+
+The script links the standalone probe against Cargo's locked debug artifacts with `rustc` or `clippy-driver`. It changes no manifest or feature selection in the product. The directly linked executable emitted a missing Windows icon resource warning. The hidden test uses a fresh profile under `target/`, requires 2 GiB of free RAM, sends one fixed 16 MiB body and has a 35-second process timeout. The script removes its profile. No server, application command, session manager, production grant or production CSP change is involved.
+
+The native handler serves an inert local document at an intercepted test URL. Its CSP allows same-origin fetch. The host evaluates a fixed script. The [stream](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2webresourcerequest) reader uses a fixed 262,145-byte vector and checked offsets. It stops at EOF or one byte past the limit without trusting Content-Length. Admitted requests pass the existing structural preflight and an exact fixture check. The test route has no authority to dispatch anything.
+
+| Check | Final local observation |
+| --- | --- |
+| Valid synthetic request | 14 bytes read, HTTP 204. |
+| Exactly 256 KiB | 262,144 bytes including padding, HTTP 204. |
+| One byte over | Read all 262,145 bytes including the sentinel, HTTP 413 before preflight. |
+| 16 MiB | Read 262,145 bytes, HTTP 413 before preflight. Host memory had already increased before this read. |
+| Concurrent requests | Four 262,144-byte POSTs returned 204. The STA processed reads serially and held four WebView2 deferrals before completing any response. |
+| Alternative transport | Both direct `window.chrome.webview.postMessage` and Wry's `window.ipc.postMessage` returned without throwing. An independent WebMessageReceived listener would fail the run on delivery. It observed zero events before and after reload. |
+| Lifecycle | A real reload admitted a fresh 14-byte probe. After closing the test gate, a 256 KiB POST received 503 with zero body bytes read. The controller then exited. This simulates admission shutdown without testing destruction during an outstanding operation. |
+
+**16 MiB interval.** [Windows process counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) for the host alone, in MiB. Peaks are lifetime values. The callback sample precedes the probe's `args.Request()`. Wry already has a registered listener. Browser subprocesses are excluded.
+
+| Point | Working set | Peak working set | Commit | Peak commit |
+| --- | ---: | ---: | ---: | ---: |
+| Before sending | 27.31 | 29.30 | 4.77 | 6.97 |
+| Native callback entry | 139.41 | 155.43 | 133.11 | 149.18 |
+| After Content() | 139.41 | 155.43 | 133.11 | 149.18 |
+| After bounded read | 139.41 | 155.43 | 133.11 | 149.18 |
+| Next control request after rejection | 26.82 | 155.43 | 3.95 | 149.18 |
+
+The Rust global allocator recorded 262,413 requested bytes in total during this interval. Its largest request was 262,145 bytes. The counter covers Rust allocations routed through that allocator, including probe overhead. COM and other native allocations can bypass it. This demonstrates bounded Rust copying in this case. The process counters show substantial earlier memory pressure. They cannot identify the number of complete copies or establish a maximum. See the [A21 decision](architecture.md#a21-disposition).
+
+## Isolated engine verification (3.3B)
+
+See the [engine protocol and threat model](architecture.md#isolated-database-engine-33b). Windows is the current execution target. Keep `oxidex.exe` and `oxidex-engine.exe` together in the same trusted build directory. The desktop never searches PATH for the child. A missing or incompatible child fails startup. Do not launch the engine interactively.
+
+- `src-tauri/src/main.rs` owns the supervisor, window and shutdown election. `supervisor.rs` creates the private pipes and job, verifies readiness and serializes requests.
+- `protocol.rs` implements the v1 header and handshake. `ipc/mod.rs` reuses the original preflight and typed input checks for the only allowed synthetic fixture. No new frontend API exists.
+- `engine.rs` owns the single session registry, deadline watchdog, engine-side validation and shutdown. `src-tauri/tests/engine.rs` exercises actual child processes through Cargo's binary path.
+- Three direct dependencies were already locked. ring 0.17.14 supplies the OS random generator and HMAC verification. Tokio 1.54.2 drives shutdown and the desktop liveness timer. windows-sys 0.61.2 provides job, handle and memory-counter APIs. No new package, version upgrade, npm dependency or Tauri capability was required for 3.3B.
+
+Run from the root with the [Windows prerequisites](#windows-desktop-31-and-32). Development builds the engine before Vite starts. Restart the development command after engine changes because Cargo's default run target is the desktop. The production build creates both binaries without bundling.
+
+```powershell
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd run build
+cargo build --workspace --all-targets --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --all-targets --locked
+cargo test --locked -p oxidex-desktop --test engine -- --nocapture
+npm.cmd run tauri -- build --no-bundle -- --locked
+git diff --check
+```
+
+For a manual smoke test, run `npm.cmd run tauri -- dev -- --locked`. Confirm one engine child and close the main window. Repeat with `.\target\release\oxidex.exe`. Both processes should exit. Use only disposable instances for process-loss testing. The integration suite terminates its own test host or engine and waits on the corresponding process handles. No database, secrets or network fixture is needed.
+
+### Local Windows results
+
+The locked workspace build, Rustfmt, Clippy with warnings denied (including the custom protocol targets), 110 standard tests, three separate ephemeral TLS tests, frontend typecheck, lint, production build and Windows Tauri build passed. These are local working-tree results. The previous 20 WebView2 cases and native experiment are historical evidence.
+
+All ten process tests passed. They covered startup failure, a silent client, missing or reflected authentication, a forged engine challenge, ungranted operations, fragmented headers, malformed lengths and versions, partial frames, EOF, deadlines, contention, capacity reuse, idempotent shutdown and loss of either process. One four-caller run observed one success and three Busy responses. Scheduling can also serialize calls. A subsequent request succeeded.
+
+The final diagnostic run used one fresh debug engine and an independent observation job after the handshake. The client wrote only the eight-byte header announcing 16 MiB and kept stdin open. The engine exited with code 1 before the five-second frame deadline. The sender waited on the Windows process handle before closing stdin. No body was supplied. The initial working set was 6,303,744 bytes. The job peak rose from 991,232 to 1,032,192 committed bytes, a 40,960-byte increase. The checked header branch rejects the declaration before allocating or reading a body. These counters provide an observation for this input, not an allocator trace or a universal memory bound.
+
+| Native smoke scenario | Observed result |
+| --- | --- |
+| Development and production window close | One engine child in each case. Desktop and engine both exited with status 0. |
+| Production engine forcibly terminated | Desktop exited with status 1. No restart. |
+| Production desktop forcibly terminated | The observed engine process ended within the four-second wait. No surviving engine was observed. A forced exit supplies no cleanup acknowledgement. |
+
+No live PostgreSQL operation, active-query teardown, host memory exhaustion, or renderer reload during an operation was tested. The engine ceiling is provisional. A21, live ownership, explicit exit handling and result retention remain release concerns.
+
+### A31 and A32 corrective review
+
+The supervisor tests hold a CHECK in a worker reading a disposable child pipe. They verify that another CHECK receives Busy, that starting shutdown changes admission to Unavailable before a shutdown result exists, and that concurrent shutdown callers agree after the child is terminated. A separate test closes the job with the worker on the pipe and checks process exit and worker join. The existing process integration suite covers the normal acknowledgement path and parent loss.
+
+The supervisor reports unconfirmed cleanup if either Windows handle fails to signal within its timeout. The fallback on job assignment failure still has the engine startup watchdog as a second line of defense. These tests use synthetic traffic. Active-query teardown and a continuously driven Tokio runtime with an independent cancellation path belong to 3.4.
+
+The local Windows corrective run passed 113 standard workspace tests, including the supervisor races and all ten engine integration tests. The three ephemeral TLS tests, the locked build, Rustfmt, Clippy with warnings denied, and the whitespace check also passed. The test cases exercised child loss and job closure. They did not inject a Windows handle wait failure.
 
 ## Verification record
 
