@@ -67,6 +67,7 @@ The developer approved 3.1 and 3.2. Both Windows jobs passed for `55d6fa7` in [C
 | 3.3 | IPC contracts and input security | Satisfy A21 before accepting webview input. Verify permission checks, session ownership and sanitized errors at the Rust boundary. |
 | 3.3B | Isolated database engine architecture | Developer approved the [Windows foundation and the A31 and A32 corrections](development.md#isolated-engine-verification-33b). One supervised engine owns the registry. Inherited pipes enforce a handshake, bounded frames and synthetic validation only. Sensitive commands remain blocked. |
 | 3.4 | Session and query integration | Keep the engine Tokio runtime continuously active and provide a bounded control path for cancellation during running queries. Verify explicit session opening, execution, cancellation, streaming and cleanup through the desktop adapter. |
+| 3.4A | Async engine control and synthetic ownership | [Protocol v2](architecture.md#synthetic-session-and-query-lifecycle-34a) adds correlated native controls, bounded concurrent synthetic operations, and document generation revocation. Production PostgreSQL commands remain gated. |
 | 3.5 | End-to-end backpressure, performance and audit | Exercise large fields, concurrency, slow consumers and IPC retention together. Measure Rust and desktop working sets and audit both dependency trees. |
 
 ### Findings carried forward
@@ -81,3 +82,5 @@ The developer approved 3.1 and 3.2. Both Windows jobs passed for `55d6fa7` in [C
 - **A30** reserves IPC result expansion and retention under backpressure for 3.5.
 - **A31** closes admission at shutdown start, including while a request still owns the link.
 - **A32** bounds failed termination paths and checks the transport worker has exited before confirming cleanup.
+- **A33** tracks control latency under future streaming or stalled transport. V2 avoids waiting on synthetic work and downstream consumers. Measure cancellation while a frame is in flight before adopting the same pipe path for database results.
+- **A34** tracks the renderer handoff during navigation. Establish trusted document evidence at the adapter and discard stale replies between native invalidation and engine acknowledgement before granting any renderer operation.

@@ -3,7 +3,7 @@
 
 use oxidex_desktop::{
     ipc::{MAX_REQUEST, PublicError},
-    protocol::{self, ACCEPTED, CHECK, STOP, STOPPED},
+    protocol::{self, ACCEPTED, CHECK, Control, Reply, STOP, STOPPED},
     supervisor::Engine,
 };
 use std::{
@@ -65,7 +65,7 @@ impl Drop for Raw {
 }
 
 fn header(size: u32) -> [u8; 8] {
-    let mut h = [b'O', b'X', 1, CHECK, 0, 0, 0, 0];
+    let mut h = [b'O', b'X', protocol::VERSION, CHECK, 0, 0, 0, 0];
     h[4..].copy_from_slice(&size.to_be_bytes());
     h
 }
@@ -174,10 +174,10 @@ fn authenticated_peer_cannot_grant_itself_database_requests() {
 #[test]
 fn malformed_version_opcode_lengths_and_premature_eof() {
     for bytes in [
-        *b"OX\x02\x05\0\0\0\x01",
-        *b"XX\x01\x05\0\0\0\x01",
-        *b"OX\x01\x09\0\0\0\x01",
-        *b"OX\x01\x07\0\0\0\x01",
+        *b"OX\x01\x05\0\0\0\x01",
+        *b"XX\x02\x05\0\0\0\x01",
+        *b"OX\x02\x0b\0\0\0\x01",
+        *b"OX\x02\x07\0\0\0\x01",
         header(0),
         header(MAX_REQUEST as u32 + 1),
         header(u32::MAX),
@@ -186,7 +186,7 @@ fn malformed_version_opcode_lengths_and_premature_eof() {
         raw.write(&bytes);
         assert_eq!(raw.exit(3000), 1);
     }
-    for prefix in [b"".as_slice(), b"OX", b"OX\x01\x05\0\0\0\x09abc"] {
+    for prefix in [b"".as_slice(), b"OX", b"OX\x02\x05\0\0\0\x09abc"] {
         let mut raw = Raw::connect();
         raw.write(prefix);
         drop(raw.0.stdin.take());
@@ -260,10 +260,154 @@ fn watch(id: u32, rights: u32) -> OwnedHandle {
     }
 }
 
+fn created(reply: Reply) -> u64 {
+    if let Reply::Created(id) = reply {
+        id
+    } else {
+        panic!("Expected id, got {reply:?}")
+    }
+}
+
+fn start_activity(engine: &Engine) -> (u64, u64) {
+    assert_eq!(engine.control(Control::Document(1)), Ok(Reply::Ok));
+    let session = created(engine.control(Control::Open(1)).unwrap());
+    let query = created(engine.control(Control::Start(1, session, 30_000)).unwrap());
+    (session, query)
+}
+
+#[test]
+fn simultaneous_operations_cancel_saturate_and_recover() {
+    let engine = Engine::launch(Path::new(EXE)).unwrap();
+    let (first, first_query) = start_activity(&engine);
+    let sessions: Vec<_> = (0..4)
+        .map(|_| created(engine.control(Control::Open(1)).unwrap()))
+        .collect();
+    let queries: Vec<_> = sessions[..3]
+        .iter()
+        .map(|&session| created(engine.control(Control::Start(1, session, 30_000)).unwrap()))
+        .collect();
+    assert_eq!(
+        engine.control(Control::Start(1, sessions[3], 1)),
+        Ok(Reply::Busy)
+    );
+    assert_eq!(
+        engine.control(Control::Status(1, first, first_query)),
+        Ok(Reply::Pending)
+    );
+    assert_eq!(
+        engine.control(Control::Cancel(1, first, queries[0])),
+        Ok(Reply::Denied)
+    );
+    assert_eq!(
+        engine.control(Control::Cancel(1, first, first_query)),
+        Ok(Reply::Ok)
+    );
+    assert_eq!(
+        engine.control(Control::Start(1, sessions[3], 1)),
+        Ok(Reply::Busy)
+    );
+    assert_eq!(
+        engine.control(Control::Status(1, first, first_query)),
+        Ok(Reply::Cancelled)
+    );
+    let last = created(engine.control(Control::Start(1, sessions[3], 1)).unwrap());
+    let expires = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match engine
+            .control(Control::Status(1, sessions[3], last))
+            .unwrap()
+        {
+            Reply::Done => break,
+            Reply::Pending => {
+                assert!(std::time::Instant::now() < expires);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            unexpected => panic!("Unexpected status {unexpected:?}"),
+        }
+    }
+    assert_eq!(
+        engine.control(Control::Status(1, sessions[0], queries[0])),
+        Ok(Reply::Pending)
+    );
+    assert!(engine.shutdown());
+}
+
+#[test]
+fn document_rotation_and_close_revoke_sessions_and_queries() {
+    let engine = Engine::launch(Path::new(EXE)).unwrap();
+    assert_eq!(engine.control(Control::Open(0)), Ok(Reply::Denied));
+    let (session, query) = start_activity(&engine);
+    assert_eq!(
+        engine.control(Control::Status(2, session, query)),
+        Ok(Reply::Denied)
+    );
+    assert_eq!(engine.control(Control::Document(2)), Ok(Reply::Ok));
+    assert_eq!(engine.control(Control::Document(1)), Ok(Reply::Denied));
+    assert_eq!(
+        engine.control(Control::Cancel(1, session, query)),
+        Ok(Reply::Denied)
+    );
+    assert_eq!(
+        engine.control(Control::Status(2, session, query)),
+        Ok(Reply::Denied)
+    );
+    let new_session = created(engine.control(Control::Open(2)).unwrap());
+    assert_ne!(session, new_session);
+    let new_query = created(
+        engine
+            .control(Control::Start(2, new_session, 30_000))
+            .unwrap(),
+    );
+    assert_eq!(
+        engine.control(Control::Close(2, new_session)),
+        Ok(Reply::Ok)
+    );
+    assert_eq!(
+        engine.control(Control::Status(2, new_session, new_query)),
+        Ok(Reply::Denied)
+    );
+    assert!(engine.shutdown());
+}
+
+#[test]
+fn rejects_duplicate_requests_and_late_or_incompatible_replies() {
+    let mut raw = Raw::connect();
+    let command = Control::Document(1);
+    protocol::send(
+        raw.0.stdin.as_mut().unwrap(),
+        protocol::CONTROL,
+        &command.encode(1),
+    )
+    .unwrap();
+    assert_eq!(
+        protocol::response(raw.0.stdout.as_mut().unwrap(), 1, command).unwrap(),
+        Reply::Ok
+    );
+    protocol::send(
+        raw.0.stdin.as_mut().unwrap(),
+        protocol::CONTROL,
+        &Control::Open(1).encode(1),
+    )
+    .unwrap();
+    assert_eq!(raw.exit(3000), 1);
+    let mut wire = Vec::new();
+    for (reply, serial) in [(Reply::Ok, 1), (Reply::Ok, 1), (Reply::Pending, 2)] {
+        protocol::send(&mut wire, protocol::RESPONSE, &reply.encode(serial)).unwrap();
+    }
+    let mut input = wire.as_slice();
+    assert_eq!(
+        protocol::response(&mut input, 1, command).unwrap(),
+        Reply::Ok
+    );
+    assert!(protocol::response(&mut input, 2, command).is_err());
+    assert!(protocol::response(&mut input, 2, command).is_err());
+}
+
 #[test]
 fn startup_failure_and_engine_loss_are_terminal() {
     assert!(Engine::launch(&Path::new(EXE).with_file_name("missing-engine-test.exe")).is_err());
     let engine = Engine::launch(Path::new(EXE)).unwrap();
+    start_activity(&engine);
     let handle = watch(engine.id(), PROCESS_TERMINATE);
     unsafe {
         assert_ne!(TerminateProcess(handle.as_raw_handle(), 4), 0);
@@ -281,6 +425,7 @@ fn startup_failure_and_engine_loss_are_terminal() {
 fn parent_loss_leaves_no_engine() {
     if std::env::var_os("OXIDEX_TEST_HOST").is_some() {
         let engine = Engine::launch(Path::new(EXE)).unwrap();
+        start_activity(&engine);
         println!("OXIDEX_PID={}", engine.id());
         std::io::stdout().flush().unwrap();
         std::thread::sleep(Duration::from_secs(15));

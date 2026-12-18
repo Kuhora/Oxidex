@@ -1,5 +1,8 @@
 //! Private, one-child Windows transport. No command registration.
-use crate::{ipc, protocol};
+use crate::{
+    ipc,
+    protocol::{self, Control, Reply},
+};
 use std::{
     io::{self, ErrorKind},
     os::windows::{
@@ -68,16 +71,17 @@ fn contain(child: &Child) -> io::Result<OwnedHandle> {
 
 enum Request {
     Check(Vec<u8>),
+    Control(Control),
     Stop,
 }
 
 struct Link {
     send: SyncSender<Request>,
-    replies: Receiver<()>,
+    replies: Receiver<Option<Reply>>,
 }
 
 impl Link {
-    fn transact(&self, request: Request, limit: Duration) -> io::Result<()> {
+    fn transact(&self, request: Request, limit: Duration) -> io::Result<Option<Reply>> {
         self.send
             .try_send(request)
             .map_err(|_| ErrorKind::BrokenPipe)?;
@@ -139,16 +143,24 @@ impl Engine {
         // child even when the worker is blocked in a synchronous read or write.
         let worker = std::thread::Builder::new().spawn(move || -> io::Result<()> {
             protocol::client(&mut input, &mut out)?;
-            while notify.try_send(()).is_ok() {
+            let mut reply = None;
+            let mut serial = 0u64;
+            while notify.try_send(reply).is_ok() {
                 match requests.recv() {
                     Ok(Request::Check(bytes)) => {
                         protocol::send(&mut out, protocol::CHECK, &bytes)?;
                         protocol::ack(&mut input, protocol::ACCEPTED)?;
+                        reply = None;
+                    }
+                    Ok(Request::Control(command)) => {
+                        serial = serial.checked_add(1).ok_or(ErrorKind::InvalidData)?;
+                        protocol::send(&mut out, protocol::CONTROL, &command.encode(serial))?;
+                        reply = Some(protocol::response(&mut input, serial, command)?);
                     }
                     Ok(Request::Stop) => {
                         protocol::send(&mut out, protocol::STOP, &[])?;
                         protocol::ack(&mut input, protocol::STOPPED)?;
-                        let _ = notify.try_send(());
+                        let _ = notify.try_send(None);
                         break;
                     }
                     Err(_) => break,
@@ -182,6 +194,23 @@ impl Engine {
     }
 
     pub fn probe(&self, bytes: &[u8]) -> Result<(), ipc::PublicError> {
+        self.exchange(|| {
+            ipc::validate_probe(bytes)?;
+            Ok(Request::Check(bytes.to_vec()))
+        })
+        .map(|_| ())
+    }
+
+    /// Native-only synthetic testing API. Renderer input cannot reach this link.
+    pub fn control(&self, command: Control) -> Result<Reply, ipc::PublicError> {
+        self.exchange(|| Ok(Request::Control(command)))?
+            .ok_or(ipc::PublicError::Protocol)
+    }
+
+    fn exchange(
+        &self,
+        request: impl FnOnce() -> Result<Request, ipc::PublicError>,
+    ) -> Result<Option<Reply>, ipc::PublicError> {
         if self.closing.load(Ordering::Acquire) {
             return Err(ipc::PublicError::Unavailable);
         }
@@ -191,19 +220,20 @@ impl Engine {
             return Err(ipc::PublicError::Unavailable);
         }
         let link = slot.as_ref().ok_or(ipc::PublicError::Unavailable)?;
-        ipc::validate_probe(bytes)?;
-        if let Err(error) = link.transact(Request::Check(bytes.to_vec()), Duration::from_secs(6)) {
-            self.close_admission();
-            slot.take();
-            drop(slot);
-            self.shutdown();
-            return Err(if error.kind() == ErrorKind::TimedOut {
-                ipc::PublicError::Timeout
-            } else {
-                ipc::PublicError::Transport
-            });
+        match link.transact(request()?, Duration::from_secs(6)) {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                self.close_admission();
+                slot.take();
+                drop(slot);
+                self.shutdown();
+                Err(if error.kind() == ErrorKind::TimedOut {
+                    ipc::PublicError::Timeout
+                } else {
+                    ipc::PublicError::Transport
+                })
+            }
         }
-        Ok(())
     }
 
     fn finish(&self, graceful: bool) -> bool {

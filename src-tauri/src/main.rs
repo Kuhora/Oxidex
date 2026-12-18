@@ -3,7 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use oxidex_core::execution::DriverLogFilter;
-use oxidex_desktop::supervisor::Engine;
+use oxidex_desktop::{
+    protocol::{Control, Reply},
+    supervisor::Engine,
+};
 use tauri::{Manager, RunEvent, WebviewWindowBuilder, WindowEvent, webview::NewWindowResponse};
 
 static DRIVER_LOG_FILTER: DriverLogFilter = DriverLogFilter(None);
@@ -41,21 +44,42 @@ fn main() {
                 "http://tauri.localhost".parse()?
             };
             let origin = app_url.origin();
+            let (documents, mut changes) = tokio::sync::watch::channel(0u64);
             WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .on_navigation(move |url| url.origin() == origin)
+                .on_navigation(move |url| {
+                    url.origin() == origin
+                        && documents.send_if_modified(|epoch| {
+                            let Some(next) = epoch.checked_add(1) else {
+                                return false;
+                            };
+                            *epoch = next;
+                            true
+                        })
+                })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .build()?;
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     let gate = handle.state::<Shutdown>();
                     if gate.0.load(Ordering::Relaxed) {
                         break;
                     }
-                    if !handle.state::<Engine>().running() && gate.begin_shutdown() {
+                    let failed = tokio::select! {
+                        _ = tick.tick() => !handle.state::<Engine>().running(),
+                        change = changes.changed() => {
+                            if change.is_err() { break; }
+                            let epoch = *changes.borrow_and_update();
+                            let app = handle.clone();
+                            !matches!(tauri::async_runtime::spawn_blocking(move || {
+                                app.state::<Engine>().control(Control::Document(epoch))
+                            }).await, Ok(Ok(Reply::Ok)))
+                        }
+                    };
+                    if failed && gate.begin_shutdown() {
                         handle.state::<Engine>().close_admission();
-                        eprintln!("Database engine lost. Cleanup is unconfirmed.");
+                        eprintln!("Database engine or document synchronization failed.");
                         tauri::async_runtime::spawn_blocking(move || {
                             handle.state::<Engine>().shutdown();
                             handle.exit(1);
@@ -75,6 +99,11 @@ fn main() {
                     event: WindowEvent::CloseRequested { api, .. },
                     ..
                 } if label == "main" => api.prevent_close(),
+                RunEvent::WindowEvent {
+                    label,
+                    event: WindowEvent::Destroyed,
+                    ..
+                } if label == "main" => {}
                 // The shutdown task requests the final exit with an explicit code.
                 RunEvent::ExitRequested {
                     code: None, api, ..

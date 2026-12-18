@@ -886,6 +886,22 @@ The supervisor reports unconfirmed cleanup if either Windows handle fails to sig
 
 The local Windows corrective run passed 113 standard workspace tests, including the supervisor races and all ten engine integration tests. The three ephemeral TLS tests, the locked build, Rustfmt, Clippy with warnings denied, and the whitespace check also passed. The test cases exercised child loss and job closure. They did not inject a Windows handle wait failure.
 
+### 3.3 and 3.3B Git checkpoint
+
+Both Windows jobs passed for `720f7ccca58257ce8cf6f8dcd2052fcdeb546d42` in [GitHub Actions run 50189761404](https://github.com/Kuhora/Oxidex/actions/runs/50189761404). The checkpoint includes the developer's provisional A21 availability disposition and the A31 and A32 fixes. The 3.4A work started after that pass and is verified separately.
+
+### 3.4A local verification
+
+The independent review was favorable. The 3.4A checkpoint contains the native synthetic control and ownership foundation.
+
+Keep the desktop and engine binaries from the same build. Protocol v2 rejects older peers. Use the Windows desktop build commands above. Run `cargo test --locked -p oxidex-desktop --all-targets` for the authenticated pipe tests, the supervisor tests and the bounded queue test. The tests need neither WebView2 experiments nor a database server.
+
+The real-process tests exercise four simultaneous operations, cancellation while other operations remain pending, capacity held by unconsumed terminal status and recovery after it is consumed. They reject stale document generations, cross-session query IDs and duplicate request serials. The response parser tests reject a delayed duplicate and an incompatible reply. The process-loss tests kill a disposable desktop host or engine while a synthetic operation is active. The existing malformed-frame and authentication tests continue to cover protocol v2.
+
+The local Windows run passed the locked workspace build, Rustfmt, Clippy with warnings denied for both desktop feature configurations, 117 standard tests including 13 engine integration tests, and three ephemeral TLS tests. The Tauri release build opened a main window with one engine child. Both exited with code 0 on native close. The checkpoint CI result covers 3.3 and 3.3B. These 3.4A results are local.
+
+The Windows child and worker limits remain provisional. Control round trips share the pipe and can contend with a frame already on the wire. Frontend-to-document authentication, real PostgreSQL ownership and cancellation, and result-stream backpressure require separate evidence. See the [3.4A architecture](architecture.md#synthetic-session-and-query-lifecycle-34a).
+
 ## Verification record
 
 The developer reported the following versions on the prepared Windows environment. These are observations from that machine. The setup instructions use the stable channel, so later installations may show newer versions.

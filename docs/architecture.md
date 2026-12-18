@@ -385,7 +385,7 @@ Review the decision before enabling sensitive webview grants or releasing the ap
 
 ## Isolated database engine (3.3B)
 
-The two Windows executables belong to one Cargo package. `oxidex.exe` owns Tauri, the webview, the four-slot ingress validator and one supervisor. It resolves `oxidex-engine.exe` beside its own executable before creating the window. The engine starts no renderer and creates exactly one session registry after authentication. Both binaries link the shared validation library. `oxidex-core` remains an independent library. No startup connection, credential storage, webview command or database dispatch exists.
+The two Windows executables belong to one Cargo package. `oxidex.exe` owns Tauri, the webview, the four-slot ingress validator and one supervisor. It resolves `oxidex-engine.exe` beside its own executable before creating the window. The engine starts no renderer and creates exactly one session registry after authentication. Both binaries link the shared validation library. `oxidex-core` remains an independent library. No startup connection, credential storage, webview command or database dispatch exists. The following v1 description records the approved 3.3B checkpoint. The active protocol is described under 3.4A.
 
 ### Private transport and authority
 
@@ -425,6 +425,24 @@ A single Tauri shutdown task runs the blocking exchange off the UI thread. A 250
 | Engine | Separate address space, job ceiling and header-first rejection. [Tests](development.md#isolated-engine-verification-33b) cover excessive declarations and process loss. No result stream or production credential flow exists. |
 
 **A21 remains open.** The engine boundary limits synthetic input costs. UI availability, system-wide memory pressure and transaction outcomes on host loss remain subject to the provisional disposition above.
+
+## Synthetic session and query lifecycle (3.4A)
+
+The 3.3 and 3.3B checkpoint passed both Windows CI jobs before implementation of 3.4A. This stage exercises session ownership and cancellation with synthetic timers. The engine still owns the only `SessionManager`. The native document registry and synthetic sessions hold no database connections or credentials. The webview capability list and registered command set stay empty.
+
+### Engine execution and control
+
+A current-thread Tokio runtime runs continuously from handshake completion through core shutdown. Dedicated threads perform synchronous pipe reads and writes. Bounded channels with one frame each connect them to the runtime. The reader may also hold one decoded body. The existing CHECK body limit is 256 KiB, with validation before allocation. CONTROL and RESPONSE bodies are fixed at 33 and 17 bytes. A full transport channel ends the connection. The read deadline begins at the first byte and the writer has a separate deadline for a blocked pipe. Shutdown keeps the A31 gate and A32 process and worker waits.
+
+Protocol v2 keeps the inherited handles and challenge-response authentication. It binds the wire version into the handshake. The supervisor assigns a checked, monotonically increasing nonzero serial to each CONTROL, and the engine rejects repeated or older serials. The supervisor accepts only a response with the matching serial and a code and body compatible with that command. Protocol failure terminates the link. The short command round trips carry no result stream or unsolicited completions. The engine admits up to four operations across eight synthetic sessions and at most one operation per session. Terminal states retain their slots until collected, closed, or revoked.
+
+Control uses small round trips over the existing pipes. Starting an operation returns immediately with its identifier. Status is pulled on demand. Cancel and document rotation run in the dispatcher while timers are active and while terminal results are uncollected. The supervisor admits one wire exchange at a time and rejects local contention with Busy. Control can therefore contend with a frame already on the wire, including a CHECK, but does not wait for a timer or a result consumer. The architecture has no second physical pipe for control. A failed document update takes the desktop through shutdown rather than continuing with uncertain authorization.
+
+### Authority and revocation
+
+Accepted main-window navigation, including reload, increments a generation in native code. The watch channel retains only the newest generation. The engine accepts only strictly newer generations and drops all synthetic sessions and pending or terminal operations when it installs one. No document is active before the first generation arrives. Shutdown closes admission and drops the registry. Parent loss closes the pipes or triggers job containment. Session and query IDs are engine-minted within the authenticated link, and every operation checks the current generation, the session and, where applicable, the exact active query.
+
+The navigation signal does not authenticate renderer calls. No renderer call can reach these controls in 3.4A. Before exposing a renderer path, bind requests to trusted document evidence, invalidate it at navigation start and discard stale in-flight replies even while the engine has yet to acknowledge the new generation. Real database session ownership and wire-level cancellation confirmation require integration evidence. Synthetic Cancelled is local state only.
 
 ## Desktop application admission
 
