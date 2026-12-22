@@ -1,0 +1,9 @@
+[workspace]
+[package]
+name="ox51"
+version="0.0.0"
+edition="2024"
+[dependencies]
+rusqlite={version="=0.44.0",default-features=false,features=["bundled"]}
+windows-native-keyring-store={version="=1.1.0",default-features=false}
+keyring-core="1"

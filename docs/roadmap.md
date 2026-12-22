@@ -110,3 +110,7 @@ The developer confirmed final independent approval of Sprint 04 after the instal
 | 4.4 | Present bounded results, cancellation evidence and unknown outcomes | [Independently approved, including A40 and A41](sprint-04-task-4.4-review.md) |
 | 4.5 | Browse live PostgreSQL metadata under native ownership | [Independently approved](sprint-04-task-4.5-review.md) |
 | 4.6 | Verify the full MVP on Windows, audit and package v0.1 | [Integrated validation and remaining gates](sprint-04-task-4.6-review.md) |
+
+## Sprint 05 work items
+
+[v0.1.0](https://github.com/Kuhora/Oxidex/releases/tag/v0.1.0) shipped at `eea9098`. [Sprint 05](sprint-05.md) records the approved local persistence architecture and isolated Windows probes.
