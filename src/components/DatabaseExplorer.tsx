@@ -1,0 +1,102 @@
+import { ChevronRight, Columns3, Database, Eye, Folder, FolderTree, KeyRound, RefreshCw, Table2, Unplug, X } from "lucide-react";
+import type { KeyboardEvent, ReactNode } from "react";
+import { catalogKey, roots } from "../catalog-model";
+import type { CatalogAddress, CatalogItem } from "../catalog-model";
+import type { useCatalog } from "./useCatalog";
+import { quoteIdentifier } from "../sql-workspace";
+
+type Catalog = ReturnType<typeof useCatalog>;
+
+function treeKey(event: KeyboardEvent<HTMLElement>) {
+  const details = event.currentTarget.parentElement;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+    event.preventDefault();
+    details.open = event.key === "ArrowRight";
+  }
+}
+
+function Branch({ label, children, load, suffix, marker }: {
+  label: ReactNode; children: ReactNode; load?: () => void; suffix?: string; marker?: string;
+}) {
+  return <details onToggle={(event) => {
+    if (event.target === event.currentTarget && event.currentTarget.open) load?.();
+  }}>
+    <summary onKeyDown={treeKey} data-catalog-kind={marker}>
+      <ChevronRight className="catalog-chevron" size={13} aria-hidden="true" />
+      {label}{suffix && <span className="catalog-type" title={suffix}>{suffix}</span>}
+    </summary>
+    <div className="catalog-children">{children}</div>
+  </details>;
+}
+
+function Page({ address, catalog, children }: {
+  address: CatalogAddress; catalog: Catalog; children: (items: CatalogItem[]) => ReactNode;
+}) {
+  const key = catalogKey(address);
+  const page = catalog.cache[key];
+  return <>
+    {page?.items.length ? children(page.items) : page ? <p className="catalog-message">No visible objects</p> : null}
+    {catalog.loading === key ? <p role="status" className="catalog-message">Loading…</p> :
+      (!page || page.next !== undefined) && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading)}
+        onClick={() => catalog.load(address)}>{page ? "Load more" : "Load objects"}</button>}
+  </>;
+}
+
+function Relation({ item, catalog }: { item: Extract<CatalogItem, { kind: "table" | "view" }>; catalog: Catalog }) {
+  const columns: CatalogAddress = { kind: "columns", scope: item.key };
+  const keys: CatalogAddress = { kind: "keys", scope: item.key };
+  const Icon = item.kind === "table" ? Table2 : Eye;
+  return <Branch marker={item.kind} label={<><Icon size={14} aria-hidden="true" /><span className="catalog-name" title={item.name}>{item.name}</span></>}
+    load={() => { if (!catalog.cache[catalogKey(columns)]) catalog.load(columns); }}>
+    <Page address={columns} catalog={catalog}>{(items) => items.map((column) => column.kind === "column" && <Branch key={column.key}
+      marker="column" suffix={column.type} label={<><Columns3 size={13} aria-hidden="true" /><span className="catalog-name" title={column.name}>{column.name}</span></>}>
+      <p className="catalog-message">{column.nullable ? "Nullable" : "Not nullable"}</p>
+      {column.value !== null && <p className="catalog-message">Default <code>{column.value}{column.shortened && "…"}</code></p>}
+    </Branch>)}</Page>
+    {item.kind === "table" && <Branch marker="keys" label={<><KeyRound size={13} aria-hidden="true" /><span>Keys</span></>}
+      load={() => { if (!catalog.cache[catalogKey(keys)]) catalog.load(keys); }}>
+      <Page address={keys} catalog={catalog}>{(items) => items.map((key) => (key.kind === "primary" || key.kind === "foreign") &&
+        <Branch key={key.key} marker={key.kind} suffix={key.kind === "primary" ? "PK" : "FK"}
+          label={<><KeyRound size={13} aria-hidden="true" /><span className="catalog-name" title={key.name}>{key.name}</span></>}>
+          <p className="catalog-message"><code>{key.definition}{key.shortened && "…"}</code></p>
+          {key.target && <p className="catalog-message">References <code>{key.target.map(quoteIdentifier).join(".")}</code></p>}
+        </Branch>)}</Page>
+    </Branch>}
+  </Branch>;
+}
+
+export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
+  catalog: Catalog; open: boolean; ready: boolean; lost: boolean; onClose: () => void;
+}) {
+  return <aside id="explorer" aria-label="Database explorer" className="explorer" data-open={open} hidden={!open}>
+    <div className="pane-heading"><FolderTree size={15} aria-hidden="true" /><h2>Database Explorer</h2>
+      <div className="catalog-actions ml-auto">
+        {catalog.connected && <>
+          <button type="button" className="icon" aria-label="Refresh metadata" title="Refresh metadata" disabled={Boolean(catalog.loading) || lost} onClick={catalog.refresh}>
+            <RefreshCw size={14} aria-hidden="true" />
+          </button>
+          <button type="button" className="icon" aria-label="Disconnect Explorer" title="Disconnect Explorer" disabled={Boolean(catalog.loading) || lost} onClick={catalog.disconnect}>
+            <Unplug size={14} aria-hidden="true" />
+          </button>
+        </>}
+        <button id="explorer-close" className="icon explorer-close" type="button" onClick={onClose} aria-label="Hide Explorer"><X size={14} aria-hidden="true" /></button>
+      </div>
+    </div>
+    <div className="explorer-content catalog-tree" aria-busy={Boolean(catalog.loading)}>
+      <div className="database-item"><Database size={15} aria-hidden="true" /><span className="catalog-name" data-catalog-database={catalog.database} title={catalog.database}>{catalog.database ?? "PostgreSQL"}</span></div>
+      {!ready || lost ? <p className="catalog-message">{lost ? "Database transport lost" : "Database access from this window is disabled"}</p> :
+        !catalog.connected && <button className="action run" type="button" disabled={Boolean(catalog.loading)} onClick={catalog.refresh}>Load database</button>}
+      {catalog.problem && <p className="catalog-message catalog-problem" role="status">{catalog.problem}</p>}
+      {catalog.loading && !catalog.database && <p className="catalog-message" role="status">{catalog.loading === "disconnect" ? "Closing metadata session…" : "Loading database…"}</p>}
+      {catalog.database && <Page address={roots} catalog={catalog}>{(items) => items.map((schema) => {
+        const address: CatalogAddress = { kind: "relations", scope: schema.key };
+        return <Branch key={schema.key} marker="schema" label={<><Folder size={14} aria-hidden="true" /><span className="catalog-name" title={schema.name}>{schema.name}</span></>}
+          load={() => { if (!catalog.cache[catalogKey(address)]) catalog.load(address); }}>
+          <Page address={address} catalog={catalog}>{(relations) => relations.map((relation) => (relation.kind === "table" || relation.kind === "view") &&
+            <Relation key={relation.key} item={relation} catalog={catalog} />)}</Page>
+        </Branch>;
+      })}</Page>}
+    </div>
+  </aside>;
+}

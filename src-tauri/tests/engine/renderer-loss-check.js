@@ -29,7 +29,7 @@ void (async () => {
   };
   await wait(() => button("Open session"));
   button("Open session").click();
-  await wait(() => button("Run query") && !button("Run query").disabled);
+  await wait(() => document.querySelector("#db-state")?.textContent === "Connected");
   set("#sql", "SELECT pg_sleep(35) /* renderer loss */");
   set("#db-timeout", "45000");
   await new Promise((resolve) => setTimeout(resolve, 25));

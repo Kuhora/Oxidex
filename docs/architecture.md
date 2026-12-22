@@ -541,7 +541,7 @@ These statuses apply to the independently approved Sprint 03 implementation. A n
 | A23 | Corrected | Real server activity precedes coordinated shutdown in the native and desktop fixtures. |
 | A24 | Corrected | Desktop tests exercise explicit, normal and unconfirmed exit codes. The app exposes no restart path. |
 | A25 | Mitigated | Both Rust lockfiles and the npm graph were scanned. The driver adaptation was traced to its upstream archive. Distribution notices and future advisories remain maintenance work. |
-| A26 | Accepted provisionally | Tailwind scans the single UI source file explicitly. Revisit the source list when adding a component elsewhere. |
+| A26 | Resolved in 4.2 | The production stylesheet explicitly scans the entry and `src/components`. A mapped WebView2 regression checks the computed Tailwind screen-reader utility on the SQL label. |
 | A27 | Mitigated | Fixed mappings and private records bound the application's inbound storage. Release pressure and pause measurements cover the tested windows. The browser and operating system retain independent allocation budgets. |
 | A28 | Mitigated | The mapped route disables WebMessage and removes both stock filters. Authorized publication, oversize and foreign-session tests complement CSP probes for connect, frame and worker paths. |
 | A29 | Corrected | Native requests and query IDs are checked against the current document and exact session. Renderer identity is covered by A34. |
@@ -618,6 +618,8 @@ The coordinator closes admission, drops the mailbox COM references on the STA, c
 
 ## Desktop application admission
 
+The v0.1.0 follow-up extends the original public-root default with a native `ca:` option. The user selects one DER certificate for the temporary grant. The selected issuer replaces the public root set only for that grant. Cancellation provides no grant. The renderer receives neither the path nor the certificate. The existing core verifier checks chain and server identity, including on cancellation connections. The Windows trust store stays untouched.
+
 One Tauri-managed `Ingress` shares four validation slots across the application. A native caller must present an ACL decision, both `main` labels, the exact build origin and an owner matching a native document identity. The authorizer separately compares the requested profile or session and, for cancellation, the active query. An ID is a lookup key. Trusted grants cannot be deserialized from a request. Tests supply synthetic grants. Live ownership issuance, revocation on reload or close and atomic rechecking at dispatch remain prerequisites for 3.4.
 
 Tauri checks a local application command against its ACL when an application manifest exists. An empty window capability alone can otherwise leave custom local commands outside this check. The deny permission in `src-tauri/permissions/database.toml` causes tauri-build 2.8.1 to emit that manifest (`src/acl.rs:421–425`). The main capability grants nothing. Tauri matches window or webview labels at ACL resolution, so the native policy requires both. The invoke key provides no session ownership. The [capability model](https://v2.tauri.app/security/capabilities/) also leaves browser and transport resource limits to other layers.
@@ -643,13 +645,17 @@ Request DTOs have no Debug or Serialize implementation. Owned passwords enter a 
 
 ## Frontend
 
-The initial shell uses React, strict TypeScript, Vite, Tailwind CSS and Lucide. It shows startup status in one native window. Start with native React state as interaction is added. Evaluate shadcn/ui and Zustand when concrete interface or cross-component state needs justify them.
+The production workbench uses React, strict TypeScript, Vite, Tailwind CSS and Lucide. Task 4.3 keeps each tab's draft, selection, session and transaction in memory. A native text area provides selection and keyboard input. A bounded PostgreSQL syntax layer and local keyword list use packaged CSS. The [4.3 review](sprint-04-task-4.3-review.md) records the editor library evaluation and evidence.
 
-Monaco Editor is the first candidate for the SQL editor. TanStack Table and TanStack Virtual are the first candidates for table state and future grid virtualization. Validate Windows webview behavior, startup and bundle costs, keyboard accessibility, and scrolling with representative result sizes before committing to these candidates.
+The Windows grant owns the production and read-only flags. The protected mailbox publishes only those two flags on its existing heartbeat reply. Session creation accepts a fixed command that uses the native grant. The isolated engine verifies PostgreSQL permissions at read-only connection admission, within the connection deadline. Production query confirmation is an operator-facing step tied to the captured SQL and execution options. PostgreSQL retains permission enforcement.
+
+The Database Explorer opens a dedicated session under the same grant and quotas when the user first loads the database. Its native mailbox operations carry an object scope and cursor. The host supplies fixed, prepared catalog queries, and the engine starts the session with read-only transactions. Editor SQL cannot target that session through the mailbox. The bounded renderer cache also provides local identifier suggestions. See the [4.5 review](sprint-04-task-4.5-review.md).
 
 References: [React state](https://react.dev/learn/managing-state), [TypeScript strict mode](https://www.typescriptlang.org/tsconfig/strict.html), [Vite](https://vite.dev/guide/), [Tailwind CSS](https://tailwindcss.com/docs/installation/using-vite), [shadcn/ui](https://ui.shadcn.com/docs), [Lucide](https://lucide.dev/guide/), [Monaco Editor](https://microsoft.github.io/monaco-editor/), [TanStack Table](https://tanstack.com/table/latest), [TanStack Virtual](https://tanstack.com/virtual/latest), [Zustand](https://zustand.docs.pmnd.rs/).
 
 ## Local storage and delivery
+
+The Windows x64 v0.1.0 distribution uses a per-user NSIS installer. Tauri embeds the production assets in `oxidex.exe`, and the bundle installs `oxidex-engine.exe` beside it. The host resolves the engine relative to its own executable. Startup retains Windows Credential UI, the exclusive WebView2 profile and alternative A. The installer uses the Microsoft WebView2 bootstrapper when the Evergreen Runtime is missing. The [Sprint 04 validation record](sprint-04-task-4.6-review.md) documents the package and its remaining validation gates.
 
 Use SQLite for future local persistence of profiles and settings. Persistent SQL history is a future opt-in feature. Evaluate `rusqlite` for access, including migrations and how blocking file I/O will stay off the async execution path. The MVP keeps passwords in memory only. For future credential persistence, evaluate `keyring` for native OS vault integration. If the vault is unavailable, continue with session-only credentials.
 

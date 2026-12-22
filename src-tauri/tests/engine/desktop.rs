@@ -18,6 +18,10 @@ enum Exit {
     EngineLoss,
     BrowserLoss,
     Renderer,
+    Catalog(bool),
+    CatalogCycles,
+    Narrator,
+    ReadOnly,
     ConsumerLoss,
     RendererLoss,
     DesktopLoss,
@@ -101,6 +105,41 @@ fn postgres_17_desktop_browser_loss() {
 fn postgres_17_desktop_renderer() {
     assert!(!tauri::is_dev());
     run(Exit::Renderer, 23);
+}
+
+#[test]
+#[ignore = "requires mapped WebView2 and a disposable PostgreSQL 17 catalog with TLS"]
+fn postgres_17_desktop_catalog() {
+    assert!(!tauri::is_dev());
+    run(Exit::Catalog(false), 23);
+}
+
+#[test]
+#[ignore = "ten release catalog cycles with disposable PostgreSQL"]
+fn postgres_17_desktop_catalog_cycles() {
+    assert!(!tauri::is_dev());
+    run(Exit::CatalogCycles, 23);
+}
+
+#[test]
+#[ignore = "requires mapped WebView2 and the disposable restricted catalog role with TLS"]
+fn postgres_17_desktop_catalog_restricted() {
+    assert!(!tauri::is_dev());
+    run(Exit::Catalog(true), 23);
+}
+
+#[test]
+#[ignore = "requires operator listening with Windows Narrator in the mapped TLS workspace"]
+fn postgres_17_desktop_narrator() {
+    assert!(!tauri::is_dev());
+    run(Exit::Narrator, 0);
+}
+
+#[test]
+#[ignore = "requires mapped WebView2 and a disposable PostgreSQL 17 restricted login with TLS"]
+fn postgres_17_desktop_read_only() {
+    assert!(!tauri::is_dev());
+    run(Exit::ReadOnly, 23);
 }
 
 #[test]
@@ -200,7 +239,7 @@ fn run(exit: Exit, expected: i32) {
             let credentials = |with_ca: bool| desktop::DialogFixture {
                 endpoint: format!("oxidex_probe@127.0.0.1:{}/oxidex_probe", fixture.port),
                 password: fixture.password.clone(),
-                private_ca: with_ca.then(|| fixture.ca.clone()),
+                private_ca: with_ca.then(|| fixture.ca_path.clone().into()),
             };
             #[cfg(feature = "profile-review")]
             if let Exit::DialogCodec(with_ca) = exit {
@@ -214,15 +253,36 @@ fn run(exit: Exit, expected: i32) {
                 && matches!(
                     exit,
                     Exit::Renderer
+                        | Exit::Catalog(_)
+                        | Exit::CatalogCycles
+                        | Exit::Narrator
+                        | Exit::ReadOnly
                         | Exit::ConsumerLoss
                         | Exit::RendererLoss
                         | Exit::DesktopLoss
                         | Exit::EngineLoss
                 )
             {
+                let read_only = matches!(exit, Exit::ReadOnly);
+                let username = if matches!(exit, Exit::Catalog(true)) {
+                    "oxidex_catalog_reader"
+                } else if read_only {
+                    "oxidex_reader"
+                } else {
+                    "oxidex_probe"
+                };
                 app.manage(
-                    desktop::RendererGrant::new(fixture.config(1, &fixture.password))
-                        .expect("valid native TLS profile"),
+                    desktop::RendererGrant::new(fixture.config_for(
+                        1,
+                        &fixture.password,
+                        username,
+                        read_only,
+                    ))
+                    .expect("valid native TLS profile")
+                    .for_production(matches!(
+                        exit,
+                        Exit::Renderer | Exit::ReadOnly | Exit::Narrator
+                    )),
                 );
             }
             #[cfg(feature = "profile-review")]
@@ -284,8 +344,24 @@ fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
     } else {
         check_mapped_renderer(&view);
     }
+    if matches!(exit, Exit::Narrator) {
+        println!(
+            "Narrator workspace ready. Listen to the mapped workspace and then close its window."
+        );
+        return;
+    }
     if matches!(exit, Exit::Renderer) {
         check_renderer_postgres(&view, &engine);
+        app.exit(23);
+        return;
+    }
+    if matches!(exit, Exit::Catalog(_) | Exit::CatalogCycles) {
+        check_catalog(&view, &engine, fixture, exit);
+        app.exit(23);
+        return;
+    }
+    if matches!(exit, Exit::ReadOnly) {
+        check_read_only(&view, &engine, fixture);
         app.exit(23);
         return;
     }
@@ -467,7 +543,8 @@ fn check_dialog_tls(view: &WebviewWindow, with_ca: bool) {
           await new Promise(resolve => setTimeout(resolve, 25));
           (await wait(() => button('Run query'))).click();
           await wait(() => text('db-terminal').includes('"succeeded"'));
-          location.hash = text('db-batch').includes('"bool":true') ? 'dialog-verified-tls' : 'dialog-tls-unconfirmed';
+          await wait(() => document.querySelector('#result-table tbody td'));
+          location.hash = document.querySelector('#result-table tbody td').textContent === 'true' ? 'dialog-verified-tls' : 'dialog-tls-unconfirmed';
         } catch {
           location.hash = 'dialog-probe-timeout';
         }
@@ -532,17 +609,40 @@ fn wait_marker(view: &WebviewWindow, expected: &str, timeout: Duration) {
 
 fn check_renderer_postgres(view: &WebviewWindow, engine: &Engine) {
     load::memory("renderer-baseline", engine);
+    let captures = std::env::var_os("OXIDEX_WORKSPACE_CAPTURES").map(std::path::PathBuf::from);
+    if captures.is_some() {
+        view.eval("window.oxidexCaptureWorkspace = true").unwrap();
+    }
     view.eval(include_str!("renderer-check.js")).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     let mut sampled = std::collections::BTreeSet::new();
     loop {
         let url = view.url().unwrap();
         let marker = url.fragment().unwrap_or_default();
+        if marker == "workspace-capture"
+            && let Some(directory) = &captures
+        {
+            capture_workspace(view, directory);
+        }
         if let Some(scenario) = marker.strip_prefix("renderer-sample-")
-            && matches!(scenario, "pressure" | "paused" | "concurrent")
+            && matches!(
+                scenario,
+                "pressure" | "paused" | "concurrent" | "retained-tabs"
+            )
             && sampled.insert(scenario.to_owned())
         {
             load::memory(scenario, engine);
+        }
+        if let Some((bytes, rows)) = marker
+            .strip_prefix("renderer-retention-")
+            .and_then(|values| values.split_once('-'))
+            && sampled.insert("retention".into())
+        {
+            let bytes = bytes.parse::<usize>().unwrap();
+            let rows = rows.parse::<usize>().unwrap();
+            assert!(bytes > 0 && bytes <= 4 * 1024 * 1024 && rows == 11);
+            println!("Renderer retained {bytes} encoded result bytes and {rows} rows.");
+            load::memory("retention", engine);
         }
         assert!(!marker.starts_with("renderer-failed-"), "{marker}");
         if marker.starts_with("renderer-passed-") {
@@ -556,6 +656,298 @@ fn check_renderer_postgres(view: &WebviewWindow, engine: &Engine) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn check_catalog(view: &WebviewWindow, engine: &Engine, fixture: &PostgresFixture, exit: Exit) {
+    let restricted = matches!(exit, Exit::Catalog(true));
+    if !restricted {
+        load::memory("catalog-baseline", engine);
+    }
+    let captures = std::env::var_os("OXIDEX_CATALOG_CAPTURES").map(std::path::PathBuf::from);
+    if !restricted && captures.is_some() {
+        view.eval("window.oxidexCaptureWorkspace = true").unwrap();
+    }
+    if restricted {
+        view.eval("window.fixtureRestrictedCatalog = true").unwrap();
+    }
+    let cycles = matches!(exit, Exit::CatalogCycles);
+    if cycles {
+        view.eval("window.fixtureCatalogCycles = true").unwrap();
+    }
+    view.eval(include_str!("renderer-catalog.js")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(if cycles { 240 } else { 60 });
+    let mut handled = std::collections::BTreeSet::new();
+    let mut holder = None;
+    loop {
+        let url = view.url().unwrap();
+        let marker = url.fragment().unwrap_or_default();
+        assert!(!marker.starts_with("catalog-failed-"), "{marker}");
+        if marker == "catalog-passed" {
+            println!("Catalog TLS fixture passed (restricted role: {restricted}).");
+            return;
+        }
+        if handled.insert(marker.to_owned()) {
+            if let Some(sample) = marker.strip_prefix("catalog-sample-")
+                && ((cycles
+                    && sample.len() <= 32
+                    && sample
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                    || matches!(sample, "concurrent" | "disconnected")
+                    || sample.strip_prefix("retained-").is_some_and(|count| {
+                        count
+                            .parse::<usize>()
+                            .is_ok_and(|count| (450..=512).contains(&count))
+                    }))
+            {
+                load::memory(marker, engine);
+                view.eval(format!("window.fixtureCatalogSample = {sample:?}"))
+                    .unwrap();
+            }
+            match marker {
+                "catalog-capture" => capture_workspace(view, captures.as_ref().unwrap()),
+                "catalog-hold-connection" => {
+                    let session = fixture.open(engine, 1, 1, &fixture.password);
+                    assert_eq!(
+                        wait_for_session(engine, 1, session),
+                        SessionReply::State(SessionState::Connected)
+                    );
+                    holder = Some(session);
+                    view.eval("window.fixtureCatalogHeld = true").unwrap();
+                }
+                "catalog-release-connection" => {
+                    let session = holder.take().unwrap();
+                    assert_eq!(
+                        engine.session(1, SessionOp::Close { session }).unwrap(),
+                        SessionReply::Closing
+                    );
+                    let end = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match engine.session(1, SessionOp::State { session }).unwrap() {
+                            SessionReply::State(SessionState::Closed) => break,
+                            SessionReply::State(SessionState::Closing) => (),
+                            other => panic!("unconfirmed quota fixture close: {other:?}"),
+                        }
+                        assert!(std::time::Instant::now() < end);
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    view.eval("window.fixtureCatalogHeld = false").unwrap();
+                }
+                "catalog-arm-revocation" => {
+                    let session = fixture.open(engine, 1, 2, &fixture.password);
+                    assert_eq!(
+                        wait_for_session(engine, 1, session),
+                        SessionReply::State(SessionState::Connected)
+                    );
+                    let (_, terminal, _) = execute_sql(
+                        engine,
+                        session,
+                        serde_json::json!({
+                            "script": "BEGIN; LOCK TABLE pg_catalog.pg_attribute IN ACCESS EXCLUSIVE MODE"
+                        }),
+                        2000,
+                    );
+                    assert_eq!(terminal["outcome"], "succeeded");
+                    holder = Some(session);
+                    view.eval("window.fixtureCatalogArmed = true").unwrap();
+                }
+                "catalog-revoke" => {
+                    let session = holder.take().unwrap();
+                    let end = std::time::Instant::now() + Duration::from_secs(4);
+                    loop {
+                        let (row, terminal, _) = execute_sql(
+                            engine,
+                            session,
+                            serde_json::json!({
+                                "statement": {"text": "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE $1 AND wait_event_type = 'Lock')", "parameters": [{"text": "%FROM pg_catalog.pg_attribute AS a%"}]}
+                            }),
+                            1000,
+                        );
+                        assert_eq!(terminal["outcome"], "succeeded");
+                        if row.unwrap()[0]["bool"] == true {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < end,
+                            "metadata lookup did not block on the fixture lock"
+                        );
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    assert_eq!(engine.control(Control::Document(2)), Ok(Reply::Ok));
+                    println!(
+                        "Document revoked while the catalog lookup was waiting on a PostgreSQL lock."
+                    );
+                }
+                _ => (),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "catalog fixture timed out at {marker}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn check_read_only(view: &WebviewWindow, engine: &Engine, fixture: &PostgresFixture) {
+    for (login, category) in [
+        ("oxidex_probe", "elevated attributes"),
+        (
+            "oxidex_inherited",
+            "write privileges through role membership",
+        ),
+        (
+            "oxidex_owner",
+            "relation ownership with ordinary grants revoked",
+        ),
+        ("oxidex_column_writer", "column-level write grant"),
+        (
+            "oxidex_definer",
+            "executable data-changing SECURITY DEFINER function",
+        ),
+        (
+            "oxidex_large_object",
+            "built-in large-object creation grant",
+        ),
+        ("oxidex_enum_owner", "ENUM ownership"),
+        ("oxidex_collation_owner", "collation ownership"),
+        ("oxidex_parameter_setter", "configuration SET grant"),
+        ("oxidex_foreign_user", "foreign server USAGE grant"),
+    ] {
+        let config = fixture.config_for(2, &fixture.password, login, true);
+        let SessionReply::Opening(session) = engine
+            .session(
+                1,
+                SessionOp::Open {
+                    profile: 2,
+                    config: &config,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected read-only admission attempt for {category}");
+        };
+        assert_eq!(
+            wait_for_session(engine, 1, session),
+            SessionReply::Error(PublicError::ReadOnlyRoleRequired),
+            "{category}"
+        );
+        println!("Read-only admission rejected {category}.");
+        assert_eq!(
+            engine.session(1, SessionOp::State { session }).unwrap(),
+            SessionReply::State(SessionState::Closed)
+        );
+    }
+    view.eval(include_str!("renderer-read-only.js")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(16);
+    loop {
+        let url = view.url().unwrap();
+        let marker = url.fragment().unwrap_or_default();
+        if marker == "read-only-passed" {
+            break;
+        }
+        assert!(!marker.starts_with("read-only-failed-"), "{marker}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "read-only fixture did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    println!(
+        "Read-only: elevated login rejected; PostgreSQL rejected writes under transaction policy and restricted credentials."
+    );
+}
+
+fn capture_workspace(view: &WebviewWindow, directory: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use webview2_com::{CapturePreviewCompletedHandler, Microsoft::Web::WebView2::Win32::*};
+    use windows::{
+        Win32::{
+            System::Com::{IStream, STGC_DEFAULT, STGM_CREATE, STGM_SHARE_EXCLUSIVE, STGM_WRITE},
+            UI::Shell::SHCreateStreamOnFileEx,
+        },
+        core::PCWSTR,
+    };
+
+    for (width, height, name, marker) in [
+        (1280, 800, "sprint-04-desktop.png", "workspace-wide"),
+        (
+            360,
+            320,
+            "sprint-04-desktop-minimum.png",
+            "workspace-minimum",
+        ),
+        (
+            800,
+            540,
+            "sprint-04-desktop-compact.png",
+            "workspace-compact",
+        ),
+    ] {
+        view.set_size(tauri::LogicalSize::new(width, height))
+            .unwrap();
+        view.eval(format!(
+            "setTimeout(() => {{
+                const root = document.documentElement;
+                location.hash = '{marker}-' + [innerWidth, innerHeight, root.scrollWidth, root.scrollHeight].join('-');
+            }}, 150);"
+        ))
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let url = view.url().unwrap();
+            if let Some(size) = url
+                .fragment()
+                .and_then(|part| part.strip_prefix(&format!("{marker}-")))
+            {
+                let expected = format!("{width}-{height}-{width}-{height}");
+                assert_eq!(size, expected, "renderer viewport or document overflow");
+                println!("Mapped production WebView2 fits {width} x {height}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing viewport marker {marker}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let path = directory.join(name);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        view.with_webview(move |platform| unsafe {
+            let capture = || -> windows::core::Result<()> {
+                let stream = SHCreateStreamOnFileEx(
+                    PCWSTR(wide.as_ptr()),
+                    (STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_WRITE).0,
+                    0,
+                    true,
+                    None::<&IStream>,
+                )?;
+                let output = stream.clone();
+                let completed = send.clone();
+                let callback = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                    let _ = completed.send(result.and_then(|()| output.Commit(STGC_DEFAULT)));
+                    Ok(())
+                }));
+                platform.controller().CoreWebView2()?.CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &callback,
+                )
+            };
+            if let Err(error) = capture() {
+                let _ = send.send(Err(error));
+            }
+        })
+        .unwrap();
+        receive
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert!(path.metadata().unwrap().len() > 1024);
+        println!("Captured mapped production WebView2 at {width} x {height}: {name}");
+    }
+    view.eval("window.oxidexCaptureWorkspace = false").unwrap();
 }
 
 fn check_mapped_renderer(view: &WebviewWindow) {

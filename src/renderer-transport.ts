@@ -17,6 +17,7 @@ let sequence = 0;
 let pending = false;
 let failed = false;
 let heartbeat: number | undefined;
+let policy: { readOnly: boolean; production: boolean } | undefined;
 
 export class TransportLost extends Error {
   constructor() { super("Database transport lost"); }
@@ -40,15 +41,31 @@ export function loseTransport() {
   if (shared.additionalData === "oxidex-request") request = buffer;
   else reply = buffer;
   if (request && reply) {
-    heartbeat = window.setInterval(() => {
-      if (!pending) void exchange(0).then(requireReply).catch(loseTransport);
-    }, 1_000);
-    window.dispatchEvent(new Event("oxidex-renderer-ready"));
+    void checkPolicy().then(() => {
+      if (failed) return;
+      heartbeat = window.setInterval(() => {
+        if (!pending) void checkPolicy().catch(loseTransport);
+      }, 1_000);
+      window.dispatchEvent(new Event("oxidex-renderer-ready"));
+    }).catch(loseTransport);
   }
 });
 
+async function checkPolicy() {
+  const frame = requireReply(await exchange(0));
+  const flags = frame.body[0];
+  if (frame.tag !== 4 || frame.body.length !== 1 || flags > 3) throw new TransportLost();
+  const next = { readOnly: Boolean(flags & 1), production: Boolean(flags & 2) };
+  if (policy && (policy.readOnly !== next.readOnly || policy.production !== next.production)) throw new TransportLost();
+  policy = next;
+}
+
+export function rendererPolicy() {
+  return rendererReady() ? policy : undefined;
+}
+
 export function rendererReady() {
-  return Boolean(request && reply && !failed);
+  return Boolean(policy && !failed);
 }
 
 export async function exchange(kind: number, session?: bigint, query = 0n, value?: unknown): Promise<Frame> {
@@ -127,7 +144,7 @@ export function requireReply(frame: Frame) {
 
 export async function consume(
   session: bigint, query: bigint, paused: () => boolean, abandoned: () => boolean,
-  event: (text: string) => void, terminal: (text: string) => void,
+  event: (text: string | undefined, bytes: number) => void, terminal: (text: string) => void,
 ) {
   let staged: Uint8Array | undefined;
   let nextOffset = 0;
@@ -151,8 +168,8 @@ export async function consume(
     const { tag, body } = requireReply(await exchange(4, session, query));
     if (tag === 7 && !staged) break;
     if (tag === 4) { await delay(15); continue; }
-    if (tag === 8 && !staged) { event(decoder.decode(body)); continue; }
-    if (tag === 6 && !staged) { event("Host omitted an event."); continue; }
+    if (tag === 8 && !staged) { event(decoder.decode(body), body.byteLength); continue; }
+    if (tag === 6 && !staged) { event(undefined, 0); continue; }
     if (tag !== 11 || body.length <= 16) throw new Error("protocol");
     const fields = new DataView(body.buffer, body.byteOffset, body.byteLength);
     const id = fields.getBigUint64(0);
@@ -171,7 +188,7 @@ export async function consume(
     staged.set(chunk, offset);
     nextOffset += chunk.length;
     if (nextOffset === total) {
-      event(decoder.decode(staged));
+      event(decoder.decode(staged), staged.byteLength);
       staged = undefined;
     }
   }

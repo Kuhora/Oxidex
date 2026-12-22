@@ -1145,6 +1145,22 @@ In the same mapped React window, the fixture published two mappings once: a 256 
 
 The production database grant was still gated at this checkpoint. These tests measured the asset and controller policies. The later authorized-renderer records cover SQL execution, result retention and end-to-end performance. No dependency version or lockfile changed in this follow-up.
 
+## Task 4.3 editor and database policy checks
+
+Run `node --test tests/sql-workspace.test.mjs` for the PostgreSQL editor scanner, followed by the frontend checks. Run `npm.cmd run build` and `.\experiments\postgres-validation.ps1 -Desktop -Workspace` to exercise the production WebView2 editor, independent transactions, production warning and restricted login against disposable PostgreSQL 17 over verified TLS. The [review record](sprint-04-task-4.3-review.md) describes the native credential prefixes, expectations for restricted roles, the full validation commands and the optional screenshot capture.
+
+## Task 4.5 catalog checks
+
+Run `node --test tests/catalog-model.test.mjs` to check page decoding and local completion. Build the frontend first, then run `.\experiments\postgres-validation.ps1 -Desktop -Explorer` for the catalog and restricted-role cases on production WebView2 with disposable PostgreSQL 17 and verified TLS. The [4.5 review](sprint-04-task-4.5-review.md) records the capture switch, validation results and limits.
+
+### Sprint 04 integrated validation and Windows packaging
+
+Run the PostgreSQL validation script in separate PowerShell processes with `-Desktop -Explorer -Cycles` for ten in-process cycles, `-Desktop -ParentLoss -Reopen -DisconnectChecks` for five immediate reopens, or `-Desktop -DialogProbe` for the selected DER and public-root controls. The [installed offline procedure](sprint-04-task-4.6-review.md#installed-offline-and-narrator-checkpoint) uses `-InstalledFixture` alone. Keep the fixture terminal private.
+
+Build with `npm.cmd ci` and `npm.cmd run tauri -- build --config src-tauri/tauri.release.conf.json -- --locked`. The Tauri release configuration is applied only to this command. Its build hook generates the installed third-party notices from the locked Windows Cargo runtime graph and the installed npm production dependencies. See [the notice sources](../licenses/README.md) and the [official Tauri Windows installer guide](https://v2.tauri.app/distribute/windows-installer/). The unsigned x64 setup executable is written under `target/release/bundle/nsis` and may produce a Windows SmartScreen warning. Installation is per-user. A machine with WebView2 already installed can use the package with its existing runtime. A missing runtime triggers Microsoft's bootstrapper download.
+
+For real WebView2 checks, start `npm.cmd run dev -- --strictPort` before the development fixture and stop it before verifying the packaged app. Use `-Desktop -Renderer` for release editor measurements and `-Desktop -Explorer -Measure` for release catalog measurements. Each has one warmup and three measured processes. The catalog test loads near the node limit, exercises eviction and paging, then checks the four query slots while requesting metadata. Set `OXIDEX_CATALOG_CAPTURES` to an existing directory to retain mapped WebView2 captures. The [4.6 validation record](sprint-04-task-4.6-review.md) distinguishes harness evidence from checks performed on the installed executable.
+
 ## Verification record
 
 The developer reported the following versions on the prepared Windows environment. These are observations from that machine. The setup instructions use the stable channel, so later installations may show newer versions.

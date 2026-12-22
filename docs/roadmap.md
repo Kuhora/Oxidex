@@ -80,7 +80,7 @@ At the 3.1 and 3.2 checkpoint, the developer approved the desktop foundation and
 - **A21** uses alternative A in the approved production path. Earlier [Windows cases](development.md#a21-windows-transport-experiment) established the legacy route's A27 and A28 behavior. The protected mapped route and interactive native grant have separate verification evidence.
 - **A23 and A24** were exercised in 3.4 with active work and explicit exit codes through the same shutdown path.
 - **A25** was audited in 3.5 for both Rust and npm.
-- **A26** requires revisiting Tailwind source discovery when a component moves outside `main.tsx`.
+- **A26** was resolved in 4.2 with an explicit production component source and a computed-style regression in mapped WebView2. Keep the production scan confined to the application sources.
 - **A27** blocked the legacy route. The [native probe](development.md#a21-native-webview2-probe) limited Rust reads to 262,145 bytes, but host commit had already grown by 128.34 MiB at callback entry for a 16 MiB POST. The final mapped route bounds its own mailbox allocations. UI and system pressure remain possible.
 - **A28** records JSON materialization before the handler on legacy fetch and WebMessage paths. The final protected production path avoids both routes in the tested configuration.
 - **A29** was exercised in 3.4 for live document identity, session ownership and revocation.
@@ -95,3 +95,18 @@ At the 3.1 and 3.2 checkpoint, the developer approved the desktop foundation and
 - **A38** counts live streams and pending query cleanup against the four-query native limit.
 - **A39** publishes completion after releasing the exclusive core guard and checks immediate reuse on a multithreaded runtime.
 - **A37** gives an active query a bounded cancellation drain before core close. If a backend does not finish within the available budget, teardown remains unconfirmed.
+
+## Sprint 04 work items
+
+Sprint 03 closed at `bcfdadf` with independent approval and [passing CI](https://github.com/Kuhora/Oxidex/actions/runs/50322822440). The developer confirmed independent approval of 4.1–4.5 and authorized 4.6. The [Sprint 04 record](sprint-04.md) carries forward the original v0.1 acceptance criteria.
+
+The developer confirmed final independent approval of Sprint 04 after the installed validation checkpoint. The [review record](sprint-04-task-4.6-review.md#final-independent-approval) documents the approved scope and retained limitations.
+
+| Item | Scope | Dependency |
+| --- | --- | --- |
+| 4.1 | Review visual direction, design tokens, component boundaries and isolated preview | Independently approved, including the refined charcoal palette and resizable columns |
+| 4.2 | Implement the approved shell, reusable controls, responsive panes and Tailwind component discovery | [Independently approved](sprint-04-task-4.2-review.md) |
+| 4.3 | Integrate editor sessions, query controls and database safety | [Independently approved](sprint-04-task-4.3-review.md), with follow-up on A40 and A41 in 4.4 |
+| 4.4 | Present bounded results, cancellation evidence and unknown outcomes | [Independently approved, including A40 and A41](sprint-04-task-4.4-review.md) |
+| 4.5 | Browse live PostgreSQL metadata under native ownership | [Independently approved](sprint-04-task-4.5-review.md) |
+| 4.6 | Verify the full MVP on Windows, audit and package v0.1 | [Integrated validation and remaining gates](sprint-04-task-4.6-review.md) |

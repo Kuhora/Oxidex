@@ -65,6 +65,8 @@ struct Config {
     private_ca_hex: Option<String>,
     timeout_ms: u32,
     frame_bytes: usize,
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -228,7 +230,8 @@ impl Config {
             .and_then(|c| c.with_connect_timeout(Duration::from_millis(self.timeout_ms.into())))
             .and_then(|c| c.with_backend_frame_limit(self.frame_bytes))
             .map_err(|_| InvalidInput)?
-            .with_tls_policy(tls);
+            .with_tls_policy(tls)
+            .with_read_only(self.read_only);
         if let Some(ca) = self.private_ca_hex {
             return config
                 .with_private_ca_der(&hex(&ca)?)

@@ -284,17 +284,23 @@ pub(super) fn open(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let profile = app.path().app_local_data_dir()?.join("exclusive-webview2");
     fs::create_dir_all(&profile)?;
-    let Ok(mut file) = fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .share_mode(0)
         .open(profile.join("oxidex-owner.lock"))
-    else {
-        eprintln!("The production WebView2 profile could not be reserved.");
-        app.handle().exit(1);
-        return Ok(());
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "The production WebView2 profile could not be reserved (OS code {:?}).",
+                error.raw_os_error()
+            );
+            app.handle().exit(1);
+            return Ok(());
+        }
     };
     if !matches!(ProfileLease::prior_browser_active(&mut file), Ok(false)) {
         eprintln!("Previous WebView2 browser lifetime has not been cleared.");

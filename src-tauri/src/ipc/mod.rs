@@ -56,6 +56,8 @@ pub enum PublicError {
     Busy,
     Unavailable,
     Authentication,
+    ReadOnlyRoleRequired,
+    CleanupUnconfirmed,
     Tls,
     Transport,
     Timeout,

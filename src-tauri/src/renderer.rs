@@ -19,6 +19,9 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
+#[path = "metadata.rs"]
+mod metadata;
+
 const FIELDS: usize = 8;
 const HEADER: usize = FIELDS + SHA256_OUTPUT_LEN;
 const DOCUMENT: u64 = 1;
@@ -36,15 +39,22 @@ fn checksum(fields: &[u8], data: &[u8]) -> Digest {
 pub struct RendererGrant {
     profile: Mutex<Option<Zeroizing<Vec<u8>>>>,
     started: OnceLock<()>,
+    policy: u8,
 }
 
 impl RendererGrant {
     pub fn new(profile: Zeroizing<Vec<u8>>) -> std::result::Result<Self, PublicError> {
-        drop(crate::ipc::native_config(&profile, PROFILE)?);
+        let read_only = crate::ipc::native_config(&profile, PROFILE)?.read_only();
         Ok(Self {
             profile: Mutex::new(Some(profile)),
             started: OnceLock::new(),
+            policy: u8::from(read_only),
         })
+    }
+
+    pub fn for_production(mut self, production: bool) -> Self {
+        self.policy |= u8::from(production) << 1;
+        self
     }
 
     pub(super) fn revoke(&self) {
@@ -164,55 +174,108 @@ pub(super) fn release_pool() {
     POOL.with(|slot| slot.replace(None));
 }
 
-fn dispatch(app: &AppHandle, sessions: &mut BTreeSet<u64>, request: &[u8]) -> SessionReply {
+fn renderer_session(request: &[u8]) -> std::result::Result<(u64, SessionOp<'_>), PublicError> {
     use SessionOp::*;
-    use SessionReply::Error;
-    if request == [0] {
-        return SessionReply::Pending;
-    }
     let Ok((0, 0, operation)) = SessionOp::decode(request) else {
-        return if request == [1] {
-            if sessions.len() >= 5 {
-                return Error(PublicError::LimitExceeded);
-            }
-            let grant = app.state::<RendererGrant>();
-            let Some(config) = grant
-                .profile
-                .lock()
-                .ok()
-                .and_then(|profile| profile.clone())
-            else {
-                return Error(PublicError::Shutdown);
-            };
-            let result = app
-                .state::<Engine>()
-                .session(
-                    DOCUMENT,
-                    Open {
-                        profile: PROFILE,
-                        config: &config,
-                    },
-                )
-                .unwrap_or_else(Error);
-            if let SessionReply::Opening(id) = result {
-                sessions.insert(id);
-            }
-            result
-        } else {
-            Error(PublicError::InvalidInput)
-        };
+        return Err(PublicError::InvalidInput);
     };
-    let session = match operation {
-        Open { .. } => return Error(PublicError::Unauthorized),
+    match operation {
+        Open { .. } | OpenCatalog { .. } => Err(PublicError::Unauthorized),
         State { session }
         | Close { session }
         | Execute { session, .. }
         | Poll { session, .. }
         | Report { session, .. }
         | Cancel { session, .. }
-        | Abandon { session, .. } => session,
+        | Abandon { session, .. } => Ok((session, operation)),
+    }
+}
+
+fn metadata_execution(
+    request: &[u8],
+    catalog: Option<u64>,
+) -> std::result::Result<(u64, Vec<u8>), PublicError> {
+    if request.len() != 33 || request[1..17] != [0; 16] {
+        return Err(PublicError::InvalidInput);
+    }
+    let session = u64::from_be_bytes(request[17..25].try_into().unwrap());
+    if catalog != Some(session) {
+        return Err(PublicError::Unauthorized);
+    }
+    let cursor = u64::from_be_bytes(request[25..33].try_into().unwrap());
+    metadata::request(request[0], session, cursor).map(|payload| (session, payload))
+}
+
+fn dispatch(
+    app: &AppHandle,
+    sessions: &mut BTreeSet<u64>,
+    catalog: &mut Option<u64>,
+    request: &[u8],
+) -> SessionReply {
+    use SessionOp::*;
+    use SessionReply::Error;
+    if request == [1] || request == [metadata::OPEN] {
+        let metadata_open = request == [metadata::OPEN];
+        if metadata_open && catalog.is_some() {
+            return Error(PublicError::Busy);
+        }
+        if sessions.len() >= 5 {
+            return Error(PublicError::LimitExceeded);
+        }
+        let grant = app.state::<RendererGrant>();
+        let Some(config) = grant
+            .profile
+            .lock()
+            .ok()
+            .and_then(|profile| profile.clone())
+        else {
+            return Error(PublicError::Shutdown);
+        };
+        let open = if metadata_open {
+            OpenCatalog {
+                profile: PROFILE,
+                config: &config,
+            }
+        } else {
+            Open {
+                profile: PROFILE,
+                config: &config,
+            }
+        };
+        let reply = app
+            .state::<Engine>()
+            .session(DOCUMENT, open)
+            .unwrap_or_else(Error);
+        if let SessionReply::Opening(id) = reply {
+            sessions.insert(id);
+            if metadata_open {
+                *catalog = Some(id);
+            }
+        }
+        return reply;
+    }
+    if matches!(request.first(), Some(10..=14)) {
+        return match metadata_execution(request, *catalog) {
+            Ok((session, payload)) => app
+                .state::<Engine>()
+                .session(
+                    DOCUMENT,
+                    Execute {
+                        session,
+                        request: &payload,
+                    },
+                )
+                .unwrap_or_else(Error),
+            Err(error) => Error(error),
+        };
+    }
+    let (session, operation) = match renderer_session(request) {
+        Ok(operation) => operation,
+        Err(error) => return Error(error),
     };
-    if !sessions.contains(&session) {
+    if !sessions.contains(&session)
+        || (*catalog == Some(session) && matches!(operation, Execute { .. }))
+    {
         return Error(PublicError::Unauthorized);
     }
     let reply = app
@@ -221,6 +284,9 @@ fn dispatch(app: &AppHandle, sessions: &mut BTreeSet<u64>, request: &[u8]) -> Se
         .unwrap_or_else(Error);
     if reply == SessionReply::State(oxidex_core::SessionState::Closed) {
         sessions.remove(&session);
+        if *catalog == Some(session) {
+            *catalog = None;
+        }
     }
     reply
 }
@@ -304,6 +370,7 @@ fn start(window: WebviewWindow) {
 fn serve(window: &WebviewWindow) -> Result<()> {
     let app = window.app_handle();
     let mut sessions = BTreeSet::new();
+    let mut catalog = None;
     for sequence in 1..u32::MAX {
         let idle = Instant::now() + CREDIT_IDLE;
         let request = loop {
@@ -334,15 +401,18 @@ fn serve(window: &WebviewWindow) -> Result<()> {
                 _ => return Err(Error::empty()),
             }
         };
-        let response = request
-            .map_or_else(SessionReply::Error, |data| {
-                if super::is_shutting_down(app) {
-                    SessionReply::Error(PublicError::Shutdown)
-                } else {
-                    dispatch(app, &mut sessions, &data)
-                }
-            })
-            .encode(sequence.into());
+        let response = match request {
+            Err(error) => SessionReply::Error(error).encode(sequence.into()),
+            Ok(_) if super::is_shutting_down(app) => {
+                SessionReply::Error(PublicError::Shutdown).encode(sequence.into())
+            }
+            Ok(data) if *data == [0] => {
+                let mut frame = SessionReply::Pending.encode(sequence.into());
+                frame.push(app.state::<RendererGrant>().policy);
+                frame
+            }
+            Ok(data) => dispatch(app, &mut sessions, &mut catalog, &data).encode(sequence.into()),
+        };
         let (send, wait) = mpsc::sync_channel(1);
         let handle = app.clone();
         if window
@@ -365,4 +435,66 @@ fn serve(window: &WebviewWindow) -> Result<()> {
         }
     }
     Err(Error::empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_frame_requires_exact_shape_and_owned_catalog_session() {
+        let mut wire = [0; 33];
+        wire[0] = 12;
+        wire[17..25].copy_from_slice(&7u64.to_be_bytes());
+        wire[25..33].copy_from_slice(&(42u64 << 32).to_be_bytes());
+        assert!(matches!(
+            metadata_execution(&wire, None),
+            Err(PublicError::Unauthorized)
+        ));
+        assert!(matches!(
+            metadata_execution(&wire, Some(8)),
+            Err(PublicError::Unauthorized)
+        ));
+        assert_eq!(metadata_execution(&wire, Some(7)).unwrap().0, 7);
+        wire[16] = 1;
+        assert!(matches!(
+            metadata_execution(&wire, Some(7)),
+            Err(PublicError::InvalidInput)
+        ));
+        let raw_open = SessionOp::OpenCatalog {
+            profile: 1,
+            config: b"{}",
+        }
+        .encode(0, 0);
+        assert!(matches!(
+            renderer_session(&raw_open),
+            Err(PublicError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn renderer_cannot_supply_connection_policy() {
+        let supplied = SessionOp::Open {
+            profile: PROFILE,
+            config: br#"{"connect":{"profileId":"1","config":{"readOnly":false}}}"#,
+        }
+        .encode(0, 0);
+        assert!(matches!(
+            renderer_session(&supplied),
+            Err(PublicError::Unauthorized)
+        ));
+        assert!(matches!(
+            renderer_session(&[0, 0]),
+            Err(PublicError::InvalidInput)
+        ));
+        assert!(matches!(
+            renderer_session(&[1, 0]),
+            Err(PublicError::InvalidInput)
+        ));
+        let state = SessionOp::State { session: 42 }.encode(0, 0);
+        assert!(matches!(
+            renderer_session(&state),
+            Ok((42, SessionOp::State { session: 42 }))
+        ));
+    }
 }

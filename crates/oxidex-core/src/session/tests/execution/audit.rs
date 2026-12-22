@@ -199,7 +199,7 @@ async fn postgres_17_audit() {
 
         let events=script_ok(&manager,id,r#"SELECT '雪' AS "雪"; SELECT WHERE false"#).await;
         assert!(matches!(&events[1],Event::Described{columns:ResultColumns::Script(cols),..}
-            if cols[0].0=="雪".as_bytes()));
+            if cols[0].name.0=="雪".as_bytes() && cols[0].oid == 25 && cols[0].builtin_type.as_deref() == Some("text")));
         assert!(matches!(&events[2],Event::Batch{rows,..} if rows.rows()[0][0]==raw(TextFormat::Script,"雪")));
         assert!(matches!(&events[4],Event::Described{columns:ResultColumns::Script(cols),..} if cols.is_empty()));
         let events=success(&manager,id,statement("SELECT WHERE false",vec![])).await;

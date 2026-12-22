@@ -655,9 +655,19 @@ impl PostgresFixture {
     }
 
     fn config(&self, profile: u64, secret: &str) -> zeroize::Zeroizing<Vec<u8>> {
+        self.config_for(profile, secret, "oxidex_probe", false)
+    }
+
+    fn config_for(
+        &self,
+        profile: u64,
+        secret: &str,
+        username: &str,
+        read_only: bool,
+    ) -> zeroize::Zeroizing<Vec<u8>> {
         let Self { port, ca, .. } = self;
         zeroize::Zeroizing::new(format!(
-            r#"{{"connect":{{"profileId":"{profile}","config":{{"host":"127.0.0.1","port":{port},"database":"oxidex_probe","username":"oxidex_probe","password":"{secret}","tls":"verifyFull","privateCaHex":"{ca}","timeoutMs":5000,"frameBytes":1048576}}}}}}"#
+            r#"{{"connect":{{"profileId":"{profile}","config":{{"host":"127.0.0.1","port":{port},"database":"oxidex_probe","username":"{username}","password":"{secret}","tls":"verifyFull","privateCaHex":"{ca}","timeoutMs":5000,"frameBytes":1048576,"readOnly":{read_only}}}}}}}"#
         ).into_bytes())
     }
 
@@ -757,14 +767,32 @@ fn postgres_17_engine_sessions() {
             SessionReply::State(SessionState::Connected)
         );
     }
+    let config = fixture.config(1, password);
+    for op in [
+        SessionOp::Open {
+            profile: 1,
+            config: &config,
+        },
+        SessionOp::OpenCatalog {
+            profile: 1,
+            config: &config,
+        },
+    ] {
+        let SessionReply::Opening(session) = fixture_session(&engine, 1, op) else {
+            panic!("expected an asynchronous profile admission result");
+        };
+        assert_eq!(
+            wait(1, session),
+            SessionReply::Error(PublicError::LimitExceeded)
+        );
+        assert_eq!(wait(1, session), SessionReply::State(SessionState::Closed));
+    }
+    let rejected = open(1, 2, "invalid");
     assert_eq!(
-        wait(1, open(1, 1, password)),
-        SessionReply::Error(PublicError::LimitExceeded)
-    );
-    assert_eq!(
-        wait(1, open(1, 2, "invalid")),
+        wait(1, rejected),
         SessionReply::Error(PublicError::Authentication)
     );
+    assert_eq!(wait(1, rejected), SessionReply::State(SessionState::Closed));
     let other = open(1, 2, password);
     assert_eq!(wait(1, other), SessionReply::State(SessionState::Connected));
     assert_eq!(
@@ -795,18 +823,21 @@ fn postgres_17_engine_sessions() {
         extra_sessions.push(session);
     }
     let extra = br#"{"connect":{"profileId":"17","config":{"host":"127.0.0.1","database":"unused","username":"unused","port":1,"tls":"disable","timeoutMs":100,"frameBytes":1048576}}}"#;
-    assert_eq!(
-        engine
-            .session(
-                1,
-                SessionOp::Open {
-                    profile: 17,
-                    config: extra
-                }
-            )
-            .unwrap(),
-        SessionReply::Error(PublicError::LimitExceeded)
-    );
+    for op in [
+        SessionOp::Open {
+            profile: 17,
+            config: extra,
+        },
+        SessionOp::OpenCatalog {
+            profile: 17,
+            config: extra,
+        },
+    ] {
+        assert_eq!(
+            fixture_session(&engine, 1, op),
+            SessionReply::Error(PublicError::LimitExceeded)
+        );
+    }
     check_query_capacity(&engine, &extra_sessions[..5]);
     for session in extra_sessions.into_iter().skip(5) {
         assert_eq!(

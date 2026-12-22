@@ -1,0 +1,112 @@
+//! Renderer catalog requests contain only an opcode, a session and two u32s.
+use crate::ipc::PublicError;
+use serde_json::json;
+
+const PAGE_LIMIT: u32 = 33;
+pub(super) const OPEN: u8 = 9;
+
+const DATABASE: &str = "SELECT pg_catalog.current_database()::text, pg_catalog.current_setting('transaction_read_only') = 'on'";
+const SCHEMAS: &str = r#"
+SELECT n.oid::bigint, n.nspname::text
+FROM pg_catalog.pg_namespace AS n
+WHERE n.oid > $1::bigint::oid
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname !~ '^pg_(temp|toast)'
+  AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+ORDER BY n.oid LIMIT $2::bigint"#;
+const RELATIONS: &str = r#"
+SELECT c.oid::bigint, c.relname::text,
+       CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END::text
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE c.relnamespace = $1::bigint::oid AND c.oid > $2::bigint::oid
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(temp|toast)'
+  AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
+  AND c.relkind IN ('r', 'p', 'f', 'v', 'm') AND c.relpersistence <> 't'
+  AND (pg_catalog.has_table_privilege(c.oid, 'SELECT') OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT'))
+ORDER BY c.oid LIMIT $3::bigint"#;
+const COLUMNS: &str = r#"
+SELECT a.attnum::bigint, a.attname::text,
+       pg_catalog.left(pg_catalog.format_type(a.atttypid, a.atttypmod), 256),
+       NOT (a.attnotnull OR t.typnotnull),
+       CASE WHEN a.attgenerated = '' THEN pg_catalog.left(expr.value, 512) END,
+       a.attgenerated = '' AND COALESCE(pg_catalog.length(expr.value) > 512, false)
+FROM pg_catalog.pg_attribute AS a
+JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
+LEFT JOIN pg_catalog.pg_attrdef AS d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+LEFT JOIN LATERAL (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS value) AS expr ON true
+WHERE a.attrelid = $1::bigint::oid AND a.attnum > $2::bigint AND NOT a.attisdropped
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(temp|toast)'
+  AND c.relkind IN ('r', 'p', 'f', 'v', 'm') AND c.relpersistence <> 't'
+  AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
+  AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+ORDER BY a.attnum LIMIT $3::bigint"#;
+const KEYS: &str = r#"
+SELECT k.oid::bigint, k.conname::text, k.contype = 'p',
+       pg_catalog.left(pg_catalog.pg_get_constraintdef(k.oid), 512),
+       pg_catalog.length(pg_catalog.pg_get_constraintdef(k.oid)) > 512,
+       ns.nspname::text, ref.relname::text
+FROM pg_catalog.pg_constraint AS k
+JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_class AS ref ON ref.oid = k.confrelid
+LEFT JOIN pg_catalog.pg_namespace AS ns ON ns.oid = ref.relnamespace
+WHERE k.conrelid = $1::bigint::oid AND k.oid > $2::bigint::oid AND k.contype IN ('p', 'f')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(temp|toast)'
+  AND c.relkind IN ('r', 'p', 'f') AND c.relpersistence <> 't'
+  AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
+  AND NOT EXISTS (SELECT FROM pg_catalog.unnest(k.conkey) AS a(num)
+                  WHERE NOT pg_catalog.has_column_privilege(c.oid, a.num, 'SELECT'))
+  AND (k.contype = 'p' OR (
+       pg_catalog.has_schema_privilege(ref.relnamespace, 'USAGE')
+       AND NOT EXISTS (SELECT FROM pg_catalog.unnest(k.confkey) AS a(num)
+                       WHERE NOT pg_catalog.has_column_privilege(ref.oid, a.num, 'SELECT'))
+  ))
+ORDER BY k.oid LIMIT $3::bigint"#;
+
+pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, PublicError> {
+    let scope = (cursor >> 32) as u32;
+    let after = cursor as u32;
+    let bind = |value: u32| json!({ "bigInt": value.to_string() });
+    let (sql, parameters) = match opcode {
+        10 if cursor == 0 => (DATABASE, vec![]),
+        11 if scope == 0 => (SCHEMAS, vec![bind(after), bind(PAGE_LIMIT)]),
+        12 if scope != 0 => (RELATIONS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)]),
+        13 if scope != 0 && after <= i16::MAX as u32 => {
+            (COLUMNS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)])
+        }
+        14 if scope != 0 => (KEYS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)]),
+        _ => return Err(PublicError::InvalidInput),
+    };
+    serde_json::to_vec(&json!({"execute": {
+        "sessionId": session.to_string(), "requestId": "1",
+        "sql": {"statement": {"text": sql, "parameters": parameters}},
+        "options": {"timeoutMs": 5000, "maxRows": PAGE_LIMIT, "maxBytes": 262144, "batchRows": 16},
+    }}))
+    .map_err(|_| PublicError::Protocol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_fixed_queries_and_binds_scope_and_cursor() {
+        assert!(request(10, 1, 5).is_err());
+        assert!(request(11, 1, 1 << 32).is_err());
+        assert!(request(12, 1, 0).is_err());
+        assert!(request(13, 1, (7 << 32) | u64::from(u32::MAX)).is_err());
+        assert!(request(15, 1, 0).is_err());
+        let bytes = request(14, 43, (72 << 32) | 200).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["execute"]["sql"]["statement"]["text"], KEYS);
+        assert_eq!(
+            json["execute"]["sql"]["statement"]["parameters"],
+            json!([
+                {"bigInt":"72"}, {"bigInt":"200"}, {"bigInt":"33"}
+            ])
+        );
+    }
+}

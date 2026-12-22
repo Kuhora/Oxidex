@@ -1,0 +1,36 @@
+SELECT format('CREATE ROLE oxidex_catalog_reader LOGIN PASSWORD %L', rolpassword)
+FROM pg_authid WHERE rolname = 'oxidex_probe' \gexec
+
+CREATE SCHEMA "Sales Ω";
+CREATE SCHEMA warehouse;
+CREATE SCHEMA catalog_empty;
+CREATE SCHEMA catalog_hidden;
+CREATE SCHEMA "Paged";
+CREATE SCHEMA catalog_pressure;
+
+CREATE TABLE warehouse."Orders" (
+    id bigint PRIMARY KEY,
+    private_note text
+);
+CREATE TABLE "Sales Ω"."Orders" (
+    "Order ""ref" bigint CONSTRAINT sales_pk PRIMARY KEY,
+    "cód Ref" numeric(20,4) DEFAULT 7.1250,
+    destination bigint CONSTRAINT sales_fk REFERENCES warehouse."Orders" (id)
+);
+CREATE VIEW "Sales Ω"."Monthly ∑" AS SELECT "Order ""ref", "cód Ref" FROM "Sales Ω"."Orders";
+CREATE TABLE warehouse.no_reader_access (id integer);
+CREATE TABLE catalog_hidden.secret (id integer);
+CREATE TABLE public.committed_catalog_fixture (id integer);
+
+SELECT format('CREATE TABLE "Paged".%I (id integer)', 'item_' || lpad(i::text, 2, '0'))
+FROM generate_series(1,35) AS g(i) \gexec
+
+SELECT format('CREATE TABLE catalog_pressure.%I (id integer)', 'relation_' || lpad(i::text, 3, '0'))
+FROM generate_series(1,520) AS g(i) \gexec
+
+SELECT format('CREATE SCHEMA %I', 'page_schema_' || lpad(i::text, 2, '0'))
+FROM generate_series(1,34) AS g(i) \gexec
+
+GRANT USAGE ON SCHEMA "Sales Ω", warehouse, catalog_empty TO oxidex_catalog_reader;
+GRANT SELECT ON "Sales Ω"."Orders", "Sales Ω"."Monthly ∑" TO oxidex_catalog_reader;
+GRANT SELECT (id) ON warehouse."Orders" TO oxidex_catalog_reader;

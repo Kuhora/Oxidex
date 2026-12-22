@@ -34,6 +34,8 @@ pub enum ConnectionError {
     Transport,
     #[error("PostgreSQL connection failed")]
     Connection,
+    #[error("PostgreSQL read-only mode requires a restricted login")]
+    ReadOnlyRole,
     #[error("PostgreSQL connection did not shut down cleanly")]
     Shutdown,
 }

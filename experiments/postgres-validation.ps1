@@ -1,9 +1,12 @@
 # Run from the repository root with Docker Desktop using Linux containers.
 param([switch]$SkipTls, [switch]$Core, [switch]$Engine, [switch]$Desktop, [switch]$Development, [switch]$Load, [switch]$Renderer, [switch]$ParentLoss, [switch]$DisconnectChecks, [switch]$Interactive, [switch]$DialogProbe, [switch]$Benchmark, [switch]$BenchmarkSmoke,
     [ValidateSet('Cancel','Invalid')][string]$InteractiveCase,
-    [ValidateSet('frame-limit','concurrency')][string]$SmokeFocus)
+    [ValidateSet('frame-limit','concurrency')][string]$SmokeFocus,
+    [switch]$Workspace, [switch]$Explorer, [switch]$Measure, [switch]$Narrator, [switch]$Cycles, [switch]$Reopen,
+    [switch]$InstalledFixture)
 
 $ErrorActionPreference = 'Stop'
+if ($InstalledFixture -and $PSBoundParameters.Count -ne 1) { throw 'Use InstalledFixture alone.' }
 if ($Engine -and ($SkipTls -or $Core -or $Benchmark -or $BenchmarkSmoke)) {
     throw 'Engine validation requires its own TLS fixture run.'
 }
@@ -12,6 +15,16 @@ if (($Desktop -and ($Engine -or $SkipTls -or $Core -or $Benchmark -or $Benchmark
 }
 if ($Load -and (!$Desktop -or $Development)) { throw 'Load requires the embedded desktop fixture.' }
 if ($Renderer -and (!$Desktop -or $Development -or $Load)) { throw 'Renderer requires the embedded desktop fixture.' }
+if ($Workspace -and (!$Desktop -or $Development -or $Load -or $Renderer -or $ParentLoss -or $DisconnectChecks -or $Interactive -or $DialogProbe)) {
+    throw 'Workspace requires the embedded desktop fixture alone.'
+}
+if ($Explorer -and (!$Desktop -or $Development -or $Load -or $Renderer -or $ParentLoss -or $DisconnectChecks -or $Interactive -or $DialogProbe -or $Workspace)) {
+    throw 'Explorer requires the embedded desktop fixture alone.'
+}
+if ($Measure -and !$Explorer) { throw 'Measure requires Explorer.' }
+if ($Reopen -and !$ParentLoss) { throw 'Reopen requires ParentLoss.' }
+if ($Cycles -and (!$Explorer -or $Measure -or $Narrator)) { throw 'Cycles requires Explorer alone.' }
+if ($Narrator -and (!$Explorer -or $Measure)) { throw 'Narrator requires Explorer without Measure.' }
 if ($DisconnectChecks -and (!$Desktop -or $Development -or $Load -or $Renderer)) {
     throw 'DisconnectChecks requires the protected desktop lifecycle fixture.'
 }
@@ -112,7 +125,7 @@ if ($nativeFixture) {
     $features = @()
     if ($Desktop -and !$Development) { $features = @('--features', 'custom-protocol') }
     if ($Interactive -or $DialogProbe) { $features = @('--features', 'profile-review') }
-    if ($Load -or $Renderer) { $features += '--release' }
+    if ($Load -or $Renderer -or $Measure -or $Cycles -or $ParentLoss -or $DialogProbe) { $features += '--release' }
     $testBinary = cargo test --locked -p oxidex-desktop --test engine --no-run --message-format=json @features |
         ForEach-Object {
             $artifact = $_ | ConvertFrom-Json
@@ -133,10 +146,20 @@ if ($nativeFixture) {
     } elseif ($DialogProbe) {
         @('desktop::postgres_17_native_dialog_codec_tls',
           'desktop::postgres_17_native_dialog_codec_without_ca')
-    } elseif ($Engine) { @('postgres_17_engine_sessions') } elseif ($ParentLoss) {
+    } elseif ($Engine) { @('postgres_17_engine_sessions') } elseif ($Reopen) {
+        @('desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_window_close') * 5
+    } elseif ($ParentLoss) {
         @('desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_renderer')
     } elseif ($Renderer) {
         @('desktop::postgres_17_desktop_renderer') * 4
+    } elseif ($Workspace) {
+        @('desktop::postgres_17_desktop_renderer', 'desktop::postgres_17_desktop_read_only', 'desktop::postgres_17_desktop_consumer_loss')
+    } elseif ($Narrator) {
+        @('desktop::postgres_17_desktop_narrator')
+    } elseif ($Cycles) {
+        'desktop::postgres_17_desktop_catalog_cycles'
+    } elseif ($Explorer) {
+        @('desktop::postgres_17_desktop_catalog') * $(if ($Measure) { 4 } else { 1 }) + 'desktop::postgres_17_desktop_catalog_restricted'
     } elseif ($Load) {
         @('desktop::postgres_17_desktop_load') * 4
     } else {
@@ -144,10 +167,10 @@ if ($nativeFixture) {
           'desktop::postgres_17_desktop_window_close',
           'desktop::postgres_17_desktop_engine_loss')
     }
-    if ($Desktop -and !$Development -and !$Load -and !$Renderer -and !$ParentLoss -and !$Interactive -and !$DialogProbe) {
+    if ($Desktop -and !$Development -and !$Load -and !$Renderer -and !$Workspace -and !$Explorer -and !$ParentLoss -and !$Interactive -and !$DialogProbe) {
         $testNames += @('desktop::postgres_17_desktop_browser_loss',
           'desktop::postgres_17_desktop_consumer_loss', 'desktop::postgres_17_desktop_renderer_loss',
-          'desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_renderer')
+          'desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_renderer', 'desktop::postgres_17_desktop_read_only')
     }
 } elseif ($Core) {
     $testBinary = cargo test --locked -p oxidex-core --lib --no-run --message-format=json |
@@ -173,11 +196,11 @@ if ($nativeFixture) {
     foreach ($testName in $testNames) {
         if ($tests -notcontains "${testName}: test") { throw "Missing test $testName." }
     }
-} elseif (!$Benchmark) {
+} elseif (!$Benchmark -and !$InstalledFixture) {
     cargo build --locked --example postgres_driver
     if ($LASTEXITCODE -ne 0) { throw 'Driver example build failed.' }
 }
-if (!$Benchmark -and !$Core -and !$nativeFixture -and !$SkipTls) {
+if (!$Benchmark -and !$Core -and !$nativeFixture -and !$SkipTls -and !$InstalledFixture) {
     cargo build --locked --manifest-path experiments/postgres-tls/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'TLS experiment build failed.' }
 }
@@ -219,12 +242,34 @@ try {
         Start-Sleep -Seconds 1
     }
     if (!$ready) { throw 'The isolated database did not become ready.' }
+    if ($Explorer) {
+        $catalogEncoding = $OutputEncoding
+        try {
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            Get-Content -Encoding UTF8 -Raw .\src-tauri\tests\engine\catalog-fixture.sql |
+                docker exec -i $fixture psql -Xq -v ON_ERROR_STOP=1 -U oxidex_probe -d oxidex_probe
+            if ($LASTEXITCODE -ne 0) { throw 'Could not provision catalog fixtures in the disposable database.' }
+        } finally {
+            $OutputEncoding = $catalogEncoding
+        }
+    }
+    if ($testNames -contains 'desktop::postgres_17_desktop_read_only') {
+        Get-Content -Raw .\src-tauri\tests\engine\read-only-fixture.sql |
+            docker exec -i $fixture psql -Xq -v ON_ERROR_STOP=1 -U oxidex_probe -d oxidex_probe
+        if ($LASTEXITCODE -ne 0) { throw 'Could not provision a restricted login in the disposable fixture.' }
+        $policy = Get-Content -Raw .\crates\oxidex-core\src\connection\read_only_role.sql |
+            docker exec -i -e 'PGOPTIONS=-c default_transaction_read_only=on -c search_path=pg_catalog,public' $fixture psql -XAtq -v ON_ERROR_STOP=1 -U oxidex_reader -d oxidex_probe
+        if ($LASTEXITCODE -ne 0 -or $policy -ne 't|t|t|t|t|t|t|t|t') {
+            $criteria = if ($policy -match '^[tf](\|[tf]){8}$') { $policy } else { 'unavailable' }
+            throw "Disposable login policy check failed (default, attributes, memberships, ownership, infrastructure, database, schemas, routines, relations): $criteria."
+        }
+    }
     $address = docker port $fixture 5432/tcp
     if ($LASTEXITCODE -ne 0 -or $address -notmatch '^127\.0\.0\.1:(\d+)$') {
         throw 'Expected a loopback port mapping.'
     }
     $port = $Matches[1]
-    if (!$Core -and !$nativeFixture -and !$Benchmark) {
+    if (!$Core -and !$nativeFixture -and !$Benchmark -and !$InstalledFixture) {
         docker exec $fixture cat /run/oxidex/password | & .\target\debug\examples\postgres_driver.exe $port
         if ($LASTEXITCODE -ne 0) { throw 'Driver validation failed.' }
     }
@@ -236,6 +281,21 @@ try {
             $caBytes = [Convert]::FromBase64String(($encodedCa -join ''))
             if ($caBytes.Length -eq 0) { throw 'The public test CA is empty.' }
             [IO.File]::WriteAllBytes($caPath, $caBytes)
+            if ($InstalledFixture) {
+                docker exec $fixture postgres --version
+                Write-Host "User name: ca:oxidex_probe@127.0.0.1:$port/oxidex_probe"
+                Write-Host "Read the disposable password in a private terminal: docker exec $fixture cat /run/oxidex/password"
+                Write-Host "Select All files and open this DER certificate: $caPath"
+                Read-Host 'Run the installed query and keep its session open. Press Enter to check server TLS' | Out-Null
+                $verified = docker exec $fixture psql -XAt -U oxidex_probe -d oxidex_probe -c "SELECT count(*) FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE s.ssl AND a.usename='oxidex_probe' AND a.client_addr IS NOT NULL"
+                if ($LASTEXITCODE -or [int]$verified -lt 1) { throw 'No verified fixture TLS session observed.' }
+                Write-Host "Server reports $verified encrypted client session(s)."
+                Read-Host 'Close Oxidex normally, restart for the privacy check and close it again. Press Enter to finish' | Out-Null
+                $remaining = docker exec $fixture psql -XAt -U oxidex_probe -d oxidex_probe -c "SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid()"
+                if ($LASTEXITCODE -or $remaining -ne '0') { throw 'Backend release unconfirmed.' }
+                Write-Host 'Fixture client backends after installed run: 0'
+                return
+            }
             if ($Benchmark) {
                 $version = docker exec $fixture postgres --version
                 if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) 17\.') { throw 'Expected PostgreSQL 17.' }
@@ -257,7 +317,9 @@ try {
                     $iteration = 0
                     $failedSamples = @()
                     foreach ($testName in $testNames) {
-                        if ($Load -or $Renderer) { Write-Host "Desktop load sample $iteration (0 is warmup)" }
+                        if ($Load -or $Renderer -or ($Measure -and $testName -eq 'desktop::postgres_17_desktop_catalog')) {
+                            Write-Host "Desktop load sample $iteration (0 is warmup)"
+                        }
                         if ($Interactive) {
                             switch ($testName) {
                                 'desktop::postgres_17_native_dialog_allow' {
@@ -276,13 +338,17 @@ try {
                         } | & $testBinary @testFlags $testName
                         $hardLoss = $testName -match '_(engine_loss|parent_loss)$'
                         if ($LASTEXITCODE -ne 0) {
-                            if (!$Renderer -and !$hardLoss) { throw "Validation failed for $testName." }
+                            if (!$Renderer -and !$Measure -and !$hardLoss) { throw "Validation failed for $testName." }
                             $failedSamples += $iteration
+                        }
+                        if ($Reopen -and $hardLoss) {
+                            $iteration++
+                            continue
                         }
                         if ($nativeFixture) {
                             $recovery = [Diagnostics.Stopwatch]::StartNew()
                             $countSql = "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"
-                            $deadlineMs = if ($hardLoss) { 40000 } else { 5000 }
+                            $deadlineMs = if ($hardLoss -or $Reopen) { 40000 } else { 5000 }
                             $reportedDelay = $false
                             do {
                                 $count = docker exec $fixture psql -XAt -U oxidex_probe -d oxidex_probe -c $countSql

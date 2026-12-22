@@ -28,6 +28,8 @@ pub struct PostgresConfig {
     tls_policy: TlsPolicy,
     connect_timeout: Duration,
     backend_frame_limit: usize,
+    read_only: bool,
+    catalog_session: bool,
 }
 
 impl PostgresConfig {
@@ -93,6 +95,8 @@ impl PostgresConfig {
             tls_policy: TlsPolicy::default(),
             connect_timeout: Duration::from_secs(10),
             backend_frame_limit: Self::MAX_BACKEND_FRAME,
+            read_only: false,
+            catalog_session: false,
         })
     }
 
@@ -115,6 +119,25 @@ impl PostgresConfig {
     pub fn with_tls_policy(mut self, policy: TlsPolicy) -> Self {
         self.tls_policy = policy;
         self
+    }
+
+    /// Opt in to a restricted login and PostgreSQL's read-only transaction default.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn for_catalog(mut self) -> Self {
+        self.catalog_session = true;
+        self
+    }
+
+    pub(crate) fn read_only_transactions(&self) -> bool {
+        self.read_only || self.catalog_session
     }
 
     /// Trust only this DER-encoded authority for this connection.

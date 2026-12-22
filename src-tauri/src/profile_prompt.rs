@@ -17,7 +17,7 @@ const TARGET: &str = "Oxidex PostgreSQL session";
 pub struct DialogFixture {
     pub endpoint: String,
     pub password: Zeroizing<String>,
-    pub private_ca: Option<String>,
+    pub private_ca: Option<std::path::PathBuf>,
 }
 
 pub(super) fn prompt(fixture: Option<&DialogFixture>) -> Option<RendererGrant> {
@@ -27,7 +27,7 @@ pub(super) fn prompt(fixture: Option<&DialogFixture>) -> Option<RendererGrant> {
     let info = CREDUI_INFOW {
         cbSize: size_of::<CREDUI_INFOW>() as u32,
         pszCaptionText: w!("Oxidex — authorize PostgreSQL").as_ptr(),
-        pszMessageText: w!("In User name, enter user@host[:port]/database. Enter the database password below. OK grants the Oxidex window access for this run over verified TLS. Cancel opens Oxidex without database access.").as_ptr(),
+        pszMessageText: w!("Enter user@host[:port]/database and password. Optional prefixes: prod: production, ro: read-only, prod-ro: both. Put ca: first to choose a private DER CA instead of public roots. Verified TLS for this run only. Cancel opens without access.").as_ptr(),
         ..Default::default()
     };
     let result = unsafe {
@@ -78,11 +78,12 @@ fn confirmed(
                     return Err(PublicError::Unauthorized);
                 }
             }
-            Ok(Some(grant(
-                connection,
-                &password,
-                fixture.and_then(|f| f.private_ca.as_deref()),
-            )?))
+            if let Some(path) = fixture.and_then(|f| f.private_ca.as_ref()) {
+                return authorize(&format!("ca:{connection}"), &password, || {
+                    Some(path.clone())
+                });
+            }
+            authorize(connection, &password, select_ca)
         }
         ERROR_CANCELLED => {
             if fixture.is_some() {
@@ -92,6 +93,58 @@ fn confirmed(
         }
         _ => Err(PublicError::Unauthorized),
     }
+}
+
+fn select_ca() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut path = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrTitle: w!("Oxidex — trust this private CA for this run only").as_ptr(),
+        lpstrFilter: w!("DER certificate\0*.der;*.cer;*.crt\0All files\0*.*\0").as_ptr(),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_DONTADDTORECENT
+            | OFN_NOCHANGEDIR
+            | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    let end = path.iter().position(|&unit| unit == 0)?;
+    Some(std::ffi::OsString::from_wide(&path[..end]).into())
+}
+
+fn authorize(
+    connection: &str,
+    password: &str,
+    select: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Result<Option<RendererGrant>, PublicError> {
+    use std::io::Read;
+    let Some(endpoint) = connection.strip_prefix("ca:") else {
+        return grant(connection, password, None).map(Some);
+    };
+    let Some(path) = select() else {
+        return Ok(None);
+    };
+    const MAX_DER: usize = 64 * 1024;
+    let mut der = Zeroizing::new(Vec::with_capacity(MAX_DER + 1));
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_DER as u64 + 1).read_to_end(&mut der))
+        .map_err(|_| PublicError::InvalidInput)?;
+    if der.is_empty() || der.len() > MAX_DER {
+        return Err(PublicError::InvalidInput);
+    }
+    use std::fmt::Write;
+    let mut hex = Zeroizing::new(String::with_capacity(der.len() * 2));
+    for byte in der.iter() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    grant(endpoint, password, Some(&hex)).map(Some)
 }
 
 fn without_dialog_target(value: &str) -> Result<(&str, bool), PublicError> {
@@ -146,6 +199,16 @@ fn grant(
     password: &str,
     private_ca: Option<&str>,
 ) -> Result<RendererGrant, PublicError> {
+    let (connection, read_only, production) =
+        if let Some(endpoint) = connection.strip_prefix("prod-ro:") {
+            (endpoint, true, true)
+        } else if let Some(endpoint) = connection.strip_prefix("ro:") {
+            (endpoint, true, false)
+        } else if let Some(endpoint) = connection.strip_prefix("prod:") {
+            (endpoint, false, true)
+        } else {
+            (connection, false, false)
+        };
     let (user, address) = connection
         .split_once('@')
         .ok_or(PublicError::InvalidInput)?;
@@ -174,6 +237,7 @@ fn grant(
         private_ca_hex: Option<&'a str>,
         timeout_ms: u32,
         frame_bytes: usize,
+        read_only: bool,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -202,19 +266,32 @@ fn grant(
                     tls: "verifyFull",
                     private_ca_hex: private_ca,
                     port: url.port().unwrap_or(5432),
-                    timeout_ms: 5000,
+                    timeout_ms: 10_000,
                     frame_bytes: 1048576,
+                    read_only,
                 },
             },
         },
     )
     .map_err(|_| PublicError::InvalidInput)?;
-    RendererGrant::new(bytes)
+    RendererGrant::new(bytes).map(|grant| grant.for_production(production))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_ca_selection_fails_closed() {
+        let endpoint = "ca:prod-ro:user@localhost/database";
+        assert!(authorize(endpoint, "fixture", || None).unwrap().is_none());
+        assert!(authorize(endpoint, "fixture", || Some("Cargo.toml".into())).is_err());
+        assert!(
+            authorize("prod-ro:user@localhost/database", "fixture", || panic!())
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn native_profile_accepts_host_port_and_preserves_tls_validation() {

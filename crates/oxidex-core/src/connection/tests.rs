@@ -244,18 +244,25 @@ pub(crate) fn ephemeral_server() -> (TlsAcceptor, CertificateDer<'static>) {
 #[ignore = "requires OpenSSL 3 on PATH"]
 async fn ephemeral_tls_identity_and_trust() {
     let (acceptor, cert) = ephemeral_server();
+    let (_, unrelated) = ephemeral_server();
     for (host, trust, valid) in [
         ("127.0.0.1", true, true),
         ("[::1]", true, true),
         ("localhost.", true, true),
         ("localhost", false, false),
+        ("localhost", true, false),
         ("wrong.invalid", true, false),
         ("127.0.0.2", true, false),
     ] {
         let (server, _) = endpoint().await;
         let mut config = settings(host, server.local_addr().unwrap().port());
         if trust {
-            config = config.with_private_ca_der(&cert).unwrap();
+            let root = if host == "localhost" {
+                &unrelated
+            } else {
+                &cert
+            };
+            config = config.with_private_ca_der(root).unwrap();
         }
         let client = async {
             // Pin the test endpoint independently of the identity under test.

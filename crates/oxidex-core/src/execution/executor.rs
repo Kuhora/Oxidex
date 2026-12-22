@@ -528,15 +528,28 @@ async fn script(client: &Client, sql: &str, output: &mut Output) -> Step {
     while let Some(message) = stream.try_next().await? {
         match message {
             SimpleQueryMessage::RowDescription(columns) => {
-                let sizes = columns
-                    .iter()
-                    .flat_map(|c| [size_of::<ColumnName>(), c.name().len()]);
+                let sizes = columns.iter().flat_map(|c| {
+                    [
+                        size_of::<ScriptColumn>(),
+                        c.name().len(),
+                        tokio_postgres::types::Type::from_oid(c.type_oid())
+                            .map_or(0, |ty| ty.name().len()),
+                    ]
+                });
                 output
                     .describe(columns.len(), sizes, || {
                         ResultColumns::Script(
                             columns
                                 .iter()
-                                .map(|col| ColumnName(col.name().into()))
+                                .map(|col| ScriptColumn {
+                                    name: ColumnName(col.name().into()),
+                                    oid: col.type_oid(),
+                                    type_modifier: col.type_modifier(),
+                                    builtin_type: tokio_postgres::types::Type::from_oid(
+                                        col.type_oid(),
+                                    )
+                                    .map(|ty| ty.name().to_owned()),
+                                })
                                 .collect(),
                         )
                     })

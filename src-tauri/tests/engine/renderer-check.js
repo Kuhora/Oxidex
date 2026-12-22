@@ -25,8 +25,9 @@ void (async () => {
   };
   const button = (text, root = text === "Add session panel" ? document :
     document.querySelector('section[aria-label="PostgreSQL session 1"]')) =>
-    [...(root?.querySelectorAll("button") ?? [])].find((el) => el.textContent === text);
+    [...(root?.querySelectorAll("button") ?? [])].find((el) => (el.getAttribute("aria-label") ?? el.textContent) === text);
   const text = (id) => document.getElementById(id)?.textContent ?? "";
+  const resultCell = (suffix = "") => document.querySelector(`#result-table${suffix} tbody td`)?.textContent;
   async function wait(predicate) {
     const deadline = performance.now() + 6_000;
     while (!predicate()) {
@@ -52,8 +53,15 @@ void (async () => {
     return start;
   }
   async function terminal(start, token) {
-    await wait(() => text("db-terminal").includes(token));
+    await awaitTerminal(token);
     elapsed.push(Math.round(performance.now() - start));
+  }
+  async function awaitTerminal(token) {
+    await wait(() => text("db-terminal").includes(token));
+  }
+  async function waitForTable() {
+    await wait(() => document.querySelector("#result-table tbody td"));
+    return document.getElementById("result-table");
   }
   async function connected() {
     await wait(() => (button("Run query") && !button("Run query").disabled) ||
@@ -115,7 +123,99 @@ void (async () => {
     await wait(() => text("db-state") === "Connected");
   }
   try {
-    await connected();
+    await wait(() => document.querySelector(".production-context") && text("db-state") === "Disconnected");
+    stage = "editing";
+    if (document.getElementById("db-timeout").valueAsNumber !== 60_000) throw new Error("unexpected query timeout default");
+    const editor = document.getElementById("sql");
+    const key = (name, ctrlKey = false) => editor.dispatchEvent(new KeyboardEvent("keydown", { key: name, ctrlKey, bubbles: true }));
+    editor.focus();
+    set("sql", "  SEL");
+    await wait(() => document.querySelector(".sql-completions [aria-selected=true]")?.textContent === "SELECT");
+    key("Enter");
+    await wait(() => editor.value === "  SELECT");
+    set("sql", "  SELECT (");
+    key("Enter");
+    await wait(() => editor.value === "  SELECT (\n    ");
+    if (text("db-state") !== "Disconnected") throw new Error("editing opened a connection");
+    stage = "selection-run";
+    const picked = "SELECT 42";
+    set("sql", picked + "; SELECT 1/0");
+    await wait(() => !button("Run query").disabled);
+    editor.setSelectionRange(0, picked.length);
+    key("Enter", true);
+    await wait(() => text("db-terminal").includes('"succeeded"') && resultCell() === "42");
+    await wait(() => text("db-state") === "Connected" && !button("Run query").disabled);
+    stage = "production-warning";
+    set("sql", "DROP TABLE IF EXISTS pg_temp.oxidex_warning_probe");
+    await click("Run query");
+    await wait(() => document.querySelector("dialog[open]"));
+    if (resultCell() !== "42") throw new Error("warning submitted SQL");
+    await click("Go back");
+    await wait(() => !document.querySelector("dialog[open]"));
+    await click("Run query");
+    await wait(() => document.querySelector("dialog[open]"));
+    await click("Run on production");
+    await wait(() => !text("db-terminal"));
+    await awaitTerminal('"succeeded"');
+    stage = "workspace";
+    const editorLabel = document.querySelector('label[for="sql"]');
+    if (getComputedStyle(editorLabel).position !== "absolute" || editorLabel.getBoundingClientRect().width !== 1) {
+      throw new Error("component utility missing");
+    }
+    for (const [label, key, delta] of [["Resize Explorer", "ArrowRight", 16], ["Resize results", "ArrowDown", -16]]) {
+      const handle = document.querySelector(`[role=separator][aria-label="${label}"]`);
+      const before = Number(handle.getAttribute("aria-valuenow"));
+      handle.focus();
+      if (document.activeElement !== handle) throw new Error("splitter focus");
+      handle.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      await wait(() => Number(handle.getAttribute("aria-valuenow")) === before + delta);
+    }
+    await terminal(await run("SELECT\n  9223372036854775807::bigint AS exact_id,\n  1280.50::numeric AS amount"), '"succeeded"');
+    const table = await waitForTable();
+    const types = Array.from(table.querySelectorAll("th small"), (cell) => cell.textContent);
+    const values = Array.from(table.querySelectorAll("td[data-numeric]"), (cell) => [cell.textContent, getComputedStyle(cell).textAlign]);
+    if (types.join() !== "int8,numeric" || JSON.stringify(values) !== '[["9223372036854775807","right"],["1280.50","right"]]') {
+      throw new Error("typed table values differ");
+    }
+    const splitter = table.querySelector("[role=separator]");
+    const before = splitter.closest("th").getBoundingClientRect().width;
+    splitter.focus();
+    splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await wait(() => splitter.closest("th").getBoundingClientRect().width === before + 16);
+    if (window.oxidexCaptureWorkspace) {
+      splitter.blur();
+      location.hash = "workspace-capture";
+      await wait(() => !window.oxidexCaptureWorkspace);
+    }
+    stage = "multiple-sets";
+    set("db-mode", "script");
+    await run("SELECT NULL::text AS missing, ''::text AS empty, 9223372036854775807::int8 AS exact; SELECT 1280.50::numeric AS amount;");
+    await awaitTerminal('"succeeded"');
+    await wait(() => document.querySelector(".result-picker select")?.options.length === 2);
+    const firstSet = await waitForTable();
+    if ([...firstSet.querySelectorAll("td")].map((cell) => cell.textContent).join("|") !== 'NULL|""|9223372036854775807') throw new Error("result identity");
+    const typesOnScript = [...firstSet.querySelectorAll("th small")].map((cell) => cell.textContent).join();
+    if (typesOnScript !== "text,text,int8") throw new Error("script descriptions");
+    firstSet.querySelector('button[aria-label="Select row 1"]').click();
+    await wait(() => firstSet.querySelector('tr[data-row-selected="true"]'));
+    const clipboard = new DataTransfer();
+    firstSet.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: clipboard }));
+    if (clipboard.getData("text/plain") !== 'NULL\t""\t9223372036854775807') throw new Error("lossless row copy");
+    const picker = document.querySelector(".result-picker select");
+    picker.value = "1";
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(() => resultCell() === "1280.50");
+    set("db-mode", "statement");
+    stage = "paged-rows";
+    await run("SELECT n FROM generate_series(1,70) AS n ORDER BY n");
+    await awaitTerminal('"succeeded"');
+    await wait(() => document.querySelector('#results [data-retained-bytes]')?.textContent.includes("70 retained"));
+    document.querySelector('button[aria-label="Next rows"]').click();
+    await wait(() => resultCell() === "33");
+    stage = "server-truncation";
+    await run("SELECT repeat('x', 500000) FROM generate_series(1,36)");
+    await awaitTerminal('"succeeded"');
+    await wait(() => document.querySelector("#results .terminal-summary")?.textContent.includes("Server output truncated"));
     stage = "publication";
     await checkPublication();
     stage = "admission";
@@ -124,10 +224,17 @@ void (async () => {
     capture = true;
     set("db-params", '[{"bigInt":"9223372036854775807"}]');
     const first = await run("SELECT $1::int8, repeat('0123456789',35000)");
-    await wait(() => text("db-batch").includes("9223372036854775807"));
+    await wait(() => resultCell() === "9223372036854775807");
     elapsed.push(Math.round(performance.now() - first));
     await terminal(first, '"succeeded"');
     if (checkedRows !== 1 || corrupted) throw new Error("fragment corruption");
+    const fragmentTable = await waitForTable();
+    const fragmentCell = fragmentTable.querySelectorAll("tbody td")[1];
+    fragmentCell.click();
+    await wait(() => fragmentCell.dataset.active === "true");
+    const fragmentCopy = new DataTransfer();
+    fragmentCell.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: fragmentCopy }));
+    if (fragmentCopy.getData("text/plain") !== pattern || fragmentCell.textContent.length >= pattern.length) throw new Error("fragment cell copy");
     capture = false;
     stage = "transaction";
     set("db-mode", "script");
@@ -148,6 +255,12 @@ void (async () => {
     capture = true;
     await terminal(await run("SELECT n, repeat('0123456789',35000) FROM generate_series(1,12) AS n ORDER BY n"), '"succeeded"');
     if (checkedRows !== 12 || corrupted) throw new Error("fragment order or corruption");
+    stage = "retention-limit";
+    await wait(() => document.querySelector("#results .terminal-summary")?.textContent.includes("Renderer retention limit reached"));
+    const held = document.querySelector('#results [data-retained-bytes]');
+    if (Number(held.dataset.retainedBytes) > 4 * 1024 * 1024 || !held.textContent.includes("11 retained · 12 decoded")) throw new Error("renderer cap");
+    location.hash = `renderer-retention-${held.dataset.retainedBytes}-11`;
+    await new Promise((resolve) => setTimeout(resolve, 150));
     stage = "backpressure";
     checkedRows = 0;
     const slow = await run("SELECT n, repeat('0123456789',35000) FROM generate_series(1,12) AS n ORDER BY n");
@@ -166,19 +279,68 @@ void (async () => {
     for (let i = 0; i < 3; i++) await click("Add session panel");
     const panels = [...document.querySelectorAll('section[aria-label^="PostgreSQL session"]')];
     if (panels.length !== 4) throw new Error("session panels");
+    if (![1, 2, 3].every(i => text("db-state-" + i) === "Disconnected")) throw new Error("draft acquired a session");
     for (const panel of panels.slice(1)) button("Open session", panel).click();
-    await wait(() => panels.every((panel) => button("Run query", panel) && !button("Run query", panel).disabled));
+    await wait(() => [1, 2, 3].every(i => text("db-state-" + i) === "Connected"));
     for (const id of ["sql", "sql-1", "sql-2", "sql-3"]) set(id, "SELECT pg_sleep(1), 42");
     await new Promise((resolve) => setTimeout(resolve, 25));
     const concurrent = performance.now();
     for (const panel of panels) button("Run query", panel).click();
     await wait(() => panels.every((panel) => button("Cancel", panel)));
+    stage = "concurrent-focus";
+    document.getElementById("tab-3").focus();
+    document.getElementById("tab-3").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    await wait(() => document.activeElement.id === "tab-0" && !panels[0].hidden && panels.slice(1).every((panel) => panel.hidden));
+    stage = "concurrent-results";
     location.hash = "renderer-sample-concurrent";
     await wait(() => ["db-terminal", "db-terminal-1", "db-terminal-2", "db-terminal-3"].every(id => text(id).includes('"succeeded"')));
     elapsed.push(Math.round(performance.now() - concurrent));
+    stage = "concurrent-retention";
+    for (const id of ["sql", "sql-1", "sql-2", "sql-3"]) {
+      set(id, "SELECT n, repeat('x', 350000) FROM generate_series(1,11) AS n ORDER BY n");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    for (const panel of panels) button("Run query", panel).click();
+    await wait(() => panels.every((panel) => {
+      const retained = panel.querySelector("[data-retained-bytes]");
+      const bytes = Number(retained?.dataset.retainedBytes);
+      return retained?.textContent.includes("11 retained · 11 decoded") && bytes >= 3_850_000 && bytes <= 4 * 1024 * 1024;
+    }));
+    location.hash = "renderer-sample-retained-tabs";
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await wait(() => panels.every((panel) => !button("Run query", panel).disabled));
+    stage = "tab-transaction-open";
+    set("db-mode", "script");
+    await run("BEGIN; SET LOCAL application_name = 'oxidex_43_isolation';");
+    await awaitTerminal('"inTransaction"');
+    stage = "tab-transaction-isolation";
+    set("sql-1", "SELECT current_setting('application_name') = 'oxidex_43_isolation'");
+    await wait(() => !button("Run query", panels[1]).disabled);
+    button("Run query", panels[1]).click();
+    await wait(() => resultCell("-1") === "false" && text("db-terminal-1").includes('"transaction":"idle"'));
+    stage = "tab-transaction-retained";
+    set("db-mode", "statement");
+    await run("SELECT current_setting('application_name') = 'oxidex_43_isolation'");
+    await awaitTerminal('"inTransaction"');
+    await wait(() => resultCell() === "true");
+    document.getElementById("tab-1").click();
+    await wait(() => !panels[1].hidden && resultCell("-1") === "false");
+    document.getElementById("tab-0").click();
+    await wait(() => !panels[0].hidden && resultCell() === "true");
+    stage = "tab-transaction-commit";
+    set("db-mode", "script");
+    await run("COMMIT");
+    await awaitTerminal('"transaction":"idle"');
     await wait(() => panels.slice(1).every((panel) => !button("Close session", panel).disabled));
-    for (const panel of panels.slice(1)) button("Close session", panel).click();
-    await wait(() => [1, 2, 3].every(i => text("db-state-" + i) === "Closed"));
+    for (const panel of panels.slice(1, 3)) button("Close session", panel).click();
+    await wait(() => [1, 2].every(i => text("db-state-" + i) === "Closed"));
+    stage = "editor-close-focus";
+    document.getElementById("tab-3").click();
+    await wait(() => document.getElementById("tab-3").getAttribute("aria-selected") === "true" &&
+      !button("Close query-4.sql", document).disabled);
+    document.getElementById("tab-3").dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true }));
+    await wait(() => !document.getElementById("tab-3") && document.activeElement.id === "tab-2");
+    document.getElementById("tab-0").click();
     set("db-mode", "script");
     stage = "cancel";
     await run("SELECT pg_sleep(4)");

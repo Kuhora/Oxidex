@@ -288,9 +288,22 @@ mod tests {
             Control::new(Duration::from_secs(60)).unwrap(),
         );
         assert!(
-            out.describe(width, [width * size_of::<ColumnName>()].into_iter(), || {
-                ResultColumns::Script((0..width).map(|_| ColumnName(vec![])).collect())
-            })
+            out.describe(
+                width,
+                [width * size_of::<ScriptColumn>()].into_iter(),
+                || {
+                    ResultColumns::Script(
+                        (0..width)
+                            .map(|_| ScriptColumn {
+                                name: ColumnName(vec![]),
+                                oid: 25,
+                                type_modifier: -1,
+                                builtin_type: None,
+                            })
+                            .collect(),
+                    )
+                }
+            )
             .await
             .is_ok()
         );
@@ -343,11 +356,12 @@ mod tests {
                 out.describe(
                     1,
                     [DESCRIPTION_BYTES].into_iter(),
-                    || ResultColumns::Script(vec![ColumnName(vec![
-                        0;
-                        DESCRIPTION_BYTES
-                            - size_of::<ColumnName>()
-                    ])])
+                    || ResultColumns::Script(vec![ScriptColumn {
+                        name: ColumnName(vec![0; DESCRIPTION_BYTES - size_of::<ScriptColumn>()]),
+                        oid: 25,
+                        type_modifier: -1,
+                        builtin_type: None,
+                    }])
                 )
                 .await
                 .is_ok()

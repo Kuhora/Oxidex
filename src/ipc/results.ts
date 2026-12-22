@@ -2,8 +2,8 @@ import type { PgArray, QueryId, RequestId, Scalar } from "./requests";
 
 export type PublicError =
   | "unauthorized" | "rawRequired" | "limitExceeded" | "invalidInput" | "busy"
-  | "unavailable" | "authentication" | "tls" | "transport" | "timeout" | "shutdown"
-  | "invalidParameters" | "invalidSql" | "unsupported" | "protocol" | "serverRejected";
+  | "unavailable" | "authentication" | "readOnlyRoleRequired" | "tls" | "transport" | "timeout" | "shutdown"
+  | "invalidParameters" | "invalidSql" | "unsupported" | "protocol" | "serverRejected" | "cleanupUnconfirmed";
 
 export type SessionState = "disconnected" | "connecting" | "connected" | "closing" | "closed";
 export type TransactionState = "idle" | "inTransaction" | "failedTransaction" | "unknown";
@@ -24,7 +24,7 @@ type ResultScalar =
 
 export type Field = ResultScalar | PgArray<ResultScalar>;
 
-interface Column {
+export interface Column {
   name: Label;
   oid: number;
   schema: Label;
@@ -32,6 +32,13 @@ interface Column {
   typeModifier: number;
   tableOid: number | null;
   columnId: number | null;
+}
+
+export interface ScriptColumn {
+  name: Label;
+  oid: number;
+  typeModifier: number;
+  builtinType: string | null;
 }
 
 export interface ExecutionReport {
@@ -57,7 +64,7 @@ export interface ExecutionEvent {
   queryId: QueryId;
   kind:
     | "started"
-    | { described: { command: string; columns: { statement: Column[] } | { script: Label[] } } }
+    | { described: { command: string; columns: { statement: Column[] } | { script: ScriptColumn[] } } }
     | { batch: { command: string; rows: Field[][] } }
     | { truncated: { command: string; reason: "rowBudget" | "byteBudget" | "batchBytes" | "executionBudget" } }
     | { commandComplete: { command: string; driverCount: string | null } }
@@ -65,4 +72,10 @@ export interface ExecutionEvent {
     | "encodingChanged"
     | { cancelRequested: Origin }
     | { terminal: { outcome: Outcome; report: ExecutionReport } };
+}
+
+export interface TerminalReport {
+  event: ExecutionEvent;
+  transportOutputOmitted: boolean;
+  deliveryComplete: boolean;
 }

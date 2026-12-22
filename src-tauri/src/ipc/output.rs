@@ -124,6 +124,7 @@ impl From<oxidex_core::SessionError> for PublicError {
         use oxidex_core::{ConnectionError as Failure, SessionError::*};
         match error {
             Connection(Failure::Authentication) => Self::Authentication,
+            Connection(Failure::ReadOnlyRole) => Self::ReadOnlyRoleRequired,
             Connection(Failure::Tls) => Self::Tls,
             Connection(Failure::Timeout) => Self::Timeout,
             Connection(Failure::Transport) => Self::Transport,
@@ -303,7 +304,16 @@ pub struct Column<'a> {
 #[serde(rename_all = "camelCase")]
 pub enum Columns<'a> {
     Statement(Vec<Column<'a>>),
-    Script(Vec<Label<'a>>),
+    Script(Vec<ScriptColumn<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptColumn<'a> {
+    name: Label<'a>,
+    oid: u32,
+    type_modifier: i32,
+    builtin_type: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -427,9 +437,16 @@ pub fn event(
                         })
                         .collect(),
                 ),
-                core::ResultColumns::Script(cols) => {
-                    Columns::Script(cols.iter().map(|name| label(&name.0, policy)).collect())
-                }
+                core::ResultColumns::Script(cols) => Columns::Script(
+                    cols.iter()
+                        .map(|col| ScriptColumn {
+                            name: label(&col.name.0, policy),
+                            oid: col.oid,
+                            type_modifier: col.type_modifier,
+                            builtin_type: col.builtin_type.as_deref(),
+                        })
+                        .collect(),
+                ),
             };
             Kind::Described {
                 command: command.0.to_string(),

@@ -74,6 +74,7 @@ impl ConnectionParts {
         deadline: Instant,
     ) -> Result<Self, ConnectionError> {
         let policy = config.tls_policy();
+        let read_only = config.read_only();
         let roots = config.take_private_roots();
         let mut driver = Config::new();
         driver
@@ -86,10 +87,13 @@ impl ConnectionParts {
         if let Some(password) = config.expose_password() {
             driver.password(password);
         }
+        if config.read_only_transactions() {
+            driver.options("-c default_transaction_read_only=on -c search_path=pg_catalog,public");
+        }
         let missing_password = driver.get_password().is_none();
         // Config::password copied the bytes. Release our copy before the first await.
         drop(config);
-        match policy {
+        let mut parts = match policy {
             TlsPolicy::VerifyFull => {
                 let tls = tls_connector(roots)?;
                 let (client, io) = driver
@@ -110,6 +114,27 @@ impl ConnectionParts {
                     .map_err(|error| classify(error, missing_password))?;
                 Self::start(client, io, deadline, CancelTransport::Plaintext)
             }
+        }?;
+        if read_only {
+            parts.verify_read_only_role().await?;
+        }
+        Ok(parts)
+    }
+
+    async fn verify_read_only_role(&mut self) -> Result<(), ConnectionError> {
+        let query = self
+            .client
+            .query_one(include_str!("connection/read_only_role.sql"), &[]);
+        let row = tokio::select! {
+            result = query => result.map_err(|_| ConnectionError::ReadOnlyRole)?,
+            result = &mut self.io => return result.and(Err(ConnectionError::Transport)),
+        };
+        if row.len() == 9
+            && (0..row.len()).all(|index| matches!(row.try_get::<_, bool>(index), Ok(true)))
+        {
+            Ok(())
+        } else {
+            Err(ConnectionError::ReadOnlyRole)
         }
     }
 

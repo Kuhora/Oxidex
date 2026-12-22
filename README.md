@@ -2,9 +2,11 @@
 
 Oxidex is a free, open-source, local-first desktop project for managing databases from one application.
 
-The planned stack is Rust for the core, Tauri 2 for the desktop shell, and React with TypeScript for the interface.
+The Windows v0.1 workspace supports temporary PostgreSQL editor sessions, Statement and Script execution, SQL selection, bound parameters, explicit transactions, streamed results and a Database Explorer. It connects directly over verified TLS. Connection credentials stay in memory for the authorized run.
 
-**Status:** Sprint 00 is establishing the project requirements. The first planned release, v0.1, targets PostgreSQL.
+The Windows x64 installer is a local candidate under validation. Setup installs for the current user and uses the WebView2 Evergreen Runtime. If the runtime is missing, setup requires internet access to obtain it. The unsigned installer may produce a Windows SmartScreen warning. See the [build and packaging instructions](docs/development.md#sprint-04-integrated-validation-and-windows-packaging) and the [validation record](docs/sprint-04-task-4.6-review.md).
+
+Enter `user@host:port/database` and the password separately in the Windows prompt. Public trust anchors are the default. For a private issuer, enter `ca:user@host:port/database` and select its DER certificate. The selection applies only to this run. Cancelling the picker opens the workspace without database access.
 
 - [Product requirements](docs/requirements.md)
 - [Architecture](docs/architecture.md)

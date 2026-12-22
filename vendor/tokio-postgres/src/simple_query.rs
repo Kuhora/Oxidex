@@ -18,16 +18,32 @@ use std::task::{Context, Poll, ready};
 #[derive(Debug)]
 pub struct SimpleColumn {
     name: String,
+    type_oid: u32,
+    type_modifier: i32,
 }
 
 impl SimpleColumn {
-    pub(crate) fn new(name: String) -> SimpleColumn {
-        SimpleColumn { name }
+    pub(crate) fn new(name: String, type_oid: u32, type_modifier: i32) -> SimpleColumn {
+        SimpleColumn {
+            name,
+            type_oid,
+            type_modifier,
+        }
     }
 
     /// Returns the name of the column.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the PostgreSQL type OID from the row description.
+    pub fn type_oid(&self) -> u32 {
+        self.type_oid
+    }
+
+    /// Returns the PostgreSQL type modifier from the row description.
+    pub fn type_modifier(&self) -> i32 {
+        self.type_modifier
     }
 }
 
@@ -93,7 +109,13 @@ impl Stream for SimpleQueryStream {
             Message::RowDescription(body) => {
                 let columns: Arc<[SimpleColumn]> = body
                     .fields()
-                    .map(|f| Ok(SimpleColumn::new(f.name().to_string())))
+                    .map(|f| {
+                        Ok(SimpleColumn::new(
+                            f.name().to_string(),
+                            f.type_oid(),
+                            f.type_modifier(),
+                        ))
+                    })
                     .collect::<Vec<_>>()
                     .map_err(Error::parse)?
                     .into();

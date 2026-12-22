@@ -27,16 +27,88 @@ const CLEANUP_BUDGET: Duration = Duration::from_millis(8100);
 type Completion = oneshot::Receiver<Result<(), PublicError>>;
 
 enum Transition {
-    Opening(Completion),
+    Opening(oneshot::Receiver<OpeningOutcome>),
     Ready,
     Closing { completion: Completion, query: bool },
     Closed,
-    CloseFailed { error: PublicError, query: bool },
+    CloseFailed { query: bool },
+}
+
+enum OpeningOutcome {
+    Connected,
+    Rejected {
+        error: PublicError,
+        cleanup_confirmed: bool,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn close_evidence_is_owned_and_never_inferred_from_core_state() {
+        for confirmed in [true, false] {
+            let mut registry = Registry::new(Arc::new(SessionManager::default()));
+            registry.document = 1;
+            let core_profile = ProfileId::new();
+            let id = registry.manager.create_session(core_profile).unwrap();
+            registry.manager.close(id).await.unwrap();
+            let (sender, completion) = oneshot::channel();
+            registry.sessions.insert(
+                7,
+                Session {
+                    document: 1,
+                    profile: 1,
+                    core_profile,
+                    id,
+                    query: None,
+                    transition: Transition::Closing {
+                        completion,
+                        query: false,
+                    },
+                },
+            );
+            let state = SessionOp::State { session: 7 };
+            assert_eq!(
+                registry.dispatch(1, 2, state).await,
+                SessionReply::Error(PublicError::Unauthorized)
+            );
+            assert_eq!(
+                registry.dispatch(2, 1, state).await,
+                SessionReply::State(SessionState::Closing)
+            );
+            sender
+                .send(if confirmed {
+                    Ok(())
+                } else {
+                    Err(PublicError::Shutdown)
+                })
+                .unwrap();
+            if confirmed {
+                assert_eq!(
+                    registry.dispatch(3, 1, state).await,
+                    SessionReply::State(SessionState::Closed)
+                );
+                assert_eq!(
+                    registry.dispatch(4, 1, state).await,
+                    SessionReply::Error(PublicError::Unauthorized)
+                );
+            } else {
+                assert_eq!(
+                    registry.dispatch(3, 1, state).await,
+                    SessionReply::Error(PublicError::CleanupUnconfirmed)
+                );
+                assert_eq!(
+                    registry
+                        .dispatch(4, 1, SessionOp::Close { session: 7 })
+                        .await,
+                    SessionReply::Error(PublicError::CleanupUnconfirmed)
+                );
+                assert!(registry.shutdown().await.is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn revoked_closed_state_does_not_hide_pending_or_failed_cleanup() {
@@ -349,7 +421,7 @@ impl Registry {
     fn close(manager: &Arc<SessionManager>, session: &mut Session) {
         if matches!(
             session.transition,
-            Transition::Closing { .. } | Transition::Closed
+            Transition::Closing { .. } | Transition::Closed | Transition::CloseFailed { .. }
         ) {
             return;
         }
@@ -360,11 +432,7 @@ impl Registry {
         }
         let id = session.id;
         let (send, receive) = oneshot::channel();
-        let query_held = query.is_some()
-            || matches!(
-                session.transition,
-                Transition::CloseFailed { query: true, .. }
-            );
+        let query_held = query.is_some();
         let previous = std::mem::replace(
             &mut session.transition,
             Transition::Closing {
@@ -379,9 +447,20 @@ impl Registry {
             let closing = manager.close(id);
             let result = if let Transition::Opening(opening) = previous {
                 let (closed, opened) = tokio::join!(closing, opening);
-                closed
-                    .map_err(PublicError::from)
-                    .and_then(|()| opened.map(|_| ()).map_err(|_| PublicError::Unavailable))
+                if closed.is_ok()
+                    && matches!(
+                        opened,
+                        Ok(OpeningOutcome::Connected
+                            | OpeningOutcome::Rejected {
+                                cleanup_confirmed: true,
+                                ..
+                            })
+                    )
+                {
+                    Ok(())
+                } else {
+                    Err(PublicError::CleanupUnconfirmed)
+                }
             } else {
                 closing.await.map_err(PublicError::from)
             };
@@ -395,15 +474,9 @@ impl Registry {
                 match completion.try_recv() {
                     Ok(Ok(())) => session.transition = Transition::Closed,
                     Err(oneshot::error::TryRecvError::Empty) => return true,
-                    result => {
+                    _ => {
                         self.cleanup_failed.store(true, Ordering::Release);
-                        session.transition = Transition::CloseFailed {
-                            error: result
-                                .ok()
-                                .and_then(Result::err)
-                                .unwrap_or(PublicError::Unavailable),
-                            query: *query,
-                        };
+                        session.transition = Transition::CloseFailed { query: *query };
                     }
                 }
             }
@@ -473,11 +546,16 @@ impl Registry {
         }
         self.reap_closures();
         match op {
-            SessionOp::Open { profile, config } => {
+            SessionOp::Open { profile, config } | SessionOp::OpenCatalog { profile, config } => {
                 if self.sessions.len() >= SESSION_LIMIT {
                     return Err(PublicError::LimitExceeded);
                 }
                 let config = ipc::native_config(config, profile)?;
+                let config = if matches!(op, SessionOp::OpenCatalog { .. }) {
+                    config.for_catalog()
+                } else {
+                    config
+                };
                 let core_profile = self
                     .sessions
                     .values()
@@ -488,10 +566,19 @@ impl Registry {
                 let (send, receive) = oneshot::channel();
                 let cleanup_failed = self.cleanup_failed.clone();
                 tokio::spawn(async move {
-                    let result = manager.connect(id, config).await.map_err(PublicError::from);
-                    if result.is_err() && manager.close(id).await.is_err() {
-                        cleanup_failed.store(true, Ordering::Release);
-                    }
+                    let result = match manager.connect(id, config).await {
+                        Ok(()) => OpeningOutcome::Connected,
+                        Err(error) => {
+                            let cleanup_confirmed = manager.close(id).await.is_ok();
+                            if !cleanup_confirmed {
+                                cleanup_failed.store(true, Ordering::Release);
+                            }
+                            OpeningOutcome::Rejected {
+                                error: error.into(),
+                                cleanup_confirmed,
+                            }
+                        }
+                    };
                     let _ = send.send(result);
                 });
                 self.sessions.insert(
@@ -593,6 +680,9 @@ impl Registry {
                     .filter(|entry| entry.document == document)
                     .ok_or(PublicError::Unauthorized)?;
                 if matches!(op, SessionOp::Close { .. }) {
+                    if matches!(entry.transition, Transition::CloseFailed { .. }) {
+                        return Err(PublicError::CleanupUnconfirmed);
+                    }
                     Self::close(&self.manager, entry);
                     return Ok(SessionReply::Closing);
                 }
@@ -601,13 +691,7 @@ impl Registry {
                         self.sessions.remove(&session);
                         return Ok(SessionReply::State(SessionState::Closed));
                     }
-                    Transition::CloseFailed { error, .. } => {
-                        let error = *error;
-                        if self.manager.state(entry.id) == SessionState::Closed {
-                            self.sessions.remove(&session);
-                        }
-                        return Err(error);
-                    }
+                    Transition::CloseFailed { .. } => return Err(PublicError::CleanupUnconfirmed),
                     Transition::Ready => {
                         let state = self.manager.state(entry.id);
                         if state == SessionState::Closed && entry.query.is_none() {
@@ -621,25 +705,28 @@ impl Registry {
                     }
                 };
                 match result.try_recv() {
-                    Ok(Ok(())) => {
+                    Ok(OpeningOutcome::Connected) => {
                         entry.transition = Transition::Ready;
                         Ok(SessionReply::State(self.manager.state(entry.id)))
                     }
-                    Ok(Err(error)) if self.manager.state(entry.id) != SessionState::Closed => {
-                        entry.transition = Transition::Ready;
+                    Ok(OpeningOutcome::Rejected {
+                        error,
+                        cleanup_confirmed,
+                    }) => {
+                        entry.transition = if cleanup_confirmed {
+                            Transition::Closed
+                        } else {
+                            Transition::CloseFailed { query: false }
+                        };
                         Err(error)
-                    }
-                    Ok(result) => {
-                        self.sessions.remove(&session);
-                        result.map(|()| SessionReply::State(SessionState::Closed))
                     }
                     Err(oneshot::error::TryRecvError::Empty) => {
                         Ok(SessionReply::State(SessionState::Connecting))
                     }
                     Err(oneshot::error::TryRecvError::Closed) => {
-                        // Keep ownership until an explicit close can confirm cleanup.
-                        entry.transition = Transition::Ready;
-                        Err(PublicError::Unavailable)
+                        self.cleanup_failed.store(true, Ordering::Release);
+                        entry.transition = Transition::CloseFailed { query: false };
+                        Err(PublicError::CleanupUnconfirmed)
                     }
                 }
             }

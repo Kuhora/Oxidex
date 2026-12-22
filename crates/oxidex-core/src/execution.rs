@@ -129,7 +129,16 @@ pub struct CommandIndex(pub u64);
 #[derive(Debug)]
 pub enum ResultColumns {
     Statement(Vec<StatementColumn>),
-    Script(Vec<ColumnName>),
+    Script(Vec<ScriptColumn>),
+}
+
+/// Simple Query describes a type by OID without resolving custom catalog names.
+#[derive(Debug)]
+pub struct ScriptColumn {
+    pub name: ColumnName,
+    pub oid: u32,
+    pub type_modifier: i32,
+    pub builtin_type: Option<String>,
 }
 
 /// Driver-provided label bytes. Encoding changes inside a command can go unreported.

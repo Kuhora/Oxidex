@@ -136,7 +136,12 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
         ExecutionEventKind::Started,
         ExecutionEventKind::Described {
             command: CommandIndex(0),
-            columns: ResultColumns::Script(vec![ColumnName(marker.into())]),
+            columns: ResultColumns::Script(vec![ScriptColumn {
+                name: ColumnName(marker.into()),
+                oid: 25,
+                type_modifier: -1,
+                builtin_type: Some("text".into()),
+            }]),
         },
         ExecutionEventKind::CommandComplete {
             command: CommandIndex(0),
@@ -146,7 +151,12 @@ fn modes_and_partial_results_are_distinct_and_diagnostics_are_redacted() {
         },
         ExecutionEventKind::Described {
             command: CommandIndex(1),
-            columns: ResultColumns::Script(vec![ColumnName(marker.into())]),
+            columns: ResultColumns::Script(vec![ScriptColumn {
+                name: ColumnName(marker.into()),
+                oid: 25,
+                type_modifier: -1,
+                builtin_type: Some("text".into()),
+            }]),
         },
         ExecutionEventKind::Batch {
             command: CommandIndex(1),

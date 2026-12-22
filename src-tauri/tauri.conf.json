@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Oxidex",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "identifier": "io.github.kuhora.oxidex",
   "build": {
     "beforeDevCommand": "cargo build --locked -p oxidex-desktop --bin oxidex-engine && npm run dev",

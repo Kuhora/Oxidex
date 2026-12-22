@@ -1,4 +1,4 @@
-//! V1 is strictly half duplex. A protocol error terminates this pipe pair.
+//! The engine pipe is strictly half duplex. A protocol error terminates the pair.
 use crate::ipc::MAX_REQUEST;
 use ring::{
     hmac,
@@ -15,7 +15,7 @@ pub const CONTROL: u8 = 9;
 pub const RESPONSE: u8 = 10;
 pub const DATABASE: u8 = 11;
 pub const DATABASE_REPLY: u8 = 12;
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 pub const MAX_EVENT: usize = MAX_REQUEST - 9;
 pub const MAX_ENCODED_EVENT: usize = 16 * 1024 * 1024;
 pub const MAX_FRAGMENT: usize = MAX_EVENT - 16;
@@ -160,6 +160,7 @@ use oxidex_core::execution::{CancelOrigin, CancelStatus};
 #[derive(Clone, Copy)]
 pub enum SessionOp<'a> {
     Open { profile: u64, config: &'a [u8] },
+    OpenCatalog { profile: u64, config: &'a [u8] },
     State { session: u64 },
     Execute { session: u64, request: &'a [u8] },
     Poll { session: u64, query: u64 },
@@ -176,6 +177,7 @@ impl<'a> SessionOp<'a> {
         }
         match self {
             Self::Open { profile, config }
+            | Self::OpenCatalog { profile, config }
             | Self::Execute {
                 session: profile,
                 request: config,
@@ -201,6 +203,7 @@ impl<'a> SessionOp<'a> {
     pub(crate) fn kind(self) -> u8 {
         match self {
             Self::Open { .. } => 1,
+            Self::OpenCatalog { .. } => 9,
             Self::State { .. } => 2,
             Self::Execute { .. } => 3,
             Self::Poll { .. } => 4,
@@ -213,7 +216,9 @@ impl<'a> SessionOp<'a> {
 
     pub fn encode(self, serial: u64, document: u64) -> zeroize::Zeroizing<Vec<u8>> {
         let (target, query, payload) = match self {
-            Self::Open { profile, config } => (profile, 0, config),
+            Self::Open { profile, config } | Self::OpenCatalog { profile, config } => {
+                (profile, 0, config)
+            }
             Self::Execute { session, request } => (session, 0, request),
             Self::State { session } | Self::Close { session } => (session, 0, &[][..]),
             Self::Poll { session, query }
@@ -238,6 +243,10 @@ impl<'a> SessionOp<'a> {
         let query = word(&bytes[25..33]);
         let op = match bytes[0] {
             1 if bytes.len() > 33 && query == 0 => Self::Open {
+                profile: target,
+                config: &bytes[33..],
+            },
+            9 if bytes.len() > 33 && query == 0 => Self::OpenCatalog {
                 profile: target,
                 config: &bytes[33..],
             },
@@ -379,7 +388,9 @@ pub fn session_response(
     let mut body = vec![0; len];
     input.read_exact(&mut body)?;
     Ok(match (tag, body.as_slice(), operation) {
-        (1, bytes, 1) if bytes.len() == 8 && word(bytes) == serial => SessionReply::Opening(serial),
+        (1, bytes, 1 | 9) if bytes.len() == 8 && word(bytes) == serial => {
+            SessionReply::Opening(serial)
+        }
         (2, &[code], 2) => SessionReply::State(match code {
             0 => SessionState::Disconnected,
             1 => SessionState::Connecting,
