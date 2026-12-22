@@ -37,7 +37,7 @@ use windows_sys::Win32::{
 
 const ENTRY: &str = "https://oxidex.invalid/index.html";
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
-const EXIT_BUDGET: Duration = Duration::from_secs(5);
+pub(super) const EXIT_BUDGET: Duration = Duration::from_secs(5);
 
 struct Browser {
     process: OwnedHandle,

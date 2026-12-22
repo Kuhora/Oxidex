@@ -2,6 +2,18 @@
 
 This guide covers the initial Windows x64 setup. Run the examples in PowerShell. The Rust smoke test uses a temporary directory outside the Oxidex checkout. The PostgreSQL container is for local development.
 
+## Windows local storage checks
+
+From the repository root run `cargo test --locked -p oxidex-desktop --lib desktop::storage`. Run `cargo test --locked -p oxidex-desktop --lib desktop::tests` for the exit coordinator. No Docker, Credential Manager access or real profile data is needed. The storage tests use isolated, privately permissioned Windows temporary directories. Two tests intentionally exit a child with code 73 after flushing uncommitted pages. The parent checks both successful recovery and preservation on incompatible schema. A failed test may leave an ox52-UUID directory for inspection.
+
+The suite uses a read-only file, competing SQLite connections and a page limit to exercise failures. It does not exhaust the volume or simulate physical device failure. Treat the live database, rollback journal and probe files as sensitive. Do not upload them or remove sidecars to force startup. If validation fails, use temporary connections and preserve the directory for explicit recovery. No saved-profile UI ships in 5.2.
+
+Run directory tests under a Windows user able to open the ancestor chain. A restrictive sandbox may deny these opens. Tests verify rename denial while handles are held and successful rename after release, host contention at the recovery handoff, repeated bootstrap interruption, full-queue fatal failure, delayed confirmation and an intentionally blocked worker.
+
+For desktop lifetime changes, use `experiments/postgres-validation.ps1 -Desktop` with Docker and built frontend assets. It creates and removes its own PostgreSQL TLS fixture. Do not run it against a profile currently in use. Check exit codes and zero fixture client backends. The desktop uses temporary mode. Inject storage faults in the isolated Rust tests.
+
+Run `cargo audit` on the workspace lockfile and inspect `cargo tree --locked -p oxidex-desktop -i libsqlite3-sys`. The RustSec scan alone does not audit bundled C. Compare the tested SQLite runtime version with its [release record](https://sqlite.org/changes.html) and [upstream CVE table](https://sqlite.org/cves.html) when updating the bundle.
+
 ## Rust and the Windows toolchain
 
 1. Install **Build Tools for Visual Studio**. In Visual Studio Installer, select **Desktop development with C++**, the x64/x86 MSVC build tools, and a Windows SDK supported by that installer.

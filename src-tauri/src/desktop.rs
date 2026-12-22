@@ -14,6 +14,8 @@ mod mapped_assets;
 mod profile_prompt;
 #[path = "renderer.rs"]
 mod renderer;
+#[path = "storage/mod.rs"]
+pub mod storage;
 #[cfg(feature = "profile-review")]
 pub use profile_prompt::DialogFixture;
 pub use renderer::RendererGrant;
@@ -58,6 +60,13 @@ fn request_shutdown(app: &AppHandle, requested: i32) -> bool {
     }
     let start = *gate.started.get().unwrap();
     app.state::<Engine>().close_admission();
+    let deadline = start + mapped_assets::EXIT_BUDGET;
+    let storage = app.try_state::<storage::Storage>().map(|store| {
+        let worker = store.stop(deadline);
+        tauri::async_runtime::spawn_blocking(move || {
+            worker.is_some_and(|worker| storage::confirm(worker, deadline))
+        })
+    });
     if let Some(grant) = app.try_state::<RendererGrant>() {
         grant.revoke();
     }
@@ -79,10 +88,14 @@ fn request_shutdown(app: &AppHandle, requested: i32) -> bool {
             Some(wait) => matches!(wait.await, Ok(true)),
             None => true,
         };
-        let confirmed = engine_confirmed && browser_confirmed;
+        let storage_confirmed = match storage {
+            Some(wait) => matches!(wait.await, Ok(true)),
+            None => true,
+        };
+        let confirmed = engine_confirmed && browser_confirmed && storage_confirmed;
         if !confirmed {
             eprintln!(
-                "Cleanup is unconfirmed (engine: {engine_confirmed}, browser: {browser_confirmed})."
+                "Cleanup is unconfirmed (engine: {engine_confirmed}, browser: {browser_confirmed}, storage: {storage_confirmed})."
             );
         }
         let mut code = if confirmed { requested } else { 1 };
@@ -147,6 +160,12 @@ pub fn run_event(app: &AppHandle, event: RunEvent) {
 }
 
 pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    match storage::Storage::start() {
+        Ok(store) => {
+            app.manage(store);
+        }
+        Err(_) => eprintln!("Local storage unavailable. Only temporary connections are available."),
+    }
     let (documents, mut changes) = tokio::sync::watch::channel(0u64);
     let (confirmed, _) = tokio::sync::watch::channel(0u64);
     app.manage(DocumentConfirmation(confirmed.clone()));
