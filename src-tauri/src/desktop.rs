@@ -12,6 +12,8 @@ use tauri::{
 mod mapped_assets;
 #[path = "profile_prompt.rs"]
 mod profile_prompt;
+#[path = "profile_ui.rs"]
+mod profile_ui;
 #[path = "renderer.rs"]
 mod renderer;
 #[path = "storage/mod.rs"]
@@ -19,6 +21,10 @@ pub mod storage;
 #[cfg(feature = "profile-review")]
 pub use profile_prompt::DialogFixture;
 pub use renderer::RendererGrant;
+#[cfg(feature = "profile-review")]
+pub use storage::review::SavedProbe;
+#[cfg(feature = "profile-review")]
+pub struct StopBeforeController;
 
 struct DocumentConfirmation(tokio::sync::watch::Sender<u64>);
 
@@ -104,6 +110,10 @@ fn request_shutdown(app: &AppHandle, requested: i32) -> bool {
             if app
                 .run_on_main_thread(move || {
                     mapped_assets::release_exit_subscription();
+                    #[cfg(feature = "profile-review")]
+                    if confirmed {
+                        mapped_assets::release_probe_lease(&exit);
+                    }
                     mapped_assets::trace(
                         start,
                         std::time::Instant::now(),
@@ -160,7 +170,14 @@ pub fn run_event(app: &AppHandle, event: RunEvent) {
 }
 
 pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
-    match storage::Storage::start() {
+    #[cfg(feature = "profile-review")]
+    let store = match app.try_state::<SavedProbe>() {
+        Some(probe) => probe.start(),
+        None => storage::Storage::start(),
+    };
+    #[cfg(not(feature = "profile-review"))]
+    let store = storage::Storage::start();
+    match store {
         Ok(store) => {
             app.manage(store);
         }
@@ -217,9 +234,9 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             if failed {
-                if request_shutdown(&handle, 1) {
-                    eprintln!("Database engine or document synchronization failed.");
-                }
+                // ExitRequested elects shutdown on the same thread as controller startup.
+                eprintln!("Database engine or document synchronization failed.");
+                handle.exit(1);
                 break;
             }
         }

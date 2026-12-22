@@ -1,6 +1,10 @@
-use super::RendererGrant;
+use super::{
+    RendererGrant, profile_ui as ui,
+    storage::{Action, Error, Profile, Record, Request, Response, Status, Storage},
+};
 use crate::ipc::PublicError;
 use serde::Serialize;
+use tauri::{AppHandle, Manager};
 use windows::core::w;
 use windows_sys::Win32::{
     Foundation::{ERROR_CANCELLED, ERROR_SUCCESS},
@@ -18,6 +22,308 @@ pub struct DialogFixture {
     pub endpoint: String,
     pub password: Zeroizing<String>,
     pub private_ca: Option<std::path::PathBuf>,
+}
+
+type Selection = Result<Option<RendererGrant>, Error>;
+
+pub(super) fn authorize_run(
+    app: &AppHandle,
+    fixture: Option<&DialogFixture>,
+) -> Option<RendererGrant> {
+    #[cfg(feature = "profile-review")]
+    if app.try_state::<super::SavedProbe>().is_some() {
+        return saved_probe(&app.state::<Storage>(), fixture?).ok();
+    }
+    if fixture.is_some() {
+        return prompt(fixture);
+    }
+    ui::during_selection(app.clone(), || select(app))
+}
+
+#[cfg(feature = "profile-review")]
+fn saved_probe(store: &Storage, fixture: &DialogFixture) -> Result<RendererGrant, Error> {
+    let mut p = parse(&fixture.endpoint).map_err(|_| Error::Invalid)?;
+    let path = fixture.private_ca.as_ref().ok_or(Error::Invalid)?;
+    let (hash, _) = read_ca(path).map_err(|_| Error::Invalid)?;
+    p.ca_sha256 = Some(hash);
+    let original = record(store.native(Request::Create(p))?)?;
+    let current = record(store.native(Request::Credential(
+        original.clone(),
+        Action::Save(fixture.password.clone()),
+    ))?)?;
+    let mut wrong = current.profile.clone();
+    wrong.ca_sha256 = Some([0; 32]);
+    if matching_ca(&wrong, path).is_ok() {
+        return Err(Error::Mismatch);
+    }
+    let hex = matching_ca(&current.profile, path)?;
+    let Response::Secret(secret) =
+        store.native(Request::Credential(current.clone(), Action::Use))?
+    else {
+        return Err(Error::Vault);
+    };
+    if secret != fixture.password {
+        return Err(Error::Mismatch);
+    }
+    let make = || build(&current.profile, &secret, Some(&hex)).map_err(|_| Error::Invalid);
+    if !matches!(
+        checked_grant(store, &original, make()?),
+        Err(Error::Conflict)
+    ) {
+        return Err(Error::Mismatch);
+    }
+    checked_grant(store, &current, make()?)
+}
+
+fn select(app: &AppHandle) -> Option<RendererGrant> {
+    loop {
+        if super::is_shutting_down(app) {
+            return None;
+        }
+        let result = match ui::start() {
+            ui::Choice::Temporary => temporary(),
+            ui::Choice::Browse => match app.try_state::<Storage>() {
+                Some(store) => browse(&store),
+                None => Err(Error::Unavailable),
+            },
+            _ => return None,
+        };
+        match result {
+            Ok(grant) => return grant,
+            Err(Error::Conflict) => {
+                ui::notice("The profile changed. Select it again to review the current settings.")
+            }
+            Err(Error::Vault | Error::Mismatch) => ui::notice(
+                "Windows could not verify the credential. Check for pending cleanup or use a temporary connection.",
+            ),
+            Err(Error::Invalid) => ui::notice(
+                "Invalid connection settings, password or private CA. No access granted.",
+            ),
+            Err(Error::Limit) => ui::notice(
+                "Local storage limit reached. Use a temporary connection or remove unused profiles.",
+            ),
+            Err(Error::Busy) => {
+                ui::notice("Local storage is busy. Try again or use a temporary connection.")
+            }
+            Err(Error::Unconfirmed) => ui::notice(
+                "The change could not be confirmed. Restart and inspect the saved profile before trying again.",
+            ),
+            Err(_) => ui::notice(
+                "Saved connections are unavailable. Local files have been preserved. Use a temporary connection.",
+            ),
+        }
+    }
+}
+
+type EditedProfile = (Profile, Option<Zeroizing<String>>);
+
+fn edit(initial: Option<&Profile>) -> Result<Option<EditedProfile>, Error> {
+    let Some(mut p) = ui::edit(initial) else {
+        return Ok(None);
+    };
+    let ca = if p.ca_sha256.is_some() {
+        let Some(path) = select_ca() else {
+            return Ok(None);
+        };
+        let (hash, hex) = read_ca(&path).map_err(|_| Error::Invalid)?;
+        p.ca_sha256 = Some(hash);
+        Some(hex)
+    } else {
+        None
+    };
+    build(&p, "", ca.as_ref().map(|s| s.as_str())).map_err(|_| Error::Invalid)?;
+    Ok(Some((p, ca)))
+}
+
+fn temporary() -> Selection {
+    let Some((p, ca)) = edit(None)? else {
+        return Ok(None);
+    };
+    let Some((password, _)) = ui::password(&p, false) else {
+        return Ok(None);
+    };
+    if !ui::confirm(
+        &p,
+        "Authorize this temporary connection for this run only? Nothing will be saved.",
+    ) {
+        return Ok(None);
+    }
+    build(&p, &password, ca.as_ref().map(|s| s.as_str()))
+        .map(Some)
+        .map_err(|_| Error::Invalid)
+}
+
+fn record(response: Response) -> Result<Record, Error> {
+    match response {
+        Response::Profile(r) => Ok(r),
+        _ => Err(Error::Conflict),
+    }
+}
+
+fn browse(store: &Storage) -> Selection {
+    loop {
+        let Response::Profiles(items) = store.native(Request::List)? else {
+            return Err(Error::Conflict);
+        };
+        let mut selected = match ui::choose(&items) {
+            ui::Choice::Temporary => return temporary(),
+            ui::Choice::Create => {
+                let Some((p, _)) = edit(None)? else { continue };
+                if !ui::confirm(
+                    &p,
+                    "Save these connection settings as plaintext on this device? This does not save a password.",
+                ) {
+                    continue;
+                }
+                record(store.native(Request::Create(p))?)?
+            }
+            ui::Choice::Select(id) => record(store.native(Request::Get(id))?)?,
+            _ => return Ok(None),
+        };
+        loop {
+            let credential = |action| store.native(Request::Credential(selected.clone(), action));
+            let Response::Status(status) = credential(Action::Status)? else {
+                return Err(Error::Conflict);
+            };
+            let p = &selected.profile;
+            let label = match status {
+                Status::Empty => "No password saved",
+                Status::Saved => "Password linked to Windows Credential Manager",
+                Status::Pending | Status::Deleting => {
+                    let text = if status == Status::Deleting {
+                        "Profile deletion pending. Retry verified credential cleanup and finish removing this profile?"
+                    } else {
+                        "Credential cleanup pending. Retry removal of the inactive credential? It will never be activated."
+                    };
+                    if !ui::confirm(p, text) {
+                        break;
+                    }
+                    match credential(Action::Retry)? {
+                        Response::Deleted => break,
+                        response => selected = record(response)?,
+                    }
+                    continue;
+                }
+            };
+            match ui::manage(&selected, label) {
+                ui::Action::Back => break,
+                ui::Action::Cancel => return Ok(None),
+                ui::Action::Delete => {
+                    if ui::confirm(
+                        p,
+                        "Remove this profile and forget its saved password? This cannot be undone.",
+                    ) {
+                        credential(Action::Delete)?;
+                        break;
+                    }
+                }
+                ui::Action::Forget => {
+                    if status == Status::Empty {
+                        ui::notice("No password is linked to this profile.");
+                    } else if ui::confirm(
+                        p,
+                        "Revoke and remove this password from Windows Credential Manager?",
+                    ) {
+                        selected = record(credential(Action::Forget)?)?;
+                    }
+                }
+                ui::Action::Edit => {
+                    let Some((updated, _)) = edit(Some(p))? else {
+                        continue;
+                    };
+                    if !ui::confirm(
+                        &updated,
+                        "Save the edited connection settings on this device?",
+                    ) {
+                        continue;
+                    }
+                    if status == Status::Saved {
+                        if !ui::confirm(
+                            p,
+                            "Before editing, revoke and forget the password for these original settings?",
+                        ) {
+                            continue;
+                        }
+                        selected = record(credential(Action::Forget)?)?;
+                    }
+                    selected.profile = updated;
+                    selected = record(store.native(Request::Update(selected))?)?;
+                }
+                ui::Action::Connect => return connect(store, selected, status),
+            }
+        }
+    }
+}
+
+fn matching_ca(p: &Profile, path: &std::path::Path) -> Result<Zeroizing<String>, Error> {
+    let (hash, hex) = read_ca(path).map_err(|_| Error::Invalid)?;
+    if p.ca_sha256 != Some(hash) {
+        return Err(Error::Invalid);
+    }
+    build(p, "", Some(&hex)).map_err(|_| Error::Invalid)?;
+    Ok(hex)
+}
+
+fn connect(store: &Storage, mut r: Record, status: Status) -> Selection {
+    let p = &r.profile;
+    let ca = if p.ca_sha256.is_some() {
+        let Some(path) = select_ca() else {
+            return Ok(None);
+        };
+        Some(matching_ca(p, &path)?)
+    } else {
+        None
+    };
+    let mut allow_save = true;
+    let mut saved = None;
+    if status == Status::Saved
+        && ui::confirm(
+            p,
+            "Use the saved Windows password now? Cancel to enter a password manually.",
+        )
+    {
+        match store.native(Request::Credential(r.clone(), Action::Use)) {
+            Ok(Response::Secret(secret)) => saved = Some(secret),
+            Err(Error::Vault | Error::Mismatch) => {
+                allow_save = false;
+                ui::notice(
+                    "Saved password missing, unavailable or incompatible. Enter a temporary password or cancel.",
+                );
+            }
+            Err(e) => return Err(e),
+            _ => return Err(Error::Conflict),
+        }
+    }
+    let (password, save) = match saved {
+        Some(secret) => (secret, false),
+        None => match ui::password(p, allow_save) {
+            Some(input) => input,
+            None => return Ok(None),
+        },
+    };
+    if !ui::confirm(
+        p,
+        "Authorize only this connection for this run? Opening a database session requires a separate action.",
+    ) {
+        return Ok(None);
+    }
+    let grant = build(p, &password, ca.as_ref().map(|s| s.as_str())).map_err(|_| Error::Invalid)?;
+    if save {
+        r = record(store.native(Request::Credential(r, Action::Save(password)))?)?;
+    }
+    checked_grant(store, &r, grant).map(Some)
+}
+
+fn checked_grant(
+    store: &Storage,
+    expected: &Record,
+    grant: RendererGrant,
+) -> Result<RendererGrant, Error> {
+    let current = record(store.native(Request::Get(expected.id))?)?;
+    if &current != expected {
+        return Err(Error::Conflict);
+    }
+    Ok(grant)
 }
 
 pub(super) fn prompt(fixture: Option<&DialogFixture>) -> Option<RendererGrant> {
@@ -124,13 +430,18 @@ fn authorize(
     password: &str,
     select: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Result<Option<RendererGrant>, PublicError> {
-    use std::io::Read;
     let Some(endpoint) = connection.strip_prefix("ca:") else {
         return grant(connection, password, None).map(Some);
     };
     let Some(path) = select() else {
         return Ok(None);
     };
+    let (_, hex) = read_ca(&path)?;
+    grant(endpoint, password, Some(&hex)).map(Some)
+}
+
+fn read_ca(path: &std::path::Path) -> Result<([u8; 32], Zeroizing<String>), PublicError> {
+    use std::io::Read;
     const MAX_DER: usize = 64 * 1024;
     let mut der = Zeroizing::new(Vec::with_capacity(MAX_DER + 1));
     std::fs::File::open(path)
@@ -144,7 +455,8 @@ fn authorize(
     for byte in der.iter() {
         write!(hex, "{byte:02x}").unwrap();
     }
-    grant(endpoint, password, Some(&hex)).map(Some)
+    let hash = ring::digest::digest(&ring::digest::SHA256, &der);
+    Ok((hash.as_ref().try_into().unwrap(), hex))
 }
 
 fn without_dialog_target(value: &str) -> Result<(&str, bool), PublicError> {
@@ -199,6 +511,10 @@ fn grant(
     password: &str,
     private_ca: Option<&str>,
 ) -> Result<RendererGrant, PublicError> {
+    build(&parse(connection)?, password, private_ca)
+}
+
+fn parse(connection: &str) -> Result<Profile, PublicError> {
     let (connection, read_only, production) =
         if let Some(endpoint) = connection.strip_prefix("prod-ro:") {
             (endpoint, true, true)
@@ -224,6 +540,24 @@ fn grant(
         .ok_or(PublicError::InvalidInput)?
         .trim_matches(['[', ']']);
 
+    let profile = Profile {
+        host: host.into(),
+        port: url.port().unwrap_or(5432),
+        database: database.into(),
+        username: user.into(),
+        read_only,
+        production,
+        label: "Temporary".into(),
+        ca_sha256: None,
+    };
+    Ok(profile)
+}
+
+fn build(
+    p: &Profile,
+    password: &str,
+    private_ca: Option<&str>,
+) -> Result<RendererGrant, PublicError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Config<'a> {
@@ -251,7 +585,8 @@ fn grant(
     }
 
     let mut bytes = Zeroizing::new(Vec::with_capacity(
-        512 + 6 * (connection.len() + password.len()) + private_ca.map_or(0, str::len),
+        512 + 6 * (p.host.len() + p.database.len() + p.username.len() + password.len())
+            + private_ca.map_or(0, str::len),
     ));
     serde_json::to_writer(
         &mut *bytes,
@@ -259,27 +594,123 @@ fn grant(
             connect: Connect {
                 profile_id: "1",
                 config: Config {
-                    host,
-                    database,
-                    username: user,
+                    host: &p.host,
+                    database: &p.database,
+                    username: &p.username,
                     password,
                     tls: "verifyFull",
                     private_ca_hex: private_ca,
-                    port: url.port().unwrap_or(5432),
+                    port: p.port,
                     timeout_ms: 10_000,
                     frame_bytes: 1048576,
-                    read_only,
+                    read_only: p.read_only,
                 },
             },
         },
     )
     .map_err(|_| PublicError::InvalidInput)?;
-    RendererGrant::new(bytes).map(|grant| grant.for_production(production))
+    RendererGrant::new(bytes).map(|grant| grant.for_production(p.production))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_cancels_native_picker_and_password_dialog() {
+        use ui::DialogInput;
+        let p = parse("user@localhost/database").unwrap();
+        ui::script(vec![DialogInput(0, vec![], false)], || {
+            assert!(matches!(ui::start(), ui::Choice::Cancel));
+        });
+        ui::script(vec![DialogInput(0, vec![], false)], || {
+            assert!(ui::password(&p, false).is_none());
+        });
+        ui::script(vec![DialogInput(0, vec![], false)], || {
+            assert!(!ui::confirm(&p, "Test confirmation"));
+        });
+    }
+
+    #[test]
+    #[ignore = "drives native dialogs and uses only a disposable Local vault entry"]
+    fn native_modal_saved_and_temporary_lifecycle() {
+        use super::super::storage::tests::{Fixture, close};
+        use ui::DialogInput;
+        let click = |id| DialogInput(id, vec![], false);
+        let edit = || {
+            DialogInput(
+                1,
+                [
+                    "Native fixture",
+                    "localhost",
+                    "5432",
+                    "fixture_user",
+                    "fixture_db",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| (20 + i as i32, Zeroizing::new(value.into())))
+                .collect(),
+                false,
+            )
+        };
+        let secret = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+        let password = |save| DialogInput(1, vec![(20, secret.clone())], save);
+        let f = Fixture::new();
+        let store = f.start();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ui::script(
+                vec![
+                    click(100),
+                    edit(),
+                    click(1),
+                    click(1),
+                    password(true),
+                    click(1),
+                ],
+                || {
+                    assert!(browse(&store).unwrap().is_some());
+                },
+            );
+        }));
+        close(&store);
+        let store = f.start();
+        let result = result.and_then(|()| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ui::script(vec![click(1), click(1), click(1), click(1)], || {
+                    assert!(browse(&store).unwrap().is_some());
+                });
+                ui::script(vec![click(1), click(102), click(1), click(2)], || {
+                    assert!(browse(&store).unwrap().is_none());
+                });
+                ui::script(vec![click(100), edit(), password(false), click(1)], || {
+                    assert!(matches!(ui::start(), ui::Choice::Temporary));
+                    assert!(temporary().unwrap().is_some());
+                });
+            }))
+        });
+        let Response::Profiles(items) = store.native(Request::List).unwrap() else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        let r = record(store.native(Request::Get(items[0].0)).unwrap()).unwrap();
+        let status = store
+            .native(Request::Credential(r.clone(), Action::Status))
+            .unwrap();
+        let forgotten = matches!(status, Response::Status(Status::Empty));
+        let r = if matches!(status, Response::Status(Status::Pending)) {
+            record(store.native(Request::Credential(r, Action::Retry)).unwrap()).unwrap()
+        } else {
+            r
+        };
+        store
+            .native(Request::Credential(r, Action::Delete))
+            .unwrap();
+        close(&store);
+        drop(f);
+        result.unwrap();
+        assert!(forgotten);
+    }
 
     #[test]
     fn private_ca_selection_fails_closed() {

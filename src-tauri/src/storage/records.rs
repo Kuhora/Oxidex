@@ -1,4 +1,7 @@
-use super::{Error, Result, db};
+use super::{
+    Error, Result, db,
+    protocol::{self, Action, Status},
+};
 use oxidex_core::PostgresConfig;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
@@ -30,6 +33,7 @@ pub struct Preferences {
 }
 
 pub enum Request {
+    Credential(Record, Action),
     Create(Profile),
     List,
     Get(Uuid),
@@ -41,18 +45,20 @@ pub enum Request {
 }
 
 pub enum Response {
+    Status(Status),
+    Secret(zeroize::Zeroizing<String>),
     Profile(Record),
     Profiles(Vec<(Uuid, Box<str>)>),
     Preferences(Option<(i64, Preferences)>),
     Deleted,
 }
 
-fn valid_id(id: Uuid) -> bool {
+pub(super) fn valid_id(id: Uuid) -> bool {
     id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
 }
 
 impl Profile {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         [
             (self.label.as_ref(), 128),
             (self.host.as_ref(), 255),
@@ -82,7 +88,14 @@ impl Request {
     pub(super) fn validate(&self) -> Result<()> {
         let valid = match self {
             Self::Create(p) => p.valid(),
-            Self::Update(r) => valid_id(r.id) && r.revision > 0 && r.profile.valid(),
+            Self::Credential(_, Action::Save(s))
+                if s.is_empty() || s.len() > 1024 || s.contains('\0') =>
+            {
+                false
+            }
+            Self::Credential(r, _) | Self::Update(r) => {
+                valid_id(r.id) && r.revision > 0 && r.profile.valid()
+            }
             Self::Get(id) => valid_id(*id),
             Self::Delete(id, v) => valid_id(*id) && *v > 0,
             Self::SavePreferences(v, p) => v.is_none_or(|n| n > 0) && p.valid(),
@@ -93,7 +106,7 @@ impl Request {
     }
 }
 
-fn profiles(conn: &Connection) -> Result<Vec<Record>> {
+pub(super) fn profiles(conn: &Connection) -> Result<Vec<Record>> {
     let mut stmt=conn.prepare("SELECT id,revision,label,host,port,database_name,username,read_only,production,ca_sha256 FROM profiles ORDER BY id LIMIT 101")?;
     let mut records = Vec::new();
     let mut rows = stmt.query([])?;
@@ -146,18 +159,48 @@ fn preferences(conn: &Connection) -> Result<Option<(i64, Preferences)>> {
 pub(super) fn validate_rows(conn: &Connection) -> Result<()> {
     profiles(conn)?;
     preferences(conn)?;
-    Ok(())
+    protocol::validate_links(conn)
 }
 
-fn changed(n: usize) -> Result<()> {
+pub(super) fn changed(n: usize) -> Result<()> {
     (n == 1).then_some(()).ok_or(Error::Conflict)
 }
 
+fn linked_revision(tx: &Connection, id: Uuid) -> Result<Option<i64>> {
+    Ok(preferences(tx)?
+        .filter(|(_, p)| p.last_profile == Some(id))
+        .map(|(rev, _)| rev))
+}
+
+pub(super) fn check_unlink(tx: &Connection, id: Uuid) -> Result<()> {
+    if linked_revision(tx, id)? == Some(i64::MAX) {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+pub(super) fn delete(tx: &Connection, id: Uuid, rev: i64) -> Result<Response> {
+    let linked = linked_revision(tx, id)?;
+    changed(tx.execute(
+        "DELETE FROM profiles WHERE id=?1 AND revision=?2",
+        params![id.as_bytes(), rev],
+    )?)?;
+    if let Some(revision) = linked {
+        let next = revision.checked_add(1).ok_or(Error::Limit)?;
+        changed(tx.execute("UPDATE preferences SET revision=?1 WHERE id=1", [next])?)?;
+    }
+    Ok(Response::Deleted)
+}
+
 pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Response> {
+    if let Request::Credential(record, action) = request {
+        return protocol::execute(conn, record, action, &super::vault::WindowsVault);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Hold the reservation from validation through commit, including after another process writes.
     db::verify(&tx)?;
     let answer = match request {
+        Request::Credential(..) => unreachable!(),
         Request::List => Response::Profiles(
             profiles(&tx)?
                 .into_iter()
@@ -185,6 +228,12 @@ pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Respons
             })
         }
         Request::Update(mut r) => {
+            if tx
+                .prepare("SELECT 1 FROM credentials WHERE profile=?1")?
+                .exists([r.id.as_bytes()])?
+            {
+                return Err(Error::Conflict);
+            }
             let p = &r.profile;
             let next = r.revision.checked_add(1).ok_or(Error::Limit)?;
             changed(tx.execute("UPDATE profiles SET label=?1,host=?2,port=?3,database_name=?4,username=?5,read_only=?6,production=?7,ca_sha256=?8,revision=?9 WHERE id=?10 AND revision=?11",
@@ -192,20 +241,7 @@ pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Respons
             r.revision = next;
             Response::Profile(r)
         }
-        Request::Delete(id, rev) => {
-            let linked = preferences(&tx)?;
-            changed(tx.execute(
-                "DELETE FROM profiles WHERE id=?1 AND revision=?2",
-                params![id.as_bytes(), rev],
-            )?)?;
-            if let Some((revision, prefs)) = linked
-                && prefs.last_profile == Some(id)
-            {
-                let next = revision.checked_add(1).ok_or(Error::Limit)?;
-                changed(tx.execute("UPDATE preferences SET revision=?1 WHERE id=1", [next])?)?;
-            }
-            Response::Deleted
-        }
+        Request::Delete(id, rev) => delete(&tx, id, rev)?,
         Request::Preferences => Response::Preferences(preferences(&tx)?),
         Request::SavePreferences(previous, p) => {
             let last = p.last_profile.map(|id| *id.as_bytes());

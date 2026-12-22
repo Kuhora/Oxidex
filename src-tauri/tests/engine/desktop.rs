@@ -29,6 +29,10 @@ enum Exit {
     Dialog(bool),
     #[cfg(feature = "profile-review")]
     DialogCodec(bool),
+    #[cfg(feature = "profile-review")]
+    Saved,
+    #[cfg(feature = "profile-review")]
+    StopBeforeController,
     Load,
 }
 
@@ -65,6 +69,20 @@ fn postgres_17_native_dialog_codec_tls() {
 #[ignore = "disposable TLS fixture; verifies the fixture CA is required"]
 fn postgres_17_native_dialog_codec_without_ca() {
     run(Exit::DialogCodec(false), 23);
+}
+
+#[cfg(feature = "profile-review")]
+#[test]
+#[ignore = "isolated native saved profile, disposable Windows credential and PostgreSQL TLS"]
+fn postgres_17_native_saved_profile_tls() {
+    run(Exit::Saved, 23);
+}
+
+#[cfg(feature = "profile-review")]
+#[test]
+#[ignore = "requires the production WebView2 event loop"]
+fn native_shutdown_before_controller() {
+    run(Exit::StopBeforeController, 1);
 }
 
 #[test]
@@ -232,6 +250,11 @@ fn run(exit: Exit, expected: i32) {
     let engine = Engine::launch(Path::new(EXE)).unwrap();
     let engine_process = watch(engine.id(), PROCESS_TERMINATE);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    #[cfg(feature = "profile-review")]
+    let probe = matches!(exit, Exit::Saved)
+        .then(|| desktop::SavedProbe::isolated(fixture.password.clone()));
+    #[cfg(feature = "profile-review")]
+    let saved = probe.clone();
     let app = desktop::builder(engine)
         .any_thread()
         .setup(move |app| {
@@ -286,7 +309,15 @@ fn run(exit: Exit, expected: i32) {
                 );
             }
             #[cfg(feature = "profile-review")]
-            let test_dialog = if let Exit::Dialog(_) = exit {
+            if matches!(exit, Exit::StopBeforeController) {
+                app.manage(desktop::StopBeforeController);
+            }
+            #[cfg(feature = "profile-review")]
+            if let Some(probe) = saved {
+                app.manage(probe);
+            }
+            #[cfg(feature = "profile-review")]
+            let test_dialog = if matches!(exit, Exit::Dialog(_) | Exit::Saved) {
                 desktop::setup_interactive_fixture(app, credentials(true))?;
                 true
             } else {
@@ -313,12 +344,15 @@ fn run(exit: Exit, expected: i32) {
         .build(tauri::generate_context!())
         .unwrap();
     let code = app.run_return(desktop::run_event);
-    receiver
+    let result = receiver
         .recv_timeout(Duration::from_secs(1))
         .unwrap()
-        .join()
-        .unwrap()
-        .unwrap();
+        .join();
+    #[cfg(feature = "profile-review")]
+    if let Some(probe) = probe {
+        probe.finish();
+    }
+    result.unwrap().unwrap();
     assert_eq!(code, expected);
     assert_eq!(
         unsafe { WaitForSingleObject(engine_process.as_raw_handle(), 0) },
@@ -335,6 +369,10 @@ fn run(exit: Exit, expected: i32) {
 }
 
 fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
+    #[cfg(feature = "profile-review")]
+    if matches!(exit, Exit::StopBeforeController) {
+        return;
+    }
     let engine = app.state::<Engine>();
     wait_for_document(&engine, 1);
     let view = app.get_webview_window("main").unwrap();
@@ -362,6 +400,12 @@ fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
     }
     if matches!(exit, Exit::ReadOnly) {
         check_read_only(&view, &engine, fixture);
+        app.exit(23);
+        return;
+    }
+    #[cfg(feature = "profile-review")]
+    if matches!(exit, Exit::Saved) {
+        check_dialog_tls(&view, true);
         app.exit(23);
         return;
     }
@@ -526,7 +570,9 @@ fn check_dialog_tls(view: &WebviewWindow, with_ca: bool) {
           throw new Error('timeout');
         };
         try {
-          (await wait(() => button('Open session'))).click();
+          const open = await wait(() => button('Open session'));
+          if (text('db-state') !== 'Disconnected') throw new Error('unexpected automatic open');
+          open.click();
           const state = await wait(() => {
             const status = text('db-state');
             return status !== 'Connecting' && status !== 'Disconnected' && status;

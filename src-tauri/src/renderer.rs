@@ -401,6 +401,12 @@ fn serve(window: &WebviewWindow) -> Result<()> {
                 _ => return Err(Error::empty()),
             }
         };
+        #[cfg(feature = "profile-review")]
+        if let Some(probe) = app.try_state::<super::SavedProbe>()
+            && let Ok(bytes) = &request
+        {
+            probe.check_bytes(bytes);
+        }
         let response = match request {
             Err(error) => SessionReply::Error(error).encode(sequence.into()),
             Ok(_) if super::is_shutting_down(app) => {
@@ -413,6 +419,10 @@ fn serve(window: &WebviewWindow) -> Result<()> {
             }
             Ok(data) => dispatch(app, &mut sessions, &mut catalog, &data).encode(sequence.into()),
         };
+        #[cfg(feature = "profile-review")]
+        if let Some(probe) = app.try_state::<super::SavedProbe>() {
+            probe.check_bytes(&response);
+        }
         let (send, wait) = mpsc::sync_channel(1);
         let handle = app.clone();
         if window

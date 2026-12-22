@@ -1,9 +1,14 @@
-//! Native host only. No SQL, paths or authorization material in the request API.
+//! Native host only. No renderer commands or caller-selected SQL, targets or paths.
 mod db;
 mod path;
+mod protocol;
 mod records;
+#[cfg(feature = "profile-review")]
+pub(crate) mod review;
+mod vault;
+pub use protocol::{Action, Status};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use records::validate_rows;
 pub use records::{Preferences, Profile, Record, Request, Response};
@@ -28,6 +33,8 @@ pub enum Error {
     Incompatible,
     Corrupt,
     Unconfirmed,
+    Vault,
+    Mismatch,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -147,10 +154,16 @@ impl Storage {
         request.validate()?;
         let running = self.sender.lock().map_err(|_| Error::Closed)?;
         let running = running.as_ref().ok_or(Error::Closed)?;
+        // Never queue a password behind another request.
+        let permits = if matches!(&request, Request::Credential(_, Action::Save(_))) {
+            CAPACITY as u32
+        } else {
+            1
+        };
         let slot = self
             .slots
             .clone()
-            .try_acquire_owned()
+            .try_acquire_many_owned(permits)
             .map_err(|_| Error::Busy)?;
         let (reply, receiver) = oneshot::channel();
         running
@@ -164,6 +177,14 @@ impl Storage {
                 mpsc::TrySendError::Disconnected(_) => Error::Closed,
             })?;
         Ok(receiver)
+    }
+
+    // Only the native prompt coordinator may wait here, between modal dialogs.
+    pub(super) fn native(&self, request: Request) -> Result<Response> {
+        self.submit(request)?
+            .blocking_recv()
+            .map_err(|_| Error::Unconfirmed)?
+            .0
     }
 
     /// Dropping the future after admission does not cancel a write. Never replay it.

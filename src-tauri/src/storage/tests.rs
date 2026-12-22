@@ -1,15 +1,16 @@
 use super::*;
 use std::{fs, process::Command, sync::Barrier};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-struct Fixture(PathBuf);
+pub(crate) struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("ox52-{}", Uuid::new_v4()));
         path::private_dir(&dir).unwrap();
         Self(dir.join("state.sqlite3"))
     }
-    fn start(&self) -> Storage {
+    pub(crate) fn start(&self) -> Storage {
         let file = self.0.clone();
         Storage::spawn(move |_| Ok(file)).unwrap()
     }
@@ -41,13 +42,148 @@ fn profile() -> Profile {
         ca_sha256: Some([7; 32]),
     }
 }
+
+#[test]
+fn password_save_requires_an_idle_worker() {
+    let f = Fixture::new();
+    let store = f.start();
+    let r = create(&store);
+    let pending = store.submit(Request::List).unwrap();
+    let save = Request::Credential(r, Action::Save(Zeroizing::new("synthetic".into())));
+    assert!(matches!(store.submit(save), Err(Error::Busy)));
+    drop(pending);
+    close(&store);
+}
+
+#[test]
+#[ignore = "writes only new random Local fixture generations in Windows Credential Manager"]
+fn disposable_windows_vault_crash_rotation_and_forget() {
+    use protocol::Vault;
+    use vault::WindowsVault;
+
+    const CHILD: &str = "OXIDEX_53_PENDING_FIXTURE";
+    struct Interrupt;
+    impl Vault for Interrupt {
+        fn read(&self, r: &Record, id: Uuid) -> Result<Option<Zeroizing<String>>> {
+            WindowsVault.read(r, id)
+        }
+        fn write(&self, r: &Record, id: Uuid, s: &str) -> Result<()> {
+            WindowsVault.write(r, id, s)?;
+            std::process::exit(73)
+        }
+        fn remove(&self, _: &Record, _: Uuid) -> Result<()> {
+            unreachable!()
+        }
+    }
+    let save = |s: &str| Action::Save(Zeroizing::new(s.to_owned()));
+    if let Ok(nonce) = std::env::var(CHILD) {
+        let id = Uuid::parse_str(&nonce).unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("ox52-{id}"))
+            .join("state.sqlite3");
+        let _lease = path::lease(&path).unwrap();
+        let mut db = db::open(&path).unwrap();
+        let r = records::profiles(&db).unwrap().pop().unwrap();
+        assert!(r.profile == profile() && r.revision == 1);
+        let marker = Zeroizing::new(Uuid::new_v4().to_string());
+        protocol::execute(&mut db, r, Action::Save(marker), &Interrupt).unwrap();
+        unreachable!()
+    }
+    let f = Fixture::new();
+    let s = f.start();
+    let initial = create(&s);
+    close(&s);
+    let nonce = f.0.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "desktop::storage::tests::disposable_windows_vault_crash_rotation_and_forget",
+        ])
+        .env(CHILD, &nonce[5..])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let generation = || {
+        let reader =
+            rusqlite::Connection::open_with_flags(&f.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        Uuid::from_bytes(
+            reader
+                .query_row(
+                    "SELECT coalesce(cleanup,active) FROM credentials",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+        )
+    };
+    let abandoned = generation();
+    let s = f.start();
+    let get = || {
+        let Response::Profile(r) = call(&s, Request::Get(initial.id)).unwrap() else {
+            panic!()
+        };
+        r
+    };
+    let act = |a| call(&s, Request::Credential(get(), a));
+    assert!(matches!(act(Action::Use), Err(Error::Conflict)));
+    assert!(matches!(
+        act(Action::Status),
+        Ok(Response::Status(Status::Pending))
+    ));
+    let marker = WindowsVault.read(&initial, abandoned).unwrap().unwrap();
+    act(Action::Retry).unwrap();
+    assert!(WindowsVault.read(&initial, abandoned).unwrap().is_none());
+    act(save(&marker)).unwrap();
+    let first = generation();
+    let mut changed = initial.clone();
+    changed.profile.port += 1;
+    assert_eq!(WindowsVault.remove(&changed, first), Err(Error::Mismatch));
+    assert_eq!(
+        WindowsVault.write(&initial, first, &marker),
+        Err(Error::Conflict)
+    );
+    let replacement = Zeroizing::new(Uuid::new_v4().to_string());
+    act(save(&replacement)).unwrap();
+    let second = generation();
+    assert_ne!(first, second);
+    assert!(WindowsVault.read(&initial, first).unwrap().is_none());
+    assert!(matches!(act(Action::Use), Ok(Response::Secret(s)) if s == replacement));
+    act(Action::Forget).unwrap();
+    assert!(WindowsVault.read(&initial, second).unwrap().is_none());
+    assert!(matches!(act(Action::Use), Err(Error::Conflict)));
+    close(&s);
+    let _lease = path::lease(&f.0).unwrap();
+    let db = db::open(&f.0).unwrap();
+    db.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE profiles SET label='scan'")
+        .unwrap();
+    db.cache_flush().unwrap();
+    assert!(
+        fs::metadata(f.0.with_file_name("state.sqlite3-journal"))
+            .unwrap()
+            .len()
+            > 512
+    );
+    for file in [&f.0, &f.0.with_file_name("state.sqlite3-journal")] {
+        let bytes = fs::read(file).unwrap();
+        for secret in [&marker, &replacement] {
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|chunk| chunk == secret.as_bytes())
+            );
+        }
+    }
+    db.execute_batch("ROLLBACK").unwrap();
+}
 fn call(s: &Storage, r: Request) -> Result<Response> {
     s.submit(r)?
         .blocking_recv()
         .map_err(|_| Error::Unconfirmed)?
         .0
 }
-fn close(s: &Storage) {
+pub(crate) fn close(s: &Storage) {
     let end = Instant::now() + super::super::mapped_assets::EXIT_BUDGET;
     assert!(confirm(s.stop(end).unwrap(), end));
     assert!(matches!(s.submit(Request::List), Err(Error::Closed)));

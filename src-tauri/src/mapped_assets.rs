@@ -53,6 +53,7 @@ impl Drop for Apartment {
 }
 
 thread_local! {
+    static PENDING: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
     static APARTMENT: RefCell<Option<Apartment>> = const { RefCell::new(None) };
     static EXIT_SUBSCRIPTION: RefCell<Option<(ICoreWebView2Environment5, i64)>> = const { RefCell::new(None) };
 }
@@ -60,7 +61,14 @@ thread_local! {
 #[derive(Default)]
 pub(super) struct BrowserLifetime(Mutex<Option<Browser>>);
 
-struct ProfileLease(Mutex<fs::File>);
+struct ProfileLease(Mutex<Option<fs::File>>);
+
+#[cfg(feature = "profile-review")]
+pub(super) fn release_probe_lease(app: &AppHandle) {
+    if app.try_state::<super::SavedProbe>().is_some() {
+        app.state::<ProfileLease>().0.lock().unwrap().take();
+    }
+}
 
 fn open_browser_process(pid: u32) -> io::Result<OwnedHandle> {
     let raw = unsafe {
@@ -129,7 +137,10 @@ impl ProfileLease {
         let mut record = [0; 12];
         record[..4].copy_from_slice(&pid.to_le_bytes());
         record[4..].copy_from_slice(&creation_time(process)?.to_le_bytes());
-        let mut file = self.0.lock().unwrap();
+        let mut lease = self.0.lock().unwrap();
+        let file = lease
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Profile lease closed"))?;
         file.rewind()?;
         file.write_all(&record)?;
         file.sync_data()
@@ -195,6 +206,7 @@ pub(super) fn close(app: &AppHandle, start: Instant) {
 }
 
 pub(super) fn release_exit_subscription() {
+    PENDING.with(|pending| pending.take());
     EXIT_SUBSCRIPTION.with(|slot| {
         if let Some((environment, token)) = slot.take() {
             let _ = unsafe { environment.remove_BrowserProcessExited(token) };
@@ -208,7 +220,7 @@ struct Assets {
 }
 
 impl Assets {
-    fn extract(app: &App) -> Result<Self, Box<dyn std::error::Error>> {
+    fn extract(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
         use ring::rand::SecureRandom;
         let mut nonce = [0u8; 16];
         ring::rand::SystemRandom::new()
@@ -283,6 +295,10 @@ pub(super) fn open(
     documents: watch::Sender<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let profile = app.path().app_local_data_dir()?.join("exclusive-webview2");
+    #[cfg(feature = "profile-review")]
+    let profile = app
+        .try_state::<super::SavedProbe>()
+        .map_or(profile, |probe| probe.browser());
     fs::create_dir_all(&profile)?;
     let mut file = match fs::OpenOptions::new()
         .read(true)
@@ -307,13 +323,46 @@ pub(super) fn open(
         app.handle().exit(1);
         return Ok(());
     }
-    app.manage(ProfileLease(Mutex::new(file)));
+    app.manage(ProfileLease(Mutex::new(Some(file))));
     if let Some(prompt) = app.try_state::<super::InteractiveProfile>() {
         let fixture = prompt.0.lock().unwrap().take();
-        if let Some(grant) = super::profile_prompt::prompt(fixture.as_ref()) {
-            app.manage(grant);
-        }
+        let handle = app.handle().clone();
+        std::thread::Builder::new()
+            .name("oxidex-profile".into())
+            .spawn(move || {
+                let grant = super::profile_prompt::authorize_run(&handle, fixture.as_ref());
+                let main = handle.clone();
+                if handle
+                    .run_on_main_thread(move || {
+                        if super::is_shutting_down(&main) {
+                            return;
+                        }
+                        if let Some(grant) = grant {
+                            main.manage(grant);
+                            if super::is_shutting_down(&main) {
+                                main.state::<super::RendererGrant>().revoke();
+                                return;
+                            }
+                        }
+                        if launch(&main, documents, profile).is_err() {
+                            main.exit(1);
+                        }
+                    })
+                    .is_err()
+                {
+                    handle.exit(1);
+                }
+            })?;
+        return Ok(());
     }
+    launch(app.handle(), documents, profile)
+}
+
+fn launch(
+    app: &AppHandle,
+    documents: watch::Sender<u64>,
+    profile: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
     let assets = Assets::extract(app)?;
     let root = assets.root.clone();
     app.manage(assets);
@@ -321,10 +370,7 @@ pub(super) fn open(
     let folder: Vec<u16> = profile.as_os_str().encode_wide().chain([0]).collect();
     let profile = profile.canonicalize()?;
     let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
-    let handle = app.handle().clone();
-    thread_local! {
-        static PENDING: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
-    }
+    let handle = app.clone();
     APARTMENT.with(|slot| -> windows::core::Result<()> {
         if slot.borrow().is_none() {
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
@@ -342,6 +388,9 @@ pub(super) fn open(
             &options,
             &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                 move |status, environment| {
+                    if super::is_shutting_down(&handle) {
+                        return Ok(());
+                    }
                     if status.is_err() || environment.is_none() {
                         eprintln!(
                             "Could not create the exclusive WebView2 environment: {:?}.",
@@ -351,6 +400,10 @@ pub(super) fn open(
                         return Ok(());
                     }
                     PENDING.with(|pending| pending.replace(environment));
+                    #[cfg(feature = "profile-review")]
+                    if handle.try_state::<super::StopBeforeController>().is_some() {
+                        handle.exit(1);
+                    }
                     // Let the COM completion callback return before Wry creates the controller.
                     std::thread::spawn(move || {
                         let app = handle.clone();
@@ -376,7 +429,7 @@ pub(super) fn open(
             )),
         )?;
     }
-    let handle = app.handle().clone();
+    let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         if handle
@@ -399,6 +452,11 @@ fn open_controller(
     profile: &Path,
     environment: ICoreWebView2Environment,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "profile-review")]
+    assert!(
+        app.try_state::<super::StopBeforeController>().is_none(),
+        "stale startup created a controller"
+    );
     let mut actual = PWSTR::null();
     unsafe {
         environment
@@ -413,9 +471,13 @@ fn open_controller(
     config.incognito = true;
     let ready = Arc::new(AtomicBool::new(false));
     let allow = ready.clone();
+    let owner = app.clone();
     let window = WebviewWindowBuilder::from_config(app, &config)?
         .with_environment(environment)
         .on_navigation(move |url| {
+            if super::is_shutting_down(&owner) {
+                return false;
+            }
             if url.as_str() == "about:blank" {
                 return !allow.load(Ordering::Acquire);
             }

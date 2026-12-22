@@ -36,6 +36,15 @@ const PREFERENCES: &str = "CREATE TABLE preferences(
     last_profile BLOB REFERENCES profiles(id) ON DELETE SET NULL
 ) STRICT";
 
+const CREDENTIALS: &str = "CREATE TABLE credentials(
+    profile BLOB PRIMARY KEY REFERENCES profiles(id),
+    active BLOB CHECK(length(active)=16),
+    cleanup BLOB CHECK(length(cleanup)=16),
+    deleting INTEGER NOT NULL CHECK(deleting IN (0,1)),
+    CHECK(active IS NOT cleanup),
+    CHECK(deleting=0 OR active IS NULL)
+) STRICT, WITHOUT ROWID";
+
 // The participant lease is held across marker creation, publication and cleanup.
 fn begin_bootstrap(path: &Path) -> Result<std::path::PathBuf> {
     let id = Uuid::new_v4();
@@ -253,7 +262,7 @@ fn connect(path: &Path, fresh: bool) -> Result<Connection> {
     Ok(db)
 }
 
-fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
+pub(super) fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if fresh {
         tx.pragma_update(None, "application_id", APPLICATION)?;
@@ -272,13 +281,18 @@ fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
         tx.execute_batch(PREFERENCES)?;
         tx.pragma_update(None, "user_version", 2)?;
     }
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 2 {
+        check_schema(&tx, 2)?;
+        tx.execute_batch(CREDENTIALS)?;
+        tx.pragma_update(None, "user_version", 3)?;
+    }
     verify(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
 pub(super) fn verify(db: &Connection) -> Result<()> {
-    check_schema(db, 2)?;
+    check_schema(db, 3)?;
     validate_rows(db)
 }
 
@@ -304,7 +318,8 @@ fn check_schema(db: &Connection, version: i32) -> Result<()> {
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1 AND tbl_name=?1 AND sql=?2",
     )?;
     if !table.exists(["profiles", PROFILES])?
-        || (version == 2 && !table.exists(["preferences", PREFERENCES])?)
+        || (version >= 2 && !table.exists(["preferences", PREFERENCES])?)
+        || (version >= 3 && !table.exists(["credentials", CREDENTIALS])?)
     {
         return Err(Error::Incompatible);
     }
@@ -418,6 +433,42 @@ mod tests {
     }
 
     #[test]
+    fn version_two_upgrade_preserves_profile_and_preferences_without_consent() {
+        let mut db = version_one();
+        db.execute_batch(PREFERENCES).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        let id = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO profiles VALUES(?1,4,'test','localhost',5432,'db','user',0,0,NULL)",
+            [id.as_bytes()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO preferences VALUES(1,7,240,180,?1)",
+            [id.as_bytes()],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA max_page_count=3").unwrap();
+        assert!(migrate(&mut db, false).is_err());
+        check_schema(&db, 2).unwrap();
+        db.execute_batch("PRAGMA max_page_count=8192").unwrap();
+        migrate(&mut db, false).unwrap();
+        assert!(db.prepare("SELECT 1 FROM preferences p JOIN profiles r ON p.last_profile=r.id WHERE r.id=?1 AND r.revision=4 AND p.revision=7").unwrap().exists([id.as_bytes()]).unwrap());
+        assert!(
+            !db.prepare("SELECT 1 FROM credentials")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        db.execute(
+            "INSERT INTO credentials VALUES(?1,zeroblob(16),NULL,0)",
+            [id.as_bytes()],
+        )
+        .unwrap();
+        assert!(matches!(verify(&db), Err(Error::Corrupt)));
+    }
+
+    #[test]
     fn invalid_legacy_uuid_rolls_back_ddl_and_version() {
         let mut db = version_one();
         // Structurally valid SQLite row, but a nil UUID is never an Oxidex profile.
@@ -438,7 +489,7 @@ mod tests {
     fn rejects_foreign_future_and_modified_schemas_without_migration() {
         for sql in [
             "PRAGMA application_id=0",
-            "PRAGMA user_version=3",
+            "PRAGMA user_version=4",
             "CREATE TRIGGER extra BEFORE DELETE ON profiles BEGIN SELECT 1; END",
             "ALTER TABLE profiles ADD COLUMN extra TEXT",
         ] {

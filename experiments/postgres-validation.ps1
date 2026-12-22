@@ -145,7 +145,9 @@ if ($nativeFixture) {
         }
     } elseif ($DialogProbe) {
         @('desktop::postgres_17_native_dialog_codec_tls',
-          'desktop::postgres_17_native_dialog_codec_without_ca')
+          'desktop::postgres_17_native_dialog_codec_without_ca',
+          'desktop::postgres_17_native_saved_profile_tls',
+          'desktop::native_shutdown_before_controller')
     } elseif ($Engine) { @('postgres_17_engine_sessions') } elseif ($Reopen) {
         @('desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_window_close') * 5
     } elseif ($ParentLoss) {

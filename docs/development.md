@@ -14,6 +14,34 @@ For desktop lifetime changes, use `experiments/postgres-validation.ps1 -Desktop`
 
 Run `cargo audit` on the workspace lockfile and inspect `cargo tree --locked -p oxidex-desktop -i libsqlite3-sys`. The RustSec scan alone does not audit bundled C. Compare the tested SQLite runtime version with its [release record](https://sqlite.org/changes.html) and [upstream CVE table](https://sqlite.org/cves.html) when updating the bundle.
 
+## Native profiles and credential checks
+
+In the production desktop choose Temporary connection to skip storage, or Saved connections to create or manage a profile. Verify the snapshot, select the matching private DER file when required and authorize the run. Saving is opt-in. To replace a password, decline reuse, enter a new password and check the save option. Restart to forget a password or remove a profile. Pending cleanup requires explicit confirmation.
+
+Run in the interactive Windows user context with synthetic credentials only.
+
+~~~powershell
+cargo test --workspace --locked
+cargo test --locked -p oxidex-desktop --lib desktop::storage::tests::disposable_windows_vault_crash_rotation_and_forget -- --ignored --exact --nocapture
+npm.cmd run build
+.\experiments\postgres-validation.ps1 -Desktop -DialogProbe
+.\experiments\postgres-validation.ps1 -Desktop -Workspace
+~~~
+
+The ignored vault test exits a child after a synthetic Local write and before SQLite activation. It reopens the fixture, verifies pending use is denied, retries cleanup, rotates, forgets, confirms absence and scans database and journal bytes. The desktop probe uses PostgreSQL 17 TLS. Its saved-profile case uses private SQLite and WebView2 directories. It checks stale revision and wrong CA rejection, scans the database and renderer frames for the fixture marker, requires a disconnected UI before explicit open and verifies TLS with pg_stat_ssl. Reopening after shutdown verifies credential cleanup. The profile-review feature is for test binaries only. The older dialog codec tests remain v0.1.0 regression checks.
+
+## Native connection dialog manual checkpoint
+
+Use a disposable PostgreSQL 17 TLS fixture, a private test Windows profile and the production-mode build. Use synthetic credentials. Record the Windows version, display scale and Narrator result.
+
+1. In the startup dialog, use Tab, Shift+Tab and the keyboard accelerators. Confirm visible focus, correct action names and a working Escape key. Cancel and verify that no PostgreSQL session can open.
+2. Create one saved profile. With Narrator running, verify the field labels and read the full confirmation including endpoint, database, username, read-only, production and TLS trust. Repeat at 150% display scaling and confirm the snapshot scrolls without hiding the buttons.
+3. Enter a wrong private CA, then the correct fixture DER. Confirm mask behavior, that saving starts unchecked and that opening a session requires a separate action. Save explicitly, restart, consent to reuse and open a TLS session.
+4. Restart, forget the password, and select the same profile again. Verify that temporary password entry is required. Delete the disposable profile. Start in Temporary connection and verify the profile list still has no fixture entry.
+5. Repeat Escape in the password dialog and final confirmation. Confirm the renderer opens without a grant and that no fixture session or credential remains.
+
+Preserve the recorded renderer retention failure from the first 5.3 integration run and its passing isolated rerun. The targeted dialog checks do not replace that evidence.
+
 ## Rust and the Windows toolchain
 
 1. Install **Build Tools for Visual Studio**. In Visual Studio Installer, select **Desktop development with C++**, the x64/x86 MSVC build tools, and a Windows SDK supported by that installer.
