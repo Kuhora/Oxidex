@@ -665,7 +665,7 @@ References: [React state](https://react.dev/learn/managing-state), [TypeScript s
 
 ### Visual table creation
 
-The Explorer offers Create table on an expanded schema. The initial designer accepts 1–64 columns of integer, bigint, text or boolean, optional NOT NULL and one optional primary key in column order. Identifiers are case-sensitive, quoted and limited to 63 UTF-8 bytes. Empty, whitespace-only and control-containing names are rejected. The target is the qualified schema name at execution time.
+The Explorer offers Create table on an expanded schema. The initial designer accepts 1–64 columns of integer, bigint, text or boolean, optional NOT NULL and one optional primary key of up to 32 columns in column order. Identifiers are case-sensitive, quoted and limited to 63 UTF-8 bytes. Empty, whitespace-only and control-containing names are rejected. The target is the qualified schema name at execution time.
 
 Mailbox operation 18 carries a structured definition and a preview/apply flag. The host confines it to the owned catalog session. The engine checks the active document, writable profile, readiness and idle transaction state for both phases. It renders the SQL, stores one preview per session and consumes it on the next execution request. Apply regenerates the SQL and requires an exact match. The renderer discards the confirmation on edits and shows the production marker when applicable. Confirmation is an operator interaction. PostgreSQL enforces CREATE privileges.
 

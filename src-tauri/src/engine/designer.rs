@@ -51,16 +51,23 @@ pub(super) fn ddl(request: &[u8]) -> Result<String, PublicError> {
             keys.push(name);
         }
     }
+    if keys.len() > 32 {
+        return Err(InvalidInput);
+    }
     if !keys.is_empty() {
         definitions.push(format!("PRIMARY KEY ({})", keys.join(", ")));
     }
     // One simple-query message gives both statements a single implicit transaction.
-    Ok(format!(
+    let sql = format!(
         "SET TRANSACTION READ WRITE;\nCREATE TABLE {}.{} (\n  {}\n);",
         identifier(&table.schema)?,
         identifier(&table.name)?,
         definitions.join(",\n  ")
-    ))
+    );
+    if sql.len() > oxidex_desktop::protocol::MAX_PREVIEW {
+        return Err(PublicError::LimitExceeded);
+    }
+    Ok(sql)
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ pub const RESPONSE: u8 = 10;
 pub const DATABASE: u8 = 11;
 pub const DATABASE_REPLY: u8 = 12;
 pub const VERSION: u8 = 6;
+pub const MAX_PREVIEW: usize = 16 * 1024;
 pub const MAX_EVENT: usize = MAX_REQUEST - 9;
 pub const MAX_ENCODED_EVENT: usize = 16 * 1024 * 1024;
 pub const MAX_FRAGMENT: usize = MAX_EVENT - 16;
@@ -545,7 +546,7 @@ pub fn session_response(
             _ => return Err(INVALID.into()),
         }),
         (5, [], 7) => SessionReply::Closing,
-        (15, data, 18) if (1..=16384).contains(&data.len()) => SessionReply::Preview(body),
+        (15, data, 18) if (1..=MAX_PREVIEW).contains(&data.len()) => SessionReply::Preview(body),
         (3, bytes, 3 | 15..=18) if bytes.len() == 8 && word(bytes) != 0 => {
             SessionReply::Started(word(bytes))
         }

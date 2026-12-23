@@ -770,6 +770,18 @@ fn check_design_policy(engine: &Engine, fixture: &PostgresFixture, read_only: bo
     } else {
         let invalid = SessionReply::Error(PublicError::InvalidInput);
         assert_eq!(design(true, plan), invalid);
+        let columns: Vec<_> = (0..64).map(|i| serde_json::json!({
+            "name": format!("{}{i:02}", "\"".repeat(61)), "kind":"text", "nullable":false, "primary":true
+        })).collect();
+        let mut wide = serde_json::json!({"schema":"public","name":"t","columns":columns});
+        assert_eq!(design(false, wide.to_string().as_bytes()), invalid);
+        for i in 32..64 {
+            wide["columns"][i]["primary"] = false.into();
+        }
+        assert!(matches!(
+            design(false, wide.to_string().as_bytes()),
+            SessionReply::Preview(_)
+        ));
         assert!(matches!(design(false, plan), SessionReply::Preview(_)));
         let changed = std::str::from_utf8(plan).unwrap().replace("probe", "other");
         assert_eq!(design(true, changed.as_bytes()), invalid);

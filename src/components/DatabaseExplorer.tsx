@@ -175,6 +175,7 @@ function TableDesigner({ catalog, schema, close }: {
       [...value].some((char) => char.charCodeAt(0) < 32 || (char.charCodeAt(0) >= 127 && char.charCodeAt(0) <= 159)));
     if (invalid >= 0) return setError((invalid ? "Column " + invalid : "Table") + " needs a nonblank name of at most 63 UTF-8 bytes without control characters.");
     if (new Set(names.slice(1)).size !== columns.length) return setError("Choose a unique name for each column.");
+    if (columns.filter((column) => column.primary).length > 32) return setError("Select at most 32 primary key columns.");
     if (columns.some((column) => column.nullable && column.primary)) return setError("Clear Nullable for each primary key column.");
     changed();
     catalog.design(schema.key, { schema: schema.name, name, columns }, apply, setPreview, close);
