@@ -32,3 +32,12 @@ Review `git diff 1c38336..2afb6cc -- src src-tauri` for the native guard in `5d2
 Three native designer tests passed, including missing and case-mismatched confirmation, as did frontend type checking, lint, build, Rustfmt and workspace Clippy. Both WebView2 Explorer profiles passed on disposable PostgreSQL with TLS. Tests checked cancellation, a trailing space in confirmation, protected primary key, external foreign key, denied ownership, successful column and table removal, tree refresh and an independent catalog observation. Both profiles released all client backends.
 
 No live database was targeted. Standalone expression indexes, drop-specific transport loss and manual accessibility were not separately exercised. Independent review remains pending.
+
+## Review corrections for 7.2 and 7.3
+
+Review the combined diff with `git diff 5d6bcb0..7019daf`. The independent review of the earlier version requested corrections before accepting 7.3.
+
+- `5c08fa7` adds a postcondition for DROP TABLE. A disposable event trigger pauses at ddl_command_start on an advisory lock. The editor swaps two schema names and commits, releasing the lock. Before the fix the observer found the original relation and no replacement. With the fix OX002 rolls back the redirected drop and the observer verifies both tables by their distinct columns. The first test setup timed out because the fixture created tables in an uncommitted transaction. Setup now commits before synchronization.
+- `36a0cc5` protects extended statistics. `7019daf` places the regression before the successful column drop and restores focus to the visible Explorer toggle when the opener disappears or is disabled. The final fixture verifies the statistics entry survives, then removes the fixture statistics and drops the column. It checks visible focus after column rename, column removal and table removal.
+
+Frontend types, lint and build, workspace Clippy, Rustfmt, three focused designer tests and both disposable PostgreSQL TLS WebView2 Explorer profiles passed on the combined changes. Both profiles released all client backends. Manual accessibility, durable DDL acknowledgement loss, interruption during ALTER or DROP and independent re-review remain open.

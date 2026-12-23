@@ -681,7 +681,7 @@ The generated script runs a PL/pgSQL block inside the implicit read-write transa
 
 Drop table and Drop column reuse the locked identity checks, one-use preview and writable Explorer admission. Preview requires an empty confirmation. Apply requires the exact object name, including case and whitespace. The confirmation is never inserted into SQL. The name check protects against operator mistakes and does not authenticate the renderer.
 
-The generated statements always specify RESTRICT. An additional pg_depend check blocks column removal when local constraints, indexes or owned sequences depend directly on that column. Dropping the whole table removes its contents and attached objects. PostgreSQL enforces privileges and external dependencies. No undo, cascade option or automatic retry is provided.
+The generated statements always specify RESTRICT. An additional pg_depend check blocks column removal when local constraints, indexes, extended statistics or owned sequences depend directly on that column. A schema rename can redirect DROP TABLE after the precondition check. Before the implicit transaction commits, the engine-generated block checks that the original relation OID is gone and raises OX002 to roll back if it survives. Dropping the whole table removes its contents and attached objects. PostgreSQL enforces privileges and external dependencies. No undo, cascade option or automatic retry is provided.
 
 ## Local storage and delivery
 
