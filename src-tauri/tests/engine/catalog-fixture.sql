@@ -17,6 +17,7 @@ CREATE TABLE "Sales Ω"."Orders" (
     "cód Ref" numeric(20,4) DEFAULT 7.1250,
     destination bigint CONSTRAINT sales_fk REFERENCES warehouse."Orders" (id)
 );
+ALTER TABLE warehouse."Orders" ADD CONSTRAINT orders_cover UNIQUE (id) INCLUDE (private_note);
 CREATE VIEW "Sales Ω"."Monthly ∑" AS SELECT "Order ""ref", "cód Ref" FROM "Sales Ω"."Orders";
 CREATE TABLE "Sales Ω"."Records ""Ω" (
     group_id integer,

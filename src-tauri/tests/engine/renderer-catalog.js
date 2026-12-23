@@ -153,6 +153,15 @@ void (async () => {
     const sameName = await show("table", "Orders", warehouse);
     await wait(() => item("column", "id", sameName));
     await settled();
+    stage = "key-include-visibility";
+    const orderKeys = await show("keys", "Keys", sameName);
+    await wait(() => item("primary", "Orders_pkey", orderKeys) && !busy());
+    if (restricted) {
+      if (item("unique", "orders_cover", orderKeys) || orderKeys.textContent.includes("private_note")) throw new Error();
+    } else {
+      const covering = await show("unique", "orders_cover", orderKeys);
+      if (!covering.textContent.includes("INCLUDE (private_note)")) throw new Error();
+    }
     stage = "completion";
     const names = await suggestions("SELECT * FROM Ord");
     if (!names.includes('"Sales Ω"."Orders"') || !names.includes('"warehouse"."Orders"')) throw new Error("homonym resolution");

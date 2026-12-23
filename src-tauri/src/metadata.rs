@@ -50,6 +50,7 @@ SELECT k.oid::bigint, k.conname::text, k.contype::text,
        pg_catalog.length(pg_catalog.pg_get_constraintdef(k.oid)) > 512,
        ns.nspname::text, ref.relname::text
 FROM pg_catalog.pg_constraint AS k
+JOIN pg_catalog.pg_index AS idx ON idx.indexrelid = k.conindid
 JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_class AS ref ON ref.oid = k.confrelid
@@ -58,7 +59,8 @@ WHERE k.conrelid = $1::bigint::oid AND k.oid > $2::bigint::oid AND k.contype IN 
   AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(temp|toast)'
   AND c.relkind IN ('r', 'p', 'f') AND c.relpersistence <> 't'
   AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
-  AND NOT EXISTS (SELECT FROM pg_catalog.unnest(k.conkey) AS a(num)
+  AND NOT EXISTS (SELECT FROM pg_catalog.unnest(
+      CASE WHEN k.contype = 'f' THEN k.conkey ELSE idx.indkey::smallint[] END) AS a(num)
                   WHERE NOT pg_catalog.has_column_privilege(c.oid, a.num, 'SELECT'))
   AND (k.contype <> 'f' OR (
        pg_catalog.has_schema_privilege(ref.relnamespace, 'USAGE')
