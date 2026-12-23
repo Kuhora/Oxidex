@@ -63,6 +63,8 @@ const HISTORY: &str = "CREATE TABLE history(
     outcome INTEGER NOT NULL CHECK(outcome BETWEEN 0 AND 4)
 ) STRICT";
 
+const MYSQL_PROFILES: &str = "CREATE TABLE mysql_profiles(profile BLOB PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE) STRICT, WITHOUT ROWID";
+
 const TICKET: &str = "CREATE UNIQUE INDEX history_ticket ON history(ticket)";
 
 // The participant lease is held across marker creation, publication and cleanup.
@@ -313,6 +315,11 @@ pub(super) fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
         tx.execute_batch(TICKET)?;
         tx.pragma_update(None, "user_version", 4)?;
     }
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 4 {
+        check_schema(&tx, 4)?;
+        tx.execute_batch(MYSQL_PROFILES)?;
+        tx.pragma_update(None, "user_version", 5)?;
+    }
     verify(&tx)?;
     super::history::on_open(&tx)?;
     tx.commit()?;
@@ -320,7 +327,7 @@ pub(super) fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
 }
 
 pub(super) fn verify(db: &Connection) -> Result<()> {
-    check_schema(db, 4)?;
+    check_schema(db, 5)?;
     validate_rows(db)?;
     super::history::verify(db)
 }
@@ -339,7 +346,7 @@ fn check_schema(db: &Connection, version: i32) -> Result<()> {
     // Reject extra objects (even triggers, indexes and views) before reading user rows.
     if db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
         r.get::<_, i32>(0)
-    })? != if version == 4 { 7 } else { version }
+    })? != if version >= 4 { version + 3 } else { version }
     {
         return Err(Error::Incompatible);
     }
@@ -349,6 +356,7 @@ fn check_schema(db: &Connection, version: i32) -> Result<()> {
     if !table.exists(["profiles", PROFILES])?
         || (version >= 2 && !table.exists(["preferences", PREFERENCES])?)
         || (version >= 3 && !table.exists(["credentials", CREDENTIALS])?)
+        || (version >= 5 && !table.exists(["mysql_profiles", MYSQL_PROFILES])?)
         || (version >= 4 && (!table.exists(["history_policy", HISTORY_POLICY])?
             || !table.exists(["history", HISTORY])?
             || !table.exists(["sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)"])?
@@ -561,7 +569,7 @@ mod tests {
     fn rejects_foreign_future_and_modified_schemas_without_migration() {
         for sql in [
             "PRAGMA application_id=0",
-            "PRAGMA user_version=5",
+            "PRAGMA user_version=6",
             "CREATE TRIGGER extra BEFORE DELETE ON profiles BEGIN SELECT 1; END",
             "ALTER TABLE profiles ADD COLUMN extra TEXT",
         ] {

@@ -19,7 +19,14 @@ impl DriverLogFilter {
 }
 
 pub(super) fn allowed(target: &str) -> bool {
-    target != "tokio_postgres" && !target.starts_with("tokio_postgres::")
+    !["tokio_postgres", "mysql_async", "mysql_common"]
+        .iter()
+        .any(|driver| {
+            target == *driver
+                || target
+                    .strip_prefix(driver)
+                    .is_some_and(|part| part.starts_with("::"))
+        })
 }
 
 impl Log for DriverLogFilter {

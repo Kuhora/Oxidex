@@ -18,6 +18,7 @@ enum Exit {
     EngineLoss,
     BrowserLoss,
     Renderer,
+    Mysql,
     Catalog(bool),
     CatalogCycles,
     Narrator,
@@ -123,6 +124,13 @@ fn postgres_17_desktop_browser_loss() {
 fn postgres_17_desktop_renderer() {
     assert!(!tauri::is_dev());
     run(Exit::Renderer, 23);
+}
+
+#[test]
+#[ignore = "requires mapped WebView2 and the disposable MySQL 8.4 TLS fixture"]
+fn mysql_84_desktop() {
+    assert!(!tauri::is_dev());
+    run(Exit::Mysql, 23);
 }
 
 #[test]
@@ -272,6 +280,13 @@ fn run(exit: Exit, expected: i32) {
                         .expect("native grant issued"),
                 );
             }
+            if matches!(exit, Exit::Mysql) {
+                let config = zeroize::Zeroizing::new(format!(
+                    r#"{{"connect":{{"profileId":"1","config":{{"host":"127.0.0.1","port":{},"database":"probe","username":"probe","password":"{}","tls":"verifyFull","privateCaHex":"{}","timeoutMs":5000,"frameBytes":1048576,"mysql":true}}}}}}"#,
+                    fixture.port, *fixture.password, fixture.ca
+                ).into_bytes());
+                app.manage(desktop::RendererGrant::new(config).expect("valid native MySQL profile"));
+            }
             if !tauri::is_dev()
                 && matches!(
                     exit,
@@ -386,6 +401,26 @@ fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
         println!(
             "Narrator workspace ready. Listen to the mapped workspace and then close its window."
         );
+        return;
+    }
+    if matches!(exit, Exit::Mysql) {
+        view.eval(include_str!("renderer-mysql.js")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            let url = view.url().unwrap();
+            if let Some(marker) = url.fragment() {
+                assert!(!marker.starts_with("mysql-failed-"), "{marker}");
+                if marker == "mysql-passed" {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MySQL WebView2 fixture did not report"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        app.exit(23);
         return;
     }
     if matches!(exit, Exit::Renderer) {

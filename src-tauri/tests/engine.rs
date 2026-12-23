@@ -5,6 +5,8 @@
 mod csv;
 #[path = "engine/desktop.rs"]
 mod desktop;
+#[path = "engine/mysql.rs"]
+mod mysql;
 
 use oxidex_desktop::{
     ipc::{MAX_REQUEST, PublicError},

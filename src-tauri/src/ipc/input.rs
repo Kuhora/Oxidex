@@ -67,6 +67,8 @@ struct Config {
     frame_bytes: usize,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    mysql: bool,
 }
 
 #[derive(Deserialize)]
@@ -241,10 +243,28 @@ impl Config {
     }
 }
 
-pub(super) fn connect_config(bytes: &[u8], profile: u64) -> Result<PostgresConfig, PublicError> {
+pub(super) fn connect_config(
+    bytes: &[u8],
+    profile: u64,
+) -> Result<super::NativeConfig, PublicError> {
     match serde_json::from_slice(bytes).map_err(|_| InvalidInput)? {
         Request::Connect { profile_id, config } if profile_id.0.get() == profile => {
-            config.into_core()
+            if config.mysql {
+                let private_ca = config.private_ca_hex.as_deref().map(hex).transpose()?;
+                let endpoint = config.into_core()?;
+                if endpoint.tls_policy() != TlsPolicy::VerifyFull {
+                    return Err(InvalidInput);
+                }
+                Ok(super::NativeConfig::Mysql(
+                    oxidex_core::execution::MysqlConfig {
+                        endpoint,
+                        private_ca,
+                        catalog: false,
+                    },
+                ))
+            } else {
+                config.into_core().map(super::NativeConfig::Postgres)
+            }
         }
         _ => Err(Unauthorized),
     }

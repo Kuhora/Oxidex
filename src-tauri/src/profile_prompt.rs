@@ -341,8 +341,8 @@ pub(super) fn prompt(fixture: Option<&DialogFixture>) -> Option<RendererGrant> {
     let target: Vec<_> = TARGET.encode_utf16().chain([0]).collect();
     let info = CREDUI_INFOW {
         cbSize: size_of::<CREDUI_INFOW>() as u32,
-        pszCaptionText: w!("Oxidex — authorize PostgreSQL").as_ptr(),
-        pszMessageText: w!("Enter user@host[:port]/database and password. Optional prefixes: prod: production, ro: read-only, prod-ro: both. Put ca: first to choose a private DER CA instead of public roots. Verified TLS for this run only. Cancel opens without access.").as_ptr(),
+        pszCaptionText: w!("Oxidex — authorize database access").as_ptr(),
+        pszMessageText: w!("Enter user@host[:port]/database and password. Put mysql: before the user for MySQL. Optional policy prefixes before mysql: or user: prod:, ro:, prod-ro:. Put ca: first to choose a private DER CA instead of public roots. Verified TLS for this run only. Cancel opens without access.").as_ptr(),
         ..Default::default()
     };
     let result = unsafe {
@@ -364,9 +364,7 @@ pub(super) fn prompt(fixture: Option<&DialogFixture>) -> Option<RendererGrant> {
     match confirmed(result, &connection[..], &secret[..], fixture) {
         Ok(profile) => profile,
         Err(_) => {
-            eprintln!(
-                "A valid PostgreSQL profile was not authorized; database access is disabled."
-            );
+            eprintln!("Database access was not authorized.");
             None
         }
     }
@@ -534,6 +532,10 @@ fn parse(connection: &str) -> Result<Profile, PublicError> {
         } else {
             (connection, false, false)
         };
+    let (mysql, connection) = match connection.strip_prefix("mysql:") {
+        Some(endpoint) => (true, endpoint),
+        None => (false, connection),
+    };
     let (user, address) = connection
         .split_once('@')
         .ok_or(PublicError::InvalidInput)?;
@@ -550,8 +552,9 @@ fn parse(connection: &str) -> Result<Profile, PublicError> {
         .trim_matches(['[', ']']);
 
     let profile = Profile {
+        mysql,
         host: host.into(),
-        port: url.port().unwrap_or(5432),
+        port: url.port().unwrap_or(if mysql { 3306 } else { 5432 }),
         database: database.into(),
         username: user.into(),
         read_only,
@@ -581,6 +584,7 @@ fn build(
         timeout_ms: u32,
         frame_bytes: usize,
         read_only: bool,
+        mysql: bool,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -613,6 +617,7 @@ fn build(
                     timeout_ms: 10_000,
                     frame_bytes: 1048576,
                     read_only: p.read_only,
+                    mysql: p.mysql,
                 },
             },
         },

@@ -32,6 +32,7 @@ impl Drop for Fixture {
 
 fn profile() -> Profile {
     Profile {
+        mysql: false,
         label: "Teste 東京".into(),
         host: "localhost".into(),
         port: 5432,

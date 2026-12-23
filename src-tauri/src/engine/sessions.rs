@@ -3,8 +3,8 @@ use oxidex_core::{
     driver::SessionDriver,
     execution::{
         CsvData, CsvIssue, ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionOptions,
-        ExecutionOutcome, ExecutionReport, ExecutionRequest, ExecutionStream, RecordEdit,
-        RequestId, SessionDisposition, Sql, TextInterpretation, TransactionState,
+        ExecutionOutcome, ExecutionReport, ExecutionRequest, ExecutionStream, MysqlSessions,
+        RecordEdit, RequestId, SessionDisposition, Sql, TextInterpretation, TransactionState,
     },
 };
 use oxidex_desktop::{
@@ -60,6 +60,8 @@ mod tests {
             registry.sessions.insert(
                 7,
                 Session {
+                    mysql: false,
+                    mysql_read_only: false,
                     document: 1,
                     catalog: false,
                     preview: None,
@@ -126,6 +128,8 @@ mod tests {
         registry.sessions.insert(
             1,
             Session {
+                mysql: false,
+                mysql_read_only: false,
                 document: 1,
                 catalog: false,
                 preview: None,
@@ -167,6 +171,8 @@ mod tests {
             registry.sessions.insert(
                 serial,
                 Session {
+                    mysql: false,
+                    mysql_read_only: false,
                     document: if serial == 4 { 2 } else { 1 },
                     catalog: false,
                     preview: None,
@@ -185,6 +191,8 @@ mod tests {
         registry.sessions.insert(
             5,
             Session {
+                mysql: false,
+                mysql_read_only: false,
                 document: 2,
                 catalog: false,
                 preview: None,
@@ -227,6 +235,8 @@ mod tests {
         registry.sessions.insert(
             1,
             Session {
+                mysql: false,
+                mysql_read_only: false,
                 document: 1,
                 catalog: false,
                 preview: None,
@@ -257,6 +267,8 @@ mod tests {
 }
 
 struct Session {
+    mysql: bool,
+    mysql_read_only: bool,
     document: u64,
     catalog: bool,
     preview: Option<String>,
@@ -442,8 +454,72 @@ impl Query {
     }
 }
 
+fn driver_state(postgres: &SessionManager, mysql: &MysqlSessions, entry: &Session) -> SessionState {
+    if entry.mysql {
+        SessionDriver::state(mysql, entry.id)
+    } else {
+        SessionDriver::state(postgres, entry.id)
+    }
+}
+
+fn driver_transaction(
+    postgres: &SessionManager,
+    mysql: &MysqlSessions,
+    entry: &Session,
+) -> TransactionState {
+    if entry.mysql {
+        SessionDriver::transaction_state(mysql, entry.id)
+    } else {
+        SessionDriver::transaction_state(postgres, entry.id)
+    }
+}
+
+fn driver_execute(
+    postgres: &SessionManager,
+    mysql: &MysqlSessions,
+    entry: &Session,
+    request: ExecutionRequest,
+) -> Result<ExecutionStream, ExecutionError> {
+    if entry.mysql {
+        SessionDriver::execute(mysql, request)
+    } else {
+        SessionDriver::execute(postgres, request)
+    }
+}
+
+fn open<D: SessionDriver>(
+    driver: Arc<D>,
+    profile: ProfileId,
+    config: D::Config,
+    cleanup_failed: Arc<AtomicBool>,
+) -> Result<(SessionId, oneshot::Receiver<OpeningOutcome>), PublicError>
+where
+    D::Config: 'static,
+{
+    let id = driver.create_session(profile)?;
+    let (send, receive) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = match driver.connect(id, config).await {
+            Ok(()) => OpeningOutcome::Connected,
+            Err(error) => {
+                let cleanup_confirmed = driver.close(id).await.is_ok();
+                if !cleanup_confirmed {
+                    cleanup_failed.store(true, Ordering::Release);
+                }
+                OpeningOutcome::Rejected {
+                    error: error.into(),
+                    cleanup_confirmed,
+                }
+            }
+        };
+        let _ = send.send(result);
+    });
+    Ok((id, receive))
+}
+
 pub struct Registry {
     manager: Arc<SessionManager>,
+    mysql: Arc<MysqlSessions>,
     document: u64,
     sessions: BTreeMap<u64, Session>,
     cleanup_failed: Arc<AtomicBool>,
@@ -453,6 +529,7 @@ impl Registry {
     pub fn new(manager: Arc<SessionManager>) -> Self {
         Self {
             manager,
+            mysql: Arc::default(),
             document: 0,
             sessions: BTreeMap::new(),
             cleanup_failed: Arc::default(),
@@ -462,7 +539,19 @@ impl Registry {
     pub fn rotate(&mut self, document: u64) {
         self.document = document;
         for session in self.sessions.values_mut() {
-            Self::close(&self.manager, session);
+            Self::close_backend(&self.manager, &self.mysql, session);
+        }
+    }
+
+    fn close_backend(
+        postgres: &Arc<SessionManager>,
+        mysql: &Arc<MysqlSessions>,
+        session: &mut Session,
+    ) {
+        if session.mysql {
+            Self::close(mysql, session);
+        } else {
+            Self::close(postgres, session);
         }
     }
 
@@ -530,8 +619,7 @@ impl Registry {
             }
             session.document == self.document
                 || (!matches!(session.transition, Transition::Closed)
-                    && SessionDriver::state(self.manager.as_ref(), session.id)
-                        != SessionState::Closed)
+                    && driver_state(&self.manager, &self.mysql, session) != SessionState::Closed)
         });
     }
 
@@ -548,13 +636,14 @@ impl Registry {
 
     pub async fn shutdown(&mut self) -> io::Result<()> {
         let manager = self.manager.clone();
+        let mysql = self.mysql.clone();
         let start = tokio::time::Instant::now();
         self.rotate(0);
         let mut closes = std::pin::pin!(self.confirm_closures());
         // Allow cancellation to reach PostgreSQL before globally stopping the sessions.
         let early = tokio::time::timeout_at(start + CANCEL_GRACE, closes.as_mut()).await;
         let confirmed = tokio::time::timeout_at(start + CLEANUP_BUDGET, async {
-            let (individual, global) = tokio::join!(
+            let (individual, global, mysql) = tokio::join!(
                 async {
                     match early {
                         Ok(result) => result,
@@ -562,8 +651,9 @@ impl Registry {
                     }
                 },
                 SessionDriver::shutdown(manager.as_ref()),
+                SessionDriver::shutdown(mysql.as_ref()),
             );
-            individual && global.is_ok()
+            individual && global.is_ok() && mysql.is_ok()
         })
         .await;
         if !matches!(confirmed, Ok(true)) {
@@ -599,43 +689,62 @@ impl Registry {
                 if self.sessions.len() >= SESSION_LIMIT {
                     return Err(PublicError::LimitExceeded);
                 }
-                let config = ipc::native_config(config, profile)?;
+                let config = ipc::native_driver_config(config, profile)?;
                 let catalog = matches!(op, SessionOp::OpenCatalog { .. });
-                let catalog_writes = catalog && !config.read_only();
-                let config = if catalog {
-                    config.for_catalog()
-                } else {
-                    config
-                };
+                let mysql = config.mysql();
+                let mysql_read_only = mysql && config.read_only();
+                let catalog_writes = catalog && !config.read_only() && !mysql;
+                let weight = 1 + usize::from(mysql);
+                if self
+                    .sessions
+                    .values()
+                    .map(|entry| 1 + usize::from(entry.mysql))
+                    .sum::<usize>()
+                    + weight
+                    > SESSION_LIMIT
+                {
+                    return Err(PublicError::LimitExceeded);
+                }
+                let profile_slots = self
+                    .sessions
+                    .values()
+                    .filter(|entry| entry.profile == profile);
+                if (mysql || profile_slots.clone().any(|entry| entry.mysql))
+                    && profile_slots
+                        .map(|entry| 1 + usize::from(entry.mysql))
+                        .sum::<usize>()
+                        + weight
+                        > 5
+                {
+                    return Err(PublicError::LimitExceeded);
+                }
                 let core_profile = self
                     .sessions
                     .values()
                     .find(|s| s.profile == profile)
                     .map_or_else(ProfileId::new, |s| s.core_profile);
-                let id = SessionDriver::create_session(self.manager.as_ref(), core_profile)?;
-                let manager = self.manager.clone();
-                let (send, receive) = oneshot::channel();
                 let cleanup_failed = self.cleanup_failed.clone();
-                tokio::spawn(async move {
-                    let result = match SessionDriver::connect(manager.as_ref(), id, config).await {
-                        Ok(()) => OpeningOutcome::Connected,
-                        Err(error) => {
-                            let cleanup_confirmed =
-                                SessionDriver::close(manager.as_ref(), id).await.is_ok();
-                            if !cleanup_confirmed {
-                                cleanup_failed.store(true, Ordering::Release);
-                            }
-                            OpeningOutcome::Rejected {
-                                error: error.into(),
-                                cleanup_confirmed,
-                            }
-                        }
-                    };
-                    let _ = send.send(result);
-                });
+                let (id, receive) = match config {
+                    ipc::NativeConfig::Postgres(config) => open(
+                        self.manager.clone(),
+                        core_profile,
+                        if catalog {
+                            config.for_catalog()
+                        } else {
+                            config
+                        },
+                        cleanup_failed,
+                    )?,
+                    ipc::NativeConfig::Mysql(mut config) => {
+                        config.catalog = catalog;
+                        open(self.mysql.clone(), core_profile, config, cleanup_failed)?
+                    }
+                };
                 self.sessions.insert(
                     serial,
                     Session {
+                        mysql,
+                        mysql_read_only,
                         document,
                         catalog,
                         preview: None,
@@ -660,7 +769,7 @@ impl Registry {
                     .ok_or(PublicError::Unauthorized)?;
                 let state =
                     if entry.query.is_none() && matches!(entry.transition, Transition::Ready) {
-                        SessionDriver::transaction_state(self.manager.as_ref(), entry.id)
+                        driver_transaction(&self.manager, &self.mysql, entry)
                     } else {
                         TransactionState::Unknown
                     };
@@ -681,7 +790,7 @@ impl Registry {
                             || (matches!(
                                 entry.transition,
                                 Transition::CloseFailed { query: true, .. }
-                            ) && SessionDriver::state(self.manager.as_ref(), entry.id)
+                            ) && driver_state(&self.manager, &self.mysql, entry)
                                 != SessionState::Closed)
                     })
                     .count()
@@ -694,14 +803,18 @@ impl Registry {
                 if full || entry.query.is_some() || !matches!(entry.transition, Transition::Ready) {
                     return Err(PublicError::Busy);
                 }
-                let current = SessionDriver::transaction_state(self.manager.as_ref(), entry.id);
+                let current = driver_transaction(&self.manager, &self.mysql, entry);
                 use TransactionState::{FailedTransaction, Idle, InTransaction};
                 let preview = entry.preview.take();
                 let mut csv = None;
                 let stream = match op {
                     SessionOp::CsvStart {
                         relation, import, ..
-                    } if entry.catalog && current == Idle && (!import || entry.catalog_writes) => {
+                    } if entry.catalog
+                        && !entry.mysql
+                        && current == Idle
+                        && (!import || entry.catalog_writes) =>
+                    {
                         let (sender, receiver) = mpsc::channel(1);
                         let (issue, diagnostics) = oneshot::channel();
                         let (channel, data) = if import {
@@ -735,13 +848,15 @@ impl Registry {
                         })?
                     }
                     SessionOp::Execute { request, .. } if !entry.catalog || current == Idle => {
-                        SessionDriver::execute(
-                            self.manager.as_ref(),
+                        driver_execute(
+                            &self.manager,
+                            &self.mysql,
+                            entry,
                             ipc::native_execution(request, session, entry.id)?,
                         )?
                     }
                     SessionOp::Browse { relation, page, .. }
-                        if entry.catalog && current == Idle =>
+                        if entry.catalog && !entry.mysql && current == Idle =>
                     {
                         self.manager.browse_table(entry.id, relation, page)?
                     }
@@ -777,13 +892,17 @@ impl Registry {
                             (Begin, Idle) if entry.catalog => {
                                 "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"
                             }
+                            (Begin, Idle) if entry.mysql_read_only => "START TRANSACTION READ ONLY",
                             (Begin, Idle) => "BEGIN",
+                            (Rollback, TransactionState::Unknown) if entry.mysql => "ROLLBACK",
                             (Commit, InTransaction) => "COMMIT",
                             (Rollback, InTransaction | FailedTransaction) => "ROLLBACK",
                             _ => return Err(PublicError::InvalidInput),
                         };
-                        SessionDriver::execute(
-                            self.manager.as_ref(),
+                        driver_execute(
+                            &self.manager,
+                            &self.mysql,
+                            entry,
                             ExecutionRequest {
                                 request_id: RequestId(std::num::NonZeroU64::MIN),
                                 session_id: entry.id,
@@ -865,7 +984,7 @@ impl Registry {
                 };
                 let retired = report.session == SessionDisposition::Retired;
                 if retired {
-                    Self::close(&self.manager, entry);
+                    Self::close_backend(&self.manager, &self.mysql, entry);
                 } else {
                     entry.query = None;
                 }
@@ -897,7 +1016,7 @@ impl Registry {
                             if active.terminal.as_ref().is_some_and(|(_, report)| {
                                 report.session == SessionDisposition::Retired
                             }) {
-                                Self::close(&self.manager, entry);
+                                Self::close_backend(&self.manager, &self.mysql, entry);
                             } else {
                                 entry.query = None;
                             }
@@ -905,20 +1024,23 @@ impl Registry {
                         Ok(report)
                     }
                     SessionOp::Cancel { .. } => {
-                        Ok(SessionReply::Cancellation(SessionDriver::cancel(
-                            self.manager.as_ref(),
-                            entry.id,
-                            active.stream.query_id(),
-                        )))
+                        let id = active.stream.query_id();
+                        let status = if entry.mysql {
+                            SessionDriver::cancel(self.mysql.as_ref(), entry.id, id)
+                        } else {
+                            SessionDriver::cancel(self.manager.as_ref(), entry.id, id)
+                        };
+                        Ok(SessionReply::Cancellation(status))
                     }
                     SessionOp::Abandon { .. } => {
                         active.abandoned = true;
                         active.fragment.take();
-                        SessionDriver::cancel(
-                            self.manager.as_ref(),
-                            entry.id,
-                            active.stream.query_id(),
-                        );
+                        let id = active.stream.query_id();
+                        if entry.mysql {
+                            SessionDriver::cancel(self.mysql.as_ref(), entry.id, id);
+                        } else {
+                            SessionDriver::cancel(self.manager.as_ref(), entry.id, id);
+                        }
                         Ok(SessionReply::Abandoned)
                     }
                     _ => unreachable!(),
@@ -934,7 +1056,7 @@ impl Registry {
                     if matches!(entry.transition, Transition::CloseFailed { .. }) {
                         return Err(PublicError::CleanupUnconfirmed);
                     }
-                    Self::close(&self.manager, entry);
+                    Self::close_backend(&self.manager, &self.mysql, entry);
                     return Ok(SessionReply::Closing);
                 }
                 let result = match &mut entry.transition {
@@ -944,7 +1066,7 @@ impl Registry {
                     }
                     Transition::CloseFailed { .. } => return Err(PublicError::CleanupUnconfirmed),
                     Transition::Ready => {
-                        let state = SessionDriver::state(self.manager.as_ref(), entry.id);
+                        let state = driver_state(&self.manager, &self.mysql, entry);
                         if state == SessionState::Closed && entry.query.is_none() {
                             self.sessions.remove(&session);
                         }
@@ -958,9 +1080,10 @@ impl Registry {
                 match result.try_recv() {
                     Ok(OpeningOutcome::Connected) => {
                         entry.transition = Transition::Ready;
-                        Ok(SessionReply::State(SessionDriver::state(
-                            self.manager.as_ref(),
-                            entry.id,
+                        Ok(SessionReply::State(driver_state(
+                            &self.manager,
+                            &self.mysql,
+                            entry,
                         )))
                     }
                     Ok(OpeningOutcome::Rejected {

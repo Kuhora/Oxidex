@@ -6,6 +6,7 @@ import { EditorWorkspace } from "./EditorWorkspace";
 import type { WorkspaceHandle } from "./EditorWorkspace";
 import { Splitter } from "./Splitter";
 import { DatabaseExplorer } from "./DatabaseExplorer";
+import { MysqlExplorer } from "./MysqlExplorer";
 import { useCatalog } from "./useCatalog";
 import { QueryHistory } from "./QueryHistory";
 
@@ -52,7 +53,7 @@ function StatusBar({ ready, lost, policy }: { ready: boolean; lost: boolean; pol
     <div className="status-policy">
       {policy?.production && <strong className="production-context">Production</strong>}
       {policy?.readOnly && <span className="read-only-context">Read-only</span>}
-      <span className="adapter">PostgreSQL</span>
+      <span className="adapter">{policy?.mysql ? "MySQL" : "PostgreSQL"}</span>
     </div>
   </footer>;
 }
@@ -168,12 +169,14 @@ export function ApplicationShell() {
     <div className="body" data-explorer={showExplorer} onKeyDown={(event) => {
       if (event.key === "Escape" && showExplorer && size.width <= 760) hideExplorer();
     }}>
-      <DatabaseExplorer catalog={catalog} open={showExplorer} ready={ready} lost={lost} onClose={hideExplorer} />
+      {policy?.mysql
+        ? <MysqlExplorer open={showExplorer} ready={ready} onClose={hideExplorer} />
+        : <DatabaseExplorer catalog={catalog} open={showExplorer} ready={ready} lost={lost} onClose={hideExplorer} />}
       {showExplorer && size.width > 760 && <Splitter kind="explorer" label="Resize Explorer" controls="explorer"
         value={explorerSize} minimum={184} maximum={explorerMax} onChange={setWidth} />}
       <main className="work" aria-label="SQL workspace">
         <EditorTabs panels={panels} active={active} select={select} closable={closingTab ? {} : closable} close={(panel) => { void close(panel); }}
-          add={ready && !lost && !closingTab && panels.length < 4 ? add : undefined} />
+          add={ready && !lost && !closingTab && panels.length < (policy?.mysql ? 2 : 4) ? add : undefined} />
         {panels.map((panel) => <EditorWorkspace key={panel} ref={(handle) => {
           if (handle) workspaces.current.set(panel, handle);
           else workspaces.current.delete(panel);

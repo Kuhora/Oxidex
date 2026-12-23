@@ -291,6 +291,7 @@ mod tests {
             records::execute(
                 c,
                 Request::Create(Profile {
+                    mysql: false,
                     label: "test".into(),
                     host: "localhost".into(),
                     port: 5432,

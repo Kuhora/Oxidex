@@ -114,6 +114,63 @@ pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, 
     .map_err(|_| PublicError::Protocol)
 }
 
+pub(super) const MYSQL: u8 = 24;
+
+pub(super) fn mysql_request(session: u64, bytes: &[u8]) -> Result<Vec<u8>, PublicError> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+    enum Page {
+        Databases {
+            after: String,
+        },
+        Tables {
+            database: String,
+            after: String,
+        },
+        Columns {
+            database: String,
+            table: String,
+            after: String,
+        },
+    }
+    // Three UTF-8 identifiers fit even with JSON escaping.
+    if bytes.len() > 4096 {
+        return Err(PublicError::LimitExceeded);
+    }
+    let page = serde_json::from_slice(bytes).map_err(|_| PublicError::InvalidInput)?;
+    let (sql, names) = match page {
+        Page::Databases { after } => (
+            "SELECT CONVERT(SCHEMA_NAME USING utf8mb4) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') AND BINARY SCHEMA_NAME > BINARY ? ORDER BY BINARY SCHEMA_NAME LIMIT 33",
+            vec![after],
+        ),
+        Page::Tables { database, after } => (
+            "SELECT CONVERT(TABLE_NAME USING utf8mb4) FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME > BINARY ? ORDER BY BINARY TABLE_NAME LIMIT 33",
+            vec![database, after],
+        ),
+        Page::Columns {
+            database,
+            table,
+            after,
+        } => (
+            "SELECT CONVERT(COLUMN_NAME USING utf8mb4), LEFT(COLUMN_TYPE, 256) FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? AND BINARY COLUMN_NAME > BINARY ? ORDER BY BINARY COLUMN_NAME LIMIT 33",
+            vec![database, table, after],
+        ),
+    };
+    if names.iter().enumerate().any(|(index, name)| {
+        name.chars().count() > 64
+            || name.chars().any(char::is_control)
+            || (index + 1 < names.len() && name.is_empty())
+    }) {
+        return Err(PublicError::InvalidInput);
+    }
+    let parameters: Vec<_> = names.iter().map(|name| json!({ "text": name })).collect();
+    serde_json::to_vec(&json!({ "execute": {
+        "sessionId": session.to_string(), "requestId": "1",
+        "sql": { "statement": { "text": sql, "parameters": parameters } },
+        "options": { "timeoutMs": 5000, "maxRows": PAGE_LIMIT, "maxBytes": 262144, "batchRows": 16 },
+    }})).map_err(|_| PublicError::Protocol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

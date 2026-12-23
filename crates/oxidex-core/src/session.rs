@@ -13,7 +13,7 @@ use crate::execution::{
 };
 use crate::{ConnectionError, PostgresConfig, SessionError};
 
-fn next_id() -> u64 {
+pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .expect("process identifier space exhausted")
@@ -37,7 +37,7 @@ impl Default for ProfileId {
 
 /// An opaque, process-local logical session identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct SessionId(u64);
+pub struct SessionId(pub(crate) u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionState {

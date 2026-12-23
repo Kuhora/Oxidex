@@ -141,6 +141,7 @@ pub(super) fn edit(initial: Option<&Profile>) -> Option<Profile> {
     const READ_ONLY: u16 = 25;
     const PRODUCTION: u16 = 26;
     const PRIVATE_CA: u16 = 27;
+    const MYSQL: u16 = 28;
     let port = initial.map_or(5432, |profile| profile.port).to_string();
     let values = [
         (LABEL, "&Name", initial.map_or("", |p| &p.label)),
@@ -155,7 +156,7 @@ pub(super) fn edit(initial: Option<&Profile>) -> Option<Profile> {
         } else {
             "Oxidex new connection"
         },
-        172,
+        186,
     );
     for (row, (id, label, value)) in (0u16..).zip(values) {
         let y = 12 + row * 19;
@@ -169,8 +170,9 @@ pub(super) fn edit(initial: Option<&Profile>) -> Option<Profile> {
         "Use a pri&vate certificate authority (DER)",
         132,
     );
-    dialog.button(OK, "&Continue", [156, 147, 74, 17], true);
-    dialog.button(CANCEL, "Cancel", [238, 147, 74, 17], false);
+    dialog.checkbox(MYSQL, "Use &MySQL 8.4", 144);
+    dialog.button(OK, "&Continue", [156, 161, 74, 17], true);
+    dialog.button(CANCEL, "Cancel", [238, 161, 74, 17], false);
 
     let profile = RefCell::new(None);
     let result = dialog.show(|hwnd, event| {
@@ -181,6 +183,7 @@ pub(super) fn edit(initial: Option<&Profile>) -> Option<Profile> {
                         (READ_ONLY, initial.read_only),
                         (PRODUCTION, initial.production),
                         (PRIVATE_CA, initial.ca_sha256.is_some()),
+                        (MYSQL, initial.mysql),
                     ] {
                         unsafe { CheckDlgButton(hwnd, i32::from(id), u32::from(check)) };
                     }
@@ -191,6 +194,7 @@ pub(super) fn edit(initial: Option<&Profile>) -> Option<Profile> {
                     let mut buffer = [0; 257];
                     let mut read = |id| String::from_utf16(read_text(hwnd, id, &mut buffer)?).ok();
                     Some(Profile {
+                        mysql: checked(hwnd, MYSQL),
                         label: read(LABEL)?.into(),
                         host: read(HOST)?.into(),
                         port: read(PORT)?.parse().ok()?,
@@ -355,12 +359,17 @@ fn read_text(hwnd: HWND, id: u16, buffer: &mut [u16]) -> Option<&[u16]> {
 
 fn snapshot(profile: &Profile) -> String {
     let mut text = format!(
-        "Name: {:?}\r\nHost: {:?}\r\nPort: {}\r\nUsername: {:?}\r\nDatabase: {:?}\r\nRead-only: {}\r\nProduction: {}\r\nTLS: Verify certificate and hostname",
+        "Name: {:?}\r\nHost: {:?}\r\nPort: {}\r\nUsername: {:?}\r\nDatabase: {:?}\r\nDriver: {}\r\nRead-only: {}\r\nProduction: {}\r\nTLS: Verify certificate and hostname",
         profile.label,
         profile.host,
         profile.port,
         profile.username,
         profile.database,
+        if profile.mysql {
+            "MySQL 8.4"
+        } else {
+            "PostgreSQL"
+        },
         if profile.read_only { "Yes" } else { "No" },
         if profile.production { "Yes" } else { "No" },
     );
@@ -629,6 +638,7 @@ mod tests {
     #[test]
     fn snapshot_includes_exact_trust_and_policy() {
         let profile = Profile {
+            mysql: false,
             label: "Warehouse".into(),
             host: "db.example".into(),
             port: 5433,

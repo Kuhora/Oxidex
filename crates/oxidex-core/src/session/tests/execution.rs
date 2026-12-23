@@ -90,6 +90,7 @@ fn validate_events(events: &[Event], options: ExecutionOptions) {
                 width = Some(match columns {
                     ResultColumns::Script(names) => names.len(),
                     ResultColumns::Statement(columns) => columns.len(),
+                    ResultColumns::Mysql(_) => panic!("unexpected MySQL metadata"),
                 });
             }
             Event::Batch { command, rows } => {

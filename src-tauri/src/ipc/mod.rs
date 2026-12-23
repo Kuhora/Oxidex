@@ -19,6 +19,32 @@ pub fn native_config(
     profile: u64,
 ) -> Result<oxidex_core::PostgresConfig, PublicError> {
     check_native_config(bytes)?;
+    match input::connect_config(bytes, profile)? {
+        NativeConfig::Postgres(config) => Ok(config),
+        NativeConfig::Mysql(_) => Err(PublicError::InvalidInput),
+    }
+}
+
+pub enum NativeConfig {
+    Postgres(oxidex_core::PostgresConfig),
+    Mysql(oxidex_core::execution::MysqlConfig),
+}
+
+impl NativeConfig {
+    pub fn read_only(&self) -> bool {
+        match self {
+            Self::Postgres(config) => config.read_only(),
+            Self::Mysql(config) => config.endpoint.read_only(),
+        }
+    }
+
+    pub fn mysql(&self) -> bool {
+        matches!(self, Self::Mysql(_))
+    }
+}
+
+pub fn native_driver_config(bytes: &[u8], profile: u64) -> Result<NativeConfig, PublicError> {
+    check_native_config(bytes)?;
     input::connect_config(bytes, profile)
 }
 

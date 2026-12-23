@@ -1,6 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { Ref } from "react";
-import { consume, exchange, loseTransport, observeTransaction, requireReply, transactionCodes, TransportLost } from "../renderer-transport";
+import { consume, exchange, loseTransport, observeTransaction, rendererPolicy, requireReply, transactionCodes, TransportLost } from "../renderer-transport";
 import type { TransactionCommand } from "../renderer-transport";
 import type { TerminalReport, TransactionState } from "../ipc/results";
 import { emptyResults, receiveResult } from "../result-model";
@@ -236,7 +236,7 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
       if (body[0] === 1) setCancelling(true);
     }).catch(() => setState("cancelUnavailable")).finally(() => { control.current = false; });
   }
-  return <section className="workspace" id={`workspace-${panel}`} aria-label={`PostgreSQL session ${panel + 1}`} hidden={!selected}>
+  return <section className="workspace" id={`workspace-${panel}`} aria-label={`${rendererPolicy()?.mysql ? "MySQL" : "PostgreSQL"} session ${panel + 1}`} hidden={!selected}>
     <div className="editor-layout" id={`editor-panel-${panel}`} role="tabpanel" aria-labelledby={`tab-${panel}`}>
       <QueryToolbar ready={ready && !lost} session={Boolean(session)} busy={busy} state={state}
         runnable={runnable && Boolean(sql.trim())}
@@ -261,7 +261,7 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     {warning && <dialog className="sql-warning" aria-labelledby={field("warning-title")} aria-describedby={field("warning-detail")}
       ref={(dialog) => { if (dialog && !dialog.open) dialog.showModal(); }} onCancel={() => setWarning(undefined)}>
       <h2 id={field("warning-title")}>Review production query</h2>
-      <p id={field("warning-detail")}>{warning.operations.join(", ")} may change data or schema. PostgreSQL still applies the login’s permissions.</p>
+      <p id={field("warning-detail")}>{warning.operations.join(", ")} may change data or schema. s’s permissions.</p>
       <div className="warning-actions">
         <button type="button" className="action" autoFocus onClick={() => setWarning(undefined)}>Go back</button>
         <button type="button" className="action run" onClick={() => {

@@ -79,6 +79,7 @@ fn charge_scalar(left: &mut usize, value: &Value) -> Result<(), ExecutionError> 
         Value::Bytea(bytes) => bytes.len(),
         Value::Numeric(s) => s.len().checked_add(12).ok_or(InvalidParameters)?,
         Value::Null => 0,
+        Value::Unsigned(_) => 8,
         Value::Array(_)
         | Value::UnverifiedText { .. }
         | Value::ScriptField(_)

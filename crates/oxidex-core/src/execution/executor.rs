@@ -27,8 +27,11 @@ pub(super) type Step = Result<(), Failure>;
 
 #[path = "browse.rs"]
 mod browse;
+#[path = "mysql.rs"]
+mod mysql;
 #[path = "transfer.rs"]
 mod transfer;
+pub use mysql::{MysqlConfig, MysqlSessions};
 pub use transfer::{CSV_CHUNK_BYTES, CsvData, CsvIssue};
 
 enum Work {

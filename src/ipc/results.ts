@@ -20,6 +20,7 @@ type ResultScalar =
   | Scalar
   | { unverifiedText: { format: "text" | "script" | "json" | "jsonb"; view: Label } }
   | { scriptField: string }
+  | { unsigned: string }
   | { undecodable: "unsupportedType" | "unsupportedFormat" | "invalidEncoding" };
 
 export type Field = ResultScalar | PgArray<ResultScalar>;
@@ -41,10 +42,17 @@ export interface ScriptColumn {
   builtinType: string | null;
 }
 
+export interface MysqlColumn {
+  name: Label;
+  typeCode: number;
+  flags: number;
+  collation: number;
+}
+
 export interface ExecutionReport {
   submission: "unknown" | "none" | "prepare" | "execute";
   cancellation: Origin | null;
-  delivery: "unknown" | "notAttempted" | "interrupted" | "failed" | "timedOut" | "sent";
+  delivery: "unknown" | "notAttempted" | "interrupted" | "failed" | "timedOut" | "sent" | "acknowledged";
   sqlstate: string | null;
   outputComplete: boolean;
   previousTransaction: TransactionState;
@@ -64,7 +72,7 @@ export interface ExecutionEvent {
   queryId: QueryId;
   kind:
     | "started"
-    | { described: { command: string; columns: { statement: Column[] } | { script: ScriptColumn[] } } }
+    | { described: { command: string; columns: { statement: Column[] } | { script: ScriptColumn[] } | { mysql: MysqlColumn[] } } }
     | { batch: { command: string; rows: Field[][] } }
     | { truncated: { command: string; reason: "rowBudget" | "byteBudget" | "batchBytes" | "executionBudget" } }
     | { commandComplete: { command: string; driverCount: string | null } }

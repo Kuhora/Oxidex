@@ -1,7 +1,8 @@
 [workspace]
 members = ["crates/oxidex-core", "src-tauri"]
-exclude = ["vendor/tokio-postgres"]
+exclude = ["vendor/tokio-postgres", "vendor/mysql_async"]
 resolver = "3"
 
 [patch.crates-io]
 tokio-postgres = { path = "vendor/tokio-postgres" }
+mysql_async = { path = "vendor/mysql_async" }

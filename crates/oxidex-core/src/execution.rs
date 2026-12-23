@@ -7,7 +7,9 @@ mod executor;
 mod logging;
 mod numeric;
 mod output;
-pub use executor::{CSV_CHUNK_BYTES, CsvData, CsvIssue, ExecutionStream};
+pub use executor::{
+    CSV_CHUNK_BYTES, CsvData, CsvIssue, ExecutionStream, MysqlConfig, MysqlSessions,
+};
 pub use logging::DriverLogFilter;
 
 pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -137,6 +139,15 @@ pub struct CommandIndex(pub u64);
 pub enum ResultColumns {
     Statement(Vec<StatementColumn>),
     Script(Vec<ScriptColumn>),
+    Mysql(Vec<MysqlColumn>),
+}
+
+#[derive(Debug)]
+pub struct MysqlColumn {
+    pub name: ColumnName,
+    pub type_code: u8,
+    pub flags: u16,
+    pub collation: u16,
 }
 
 /// Simple Query describes a type by OID without resolving custom catalog names.
@@ -234,6 +245,7 @@ pub enum Value {
     Int16(i16),
     Int32(i32),
     BigInt(i64),
+    Unsigned(u64),
     /// Exact decimal text, including PostgreSQL numeric special values.
     Numeric(String),
     Float32Bits(u32),
@@ -382,6 +394,8 @@ pub enum CancelDelivery {
     TimedOut,
     /// The local write completed. PostgreSQL sends no acknowledgement.
     Sent,
+    /// The separate native control connection acknowledged the request.
+    Acknowledged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

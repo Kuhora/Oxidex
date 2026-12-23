@@ -19,7 +19,7 @@ let sequence = 0;
 let pending = false;
 let failed = false;
 let heartbeat: number | undefined;
-let policy: { readOnly: boolean; production: boolean } | undefined;
+let policy: { readOnly: boolean; production: boolean; mysql: boolean } | undefined;
 
 export class TransportLost extends Error {
   constructor() { super("Database transport lost"); }
@@ -56,9 +56,9 @@ export function loseTransport() {
 async function checkPolicy() {
   const frame = requireReply(await exchange(0));
   const flags = frame.body[0];
-  if (frame.tag !== 4 || frame.body.length !== 1 || flags > 3) throw new TransportLost();
-  const next = { readOnly: Boolean(flags & 1), production: Boolean(flags & 2) };
-  if (policy && (policy.readOnly !== next.readOnly || policy.production !== next.production)) throw new TransportLost();
+  if (frame.tag !== 4 || frame.body.length !== 1 || flags > 7) throw new TransportLost();
+  const next = { readOnly: Boolean(flags & 1), production: Boolean(flags & 2), mysql: Boolean(flags & 4) };
+  if (policy && (policy.readOnly !== next.readOnly || policy.production !== next.production || policy.mysql !== next.mysql)) throw new TransportLost();
   policy = next;
 }
 

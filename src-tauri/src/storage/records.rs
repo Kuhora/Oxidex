@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Profile {
+    pub mysql: bool,
     pub label: Box<str>,
     pub host: Box<str>,
     pub port: u16,
@@ -61,7 +62,8 @@ pub(super) fn valid_id(id: Uuid) -> bool {
 
 impl Profile {
     pub(crate) fn same_history_identity(&self, other: &Self) -> bool {
-        self.host == other.host
+        self.mysql == other.mysql
+            && self.host == other.host
             && self.port == other.port
             && self.database == other.database
             && self.username == other.username
@@ -124,7 +126,7 @@ impl Request {
 }
 
 pub(super) fn profiles(conn: &Connection) -> Result<Vec<Record>> {
-    let mut stmt=conn.prepare("SELECT id,revision,label,host,port,database_name,username,read_only,production,ca_sha256 FROM profiles ORDER BY id LIMIT 101")?;
+    let mut stmt=conn.prepare("SELECT id,revision,label,host,port,database_name,username,read_only,production,ca_sha256,EXISTS(SELECT 1 FROM mysql_profiles WHERE profile=profiles.id) FROM profiles ORDER BY id LIMIT 101")?;
     let mut records = Vec::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -132,6 +134,7 @@ pub(super) fn profiles(conn: &Connection) -> Result<Vec<Record>> {
             id: Uuid::from_bytes(row.get(0)?),
             revision: row.get(1)?,
             profile: Profile {
+                mysql: row.get(10)?,
                 label: row.get::<_, String>(2)?.into(),
                 host: row.get::<_, String>(3)?.into(),
                 port: row.get(4)?,
@@ -250,6 +253,12 @@ pub(super) fn execute_scoped(
             let p = &profile;
             tx.execute("INSERT INTO profiles(id,revision,label,host,port,database_name,username,read_only,production,ca_sha256)
                 VALUES(?1,1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id.as_bytes(),&*p.label,&*p.host,p.port,&*p.database,&*p.username,p.read_only,p.production,p.ca_sha256])?;
+            if p.mysql {
+                tx.execute(
+                    "INSERT INTO mysql_profiles(profile) VALUES(?1)",
+                    [id.as_bytes()],
+                )?;
+            }
             Response::Profile(Record {
                 id,
                 revision: 1,
@@ -279,6 +288,19 @@ pub(super) fn execute_scoped(
             let next = r.revision.checked_add(1).ok_or(Error::Limit)?;
             changed(tx.execute("UPDATE profiles SET label=?1,host=?2,port=?3,database_name=?4,username=?5,read_only=?6,production=?7,ca_sha256=?8,revision=?9 WHERE id=?10 AND revision=?11",
                 params![&*p.label,&*p.host,p.port,&*p.database,&*p.username,p.read_only,p.production,p.ca_sha256,next,r.id.as_bytes(),r.revision])?)?;
+            if p.mysql != original.profile.mysql {
+                if p.mysql {
+                    tx.execute(
+                        "INSERT INTO mysql_profiles(profile) VALUES(?1)",
+                        [r.id.as_bytes()],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM mysql_profiles WHERE profile=?1",
+                        [r.id.as_bytes()],
+                    )?;
+                }
+            }
             r.revision = next;
             Response::Profile(r)
         }

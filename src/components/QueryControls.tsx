@@ -17,7 +17,7 @@ export function TransactionControls({ state, change }: { state: TransactionState
 }
 
 const stateLabels: Record<string, string> = {
-  readOnlyRoleRequired: "Restricted PostgreSQL login required",
+  readOnlyRoleRequired: "Restricted database login required",
   authorizationLost: "Authorization lost · cleanup unconfirmed",
   cleanupUnconfirmed: "Session cleanup unconfirmed",
 };

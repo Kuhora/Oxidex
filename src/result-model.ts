@@ -1,4 +1,4 @@
-import type { Column, ExecutionEvent, Field, Label, ScriptColumn, TerminalReport } from "./ipc/results";
+import type { Column, ExecutionEvent, Field, Label, MysqlColumn, ScriptColumn, TerminalReport } from "./ipc/results";
 
 export const resultBudget = { bytes: 4 * 1024 * 1024, cells: 65_536, rows: 4096, commands: 128 };
 export interface ResultColumn { name: string; type: string; numeric: boolean }
@@ -30,7 +30,20 @@ function label(value: Label): string {
   return JSON.stringify(value);
 }
 
-function column(value: Column | ScriptColumn): ResultColumn {
+const mysqlTypes: Record<number, string> = {
+  0: "DECIMAL", 1: "TINYINT", 2: "SMALLINT", 3: "INT", 4: "FLOAT", 5: "DOUBLE",
+  6: "NULL", 7: "TIMESTAMP", 8: "BIGINT", 9: "MEDIUMINT", 10: "DATE", 11: "TIME",
+  12: "DATETIME", 13: "YEAR", 15: "VARCHAR", 16: "BIT", 245: "JSON", 246: "DECIMAL",
+  247: "ENUM", 248: "SET", 249: "TINYBLOB", 250: "MEDIUMBLOB", 251: "LONGBLOB",
+  252: "BLOB", 253: "VARSTRING", 254: "STRING", 255: "GEOMETRY",
+};
+
+function column(value: Column | ScriptColumn | MysqlColumn): ResultColumn {
+  if ("typeCode" in value) {
+    const numeric = [0, 1, 2, 3, 4, 5, 8, 9, 13, 246].includes(value.typeCode);
+    const type = mysqlTypes[value.typeCode] ?? `MySQL type ${value.typeCode}`;
+    return { name: label(value.name), type: numeric && (value.flags & 32) ? `${type} UNSIGNED` : type, numeric };
+  }
   const type = "typeName" in value ? label(value.typeName) : value.builtinType ?? `OID ${value.oid}`;
   return { name: label(value.name), type, numeric: [20, 21, 23, 26, 700, 701, 1700].includes(value.oid) };
 }
@@ -50,7 +63,7 @@ export function receiveResult(current: Results, text: string | undefined, bytes:
     const { command, columns } = kind.described;
     if (current.sets.some((set) => set.command === command)) throw new Error("protocol");
     if (current.bytes + bytes > resultBudget.bytes || current.sets.length >= resultBudget.commands) return { ...current, localLimit: true };
-    const metadata = ("statement" in columns ? columns.statement : columns.script).map(column);
+    const metadata = ("statement" in columns ? columns.statement : "script" in columns ? columns.script : columns.mysql).map(column);
     return { ...current, bytes: current.bytes + bytes, sets: [...current.sets, { command, columns: metadata, rows: [], received: 0 }] };
   }
   if ("batch" in kind) {

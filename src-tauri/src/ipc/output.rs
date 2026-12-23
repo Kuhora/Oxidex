@@ -49,7 +49,8 @@ wire_enum!(
     Interrupted,
     Failed,
     TimedOut,
-    Sent
+    Sent,
+    Acknowledged
 );
 wire_enum!(Stage, Submission, Unknown, None, Prepare, Execute);
 wire_enum!(
@@ -218,6 +219,7 @@ pub enum Field<'a> {
     Int16(i16),
     Int32(i32),
     BigInt(String),
+    Unsigned(String),
     Numeric(&'a str),
     Float32Bits(u32),
     Float64Bits(String),
@@ -257,6 +259,7 @@ pub fn field(value: &core::Value, policy: core::TextInterpretation) -> Option<Fi
         Int16(v) => Field::Int16(*v),
         Int32(v) => Field::Int32(*v),
         BigInt(v) => Field::BigInt(v.to_string()),
+        Unsigned(v) => Field::Unsigned(v.to_string()),
         Numeric(v) => Field::Numeric(v),
         Float32Bits(v) => Field::Float32Bits(*v),
         Float64Bits(v) => Field::Float64Bits(v.to_string()),
@@ -305,6 +308,16 @@ pub struct Column<'a> {
 pub enum Columns<'a> {
     Statement(Vec<Column<'a>>),
     Script(Vec<ScriptColumn<'a>>),
+    Mysql(Vec<MysqlColumn<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MysqlColumn<'a> {
+    name: Label<'a>,
+    type_code: u8,
+    flags: u16,
+    collation: u16,
 }
 
 #[derive(Serialize)]
@@ -434,6 +447,16 @@ pub fn event(
                             type_modifier: c.type_modifier,
                             table_oid: c.table_oid,
                             column_id: c.column_id,
+                        })
+                        .collect(),
+                ),
+                core::ResultColumns::Mysql(cols) => Columns::Mysql(
+                    cols.iter()
+                        .map(|col| MysqlColumn {
+                            name: label(&col.name.0, policy),
+                            type_code: col.type_code,
+                            flags: col.flags,
+                            collation: col.collation,
                         })
                         .collect(),
                 ),

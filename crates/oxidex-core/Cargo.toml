@@ -8,6 +8,7 @@ publish = false
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 log = "0.4"
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }

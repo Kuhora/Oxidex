@@ -123,6 +123,7 @@ mod tests {
             id: Uuid::new_v4(),
             revision: 1,
             profile: Profile {
+                mysql: false,
                 label: "fixture".into(),
                 host: "localhost".into(),
                 port: 5432,

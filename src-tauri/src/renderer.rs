@@ -46,11 +46,12 @@ pub struct RendererGrant {
 
 impl RendererGrant {
     pub fn new(profile: Zeroizing<Vec<u8>>) -> std::result::Result<Self, PublicError> {
-        let read_only = crate::ipc::native_config(&profile, PROFILE)?.read_only();
+        let config = crate::ipc::native_driver_config(&profile, PROFILE)?;
+        let policy = u8::from(config.read_only()) | (u8::from(config.mysql()) << 2);
         Ok(Self {
             profile: Mutex::new(Some(profile)),
             started: OnceLock::new(),
-            policy: u8::from(read_only),
+            policy,
             history: None,
         })
     }
@@ -238,6 +239,9 @@ fn dispatch(
         Some(&csv_transfer::START | &csv_transfer::POLL)
     ) {
         let grant = app.state::<RendererGrant>();
+        if grant.policy & 4 != 0 {
+            return Error(PublicError::Unsupported);
+        }
         return transfer.request(app, DOCUMENT, *catalog, grant.policy & 1 != 0, request);
     }
     if request == [1] || request == [metadata::OPEN] {
@@ -280,7 +284,38 @@ fn dispatch(
         }
         return reply;
     }
+    if request.first() == Some(&metadata::MYSQL) {
+        if app.state::<RendererGrant>().policy & 4 == 0 {
+            return Error(PublicError::Unauthorized);
+        }
+        let Some(header) = request.get(..33) else {
+            return Error(PublicError::InvalidInput);
+        };
+        if header[1..17] != [0; 16] || header[25..33] != [0; 8] {
+            return Error(PublicError::InvalidInput);
+        }
+        let session = u64::from_be_bytes(header[17..25].try_into().unwrap());
+        if *catalog != Some(session) {
+            return Error(PublicError::Unauthorized);
+        }
+        return match metadata::mysql_request(session, &request[33..]) {
+            Ok(payload) => app
+                .state::<Engine>()
+                .session(
+                    DOCUMENT,
+                    Execute {
+                        session,
+                        request: &payload,
+                    },
+                )
+                .unwrap_or_else(Error),
+            Err(error) => Error(error),
+        };
+    }
     if matches!(request.first(), Some(10..=14 | 19)) {
+        if app.state::<RendererGrant>().policy & 4 != 0 {
+            return Error(PublicError::Unsupported);
+        }
         return match metadata_execution(request, *catalog) {
             Ok((session, _)) if transfer.owns(session) => Error(PublicError::Busy),
             Ok((session, payload)) => app

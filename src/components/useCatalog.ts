@@ -56,14 +56,14 @@ type Records = Table & { index: number; set?: ResultSet; ordered?: boolean; next
 export type RecordChange = { column: number; version: string; value: string | null };
 export const recordsPageSize = 32;
 
-function identity(reply: ReturnType<typeof requireReply>, tag: number) {
+export function identity(reply: ReturnType<typeof requireReply>, tag: number) {
   if (reply.tag !== tag || reply.body.length !== 8) throw new Error("catalogProtocol");
   const id = new DataView(reply.body.buffer, reply.body.byteOffset, 8).getBigUint64(0);
   if (id === 0n) throw new Error("catalogProtocol");
   return id;
 }
 
-async function waitForState(id: bigint, pending: number, expected: number) {
+export async function waitForState(id: bigint, pending: number, expected: number) {
   const deadline = performance.now() + 10_000;
   do {
     const reply = requireReply(await exchange(2, id));
@@ -76,14 +76,14 @@ async function waitForState(id: bigint, pending: number, expected: number) {
   throw new Error(expected === 4 ? "cleanupUnconfirmed" : "timeout");
 }
 
-async function closeSession(id: bigint) {
+export async function closeSession(id: bigint) {
   const reply = requireReply(await exchange(7, id));
   if (reply.tag !== 5 || reply.body.length) throw new Error("cleanupUnconfirmed");
   await waitForState(id, 3, 4);
 }
 
-async function readPage(id: bigint, opcode: number, scope: number, after: number, stale: () => boolean) {
-  const query = identity(requireReply(await exchange(opcode, id, (BigInt(scope) << 32n) | BigInt(after))), 3);
+export async function readPage(id: bigint, opcode: number, scope: number, after: number, stale: () => boolean, value?: unknown) {
+  const query = identity(requireReply(await exchange(opcode, id, (BigInt(scope) << 32n) | BigInt(after), value)), 3);
   let bytesRead = 0;
   let terminal: TerminalReport | undefined;
   const rows: Field[][] = [];
