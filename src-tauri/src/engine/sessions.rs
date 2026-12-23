@@ -8,7 +8,7 @@ use oxidex_core::{
 };
 use oxidex_desktop::{
     ipc::{self, PublicError},
-    protocol::{CsvResult, SessionOp, SessionReply, TransactionAction},
+    protocol::{CsvCompletion, CsvResult, SessionOp, SessionReply, TransactionAction},
 };
 use std::{
     collections::BTreeMap,
@@ -853,12 +853,13 @@ impl Registry {
                     },
                     _ => return Err(PublicError::Protocol),
                 };
-                if report.session == SessionDisposition::Retired {
+                let retired = report.session == SessionDisposition::Retired;
+                if retired {
                     Self::close(&self.manager, entry);
                 } else {
                     entry.query = None;
                 }
-                Ok(SessionReply::CsvFinished(result))
+                Ok(SessionReply::CsvFinished(CsvCompletion { result, retired }))
             }
             SessionOp::Poll { session, query }
             | SessionOp::Report { session, query }

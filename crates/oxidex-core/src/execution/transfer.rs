@@ -69,9 +69,9 @@ pub(super) async fn run(
     let client = guard.client();
     let import = matches!(data, CsvData::Import(_));
     let begin = if import {
-        "BEGIN READ WRITE"
+        "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"
     } else {
-        "BEGIN READ ONLY"
+        "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
     };
     phase(guard, report, Submission::Execute, async {
         Ok(client.batch_execute(begin).await?)

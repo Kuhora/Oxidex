@@ -332,16 +332,20 @@ export function useCatalog() {
             await tick();
             continue;
           }
-          if (reply.tag !== 18 || !reply.body.length || reply.body.length > 96) throw new Error("catalogProtocol");
-          let status: unknown;
+          if (reply.tag !== 18 || !reply.body.length || reply.body.length > 128) throw new Error("catalogProtocol");
+          let completion: unknown;
           try {
-            status = JSON.parse(new TextDecoder().decode(reply.body));
+            completion = JSON.parse(new TextDecoder().decode(reply.body));
           } catch {
             throw new Error("catalogProtocol");
           }
+          if (!completion || typeof completion !== "object" || !("result" in completion)
+            || !("retired" in completion) || typeof completion.retired !== "boolean") throw new Error("catalogProtocol");
+          const { result: status, retired } = completion;
           pendingImport.current = false;
           if (status === "complete") {
-            setTransferNotice(importing ? "CSV imported." : "CSV exported.");
+            const notice = importing ? "CSV imported." : "CSV exported.";
+            setTransferNotice(retired ? notice + " The Explorer session ended. Load the database to reconnect." : notice);
             if (importing && records?.relation === table.relation) {
               recordsGeneration.current++;
               setRecords(undefined);
@@ -352,11 +356,8 @@ export function useCatalog() {
             if (status === "unknown" && importing) {
               invalidate();
               setUnknownNotice(messages.importUnknown);
+              return;
             } else if (status === "interrupted" || status === "unknown") {
-              await closeSession(id);
-              session.current = undefined;
-              setConnected(false);
-              invalidate();
               setProblem("CSV transfer interrupted. Connect the Explorer to try again.");
             } else if (status === "fileError") {
               setProblem("Could not use the CSV file. For export, choose a new file name in a writable folder.");
@@ -376,6 +377,16 @@ export function useCatalog() {
               pendingImport.current = importing;
               throw new Error("catalogProtocol");
             }
+          }
+          if (retired) {
+            try {
+              await closeSession(id);
+              session.current = undefined;
+              setConnected(false);
+            } catch {
+              setProblem(current => [current, messages.cleanupUnconfirmed].filter(Boolean).join(" "));
+            }
+            invalidate();
           }
           return;
         }

@@ -15,7 +15,7 @@ pub const CONTROL: u8 = 9;
 pub const RESPONSE: u8 = 10;
 pub const DATABASE: u8 = 11;
 pub const DATABASE_REPLY: u8 = 12;
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 pub const MAX_PREVIEW: usize = 16 * 1024;
 pub const MAX_EVENT: usize = MAX_REQUEST - 9;
 pub const MAX_ENCODED_EVENT: usize = 16 * 1024 * 1024;
@@ -486,6 +486,13 @@ pub enum CsvResult {
     Input { record: u64, line: u64, column: u16 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsvCompletion {
+    pub result: CsvResult,
+    pub retired: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionReply {
     Opening(u64),
@@ -498,7 +505,7 @@ pub enum SessionReply {
     Pending,
     CsvAccepted,
     CsvChunk(Vec<u8>),
-    CsvFinished(CsvResult),
+    CsvFinished(CsvCompletion),
     Event(Vec<u8>),
     Omitted,
     End,
@@ -617,7 +624,7 @@ pub fn session_response(
     }
     let len = n - 9;
     let tag = prefix[8];
-    if tag == 18 && len > 96 {
+    if tag == 18 && len > 128 {
         return Err(INVALID.into());
     }
     if len > 64

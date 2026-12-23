@@ -1,6 +1,6 @@
 use crate::{
     ipc::PublicError,
-    protocol::{CsvResult, SessionOp, SessionReply},
+    protocol::{CsvCompletion, CsvResult, SessionOp, SessionReply},
     supervisor::Engine,
 };
 use oxidex_core::execution::CSV_CHUNK_BYTES;
@@ -86,7 +86,10 @@ impl Transfer {
                         Err(mpsc::TryRecvError::Empty) => Ok(SessionReply::Pending),
                         Err(mpsc::TryRecvError::Disconnected) => {
                             self.0.take();
-                            Ok(SessionReply::CsvFinished(CsvResult::Unknown))
+                            Ok(SessionReply::CsvFinished(CsvCompletion {
+                                result: CsvResult::Unknown,
+                                retired: true,
+                            }))
                         }
                     }
                 }
@@ -261,11 +264,21 @@ fn transfer(
     relation: u32,
     import: bool,
     stopped: &AtomicBool,
-) -> Result<CsvResult, PublicError> {
+) -> Result<CsvCompletion, PublicError> {
     let path = match pick(app, import) {
         Ok(Some(path)) => path,
-        Ok(None) => return Ok(CsvResult::Cancelled),
-        Err(_) => return Ok(CsvResult::FileError),
+        Ok(None) => {
+            return Ok(CsvCompletion {
+                result: CsvResult::Cancelled,
+                retired: false,
+            });
+        }
+        Err(_) => {
+            return Ok(CsvCompletion {
+                result: CsvResult::FileError,
+                retired: false,
+            });
+        }
     };
     let file = if import {
         File::open(path).and_then(|file| {
@@ -278,7 +291,10 @@ fn transfer(
         ExportFile::new(path).map(Selected::Export)
     };
     let Ok(mut file) = file else {
-        return Ok(CsvResult::FileError);
+        return Ok(CsvCompletion {
+            result: CsvResult::FileError,
+            retired: false,
+        });
     };
     let engine = app.state::<Engine>();
     let begin = SessionOp::CsvStart {
@@ -363,32 +379,57 @@ fn transfer(
             }
         }
     })();
-    let result = match session_result {
-        Ok(result) => result,
+    let mut completion = match session_result {
+        Ok(completion) => completion,
         Err(_) => {
             let _ = engine.session(document, SessionOp::Close { session });
-            return Ok(if commit_possible {
-                CsvResult::Unknown
-            } else {
-                CsvResult::Interrupted
-            });
+            CsvCompletion {
+                result: CsvResult::Unknown,
+                retired: true,
+            }
         }
     };
-    if result == CsvResult::Complete
+    completion = classify_completion(completion, import && commit_possible);
+    if completion.result == CsvResult::Complete
         && let Selected::Export(output) = &mut file
+        && (stop() || output.publish().is_err())
     {
-        return if stop() || output.publish().is_err() {
-            Ok(CsvResult::FileError)
-        } else {
-            Ok(result)
-        };
+        completion.result = CsvResult::FileError;
     }
-    Ok(result)
+    Ok(completion)
+}
+
+fn classify_completion(mut completion: CsvCompletion, commit_possible: bool) -> CsvCompletion {
+    if completion.result == CsvResult::Unknown && !commit_possible {
+        completion.result = CsvResult::Interrupted;
+    }
+    completion
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_distinguishes_precommit_loss_from_lost_commit_confirmation() {
+        let lost = CsvCompletion {
+            result: CsvResult::Unknown,
+            retired: true,
+        };
+        assert_eq!(
+            classify_completion(lost, false),
+            CsvCompletion {
+                result: CsvResult::Interrupted,
+                retired: true
+            }
+        );
+        assert_eq!(classify_completion(lost, true), lost);
+        let committed = CsvCompletion {
+            result: CsvResult::Complete,
+            retired: true,
+        };
+        assert_eq!(classify_completion(committed, true), committed);
+    }
 
     #[test]
     fn export_publishes_complete_output_without_replacing_a_file() {

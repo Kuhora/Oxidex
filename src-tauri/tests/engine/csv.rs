@@ -29,6 +29,22 @@ fn postgres_17_csv_transfer() {
         "CREATE TABLE public.oxidex_csv (id bigint PRIMARY KEY, note text, amount numeric, ready boolean, low smallint, high integer)",
     );
     sql("GRANT SELECT ON public.oxidex_csv TO oxidex_reader");
+    sql("ALTER ROLE oxidex_probe SET default_transaction_isolation TO 'repeatable read'");
+    sql("ALTER ROLE oxidex_reader SET default_transaction_isolation TO 'serializable'");
+    sql(
+        "CREATE FUNCTION public.oxidex_csv_check_isolation() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN IF current_setting(''transaction_isolation'') <> ''read committed'' THEN \
+         RAISE EXCEPTION ''wrong CSV isolation''; END IF; RETURN NEW; END;'",
+    );
+    sql(
+        "CREATE TRIGGER csv_check_isolation BEFORE INSERT ON public.oxidex_csv \
+         FOR EACH ROW EXECUTE FUNCTION public.oxidex_csv_check_isolation()",
+    );
+    sql("ALTER TABLE public.oxidex_csv ENABLE ROW LEVEL SECURITY");
+    sql(
+        "CREATE POLICY csv_read_committed ON public.oxidex_csv FOR SELECT TO oxidex_reader \
+         USING (current_setting('transaction_isolation') = 'read committed')",
+    );
     let relation = sql("SELECT 'public.oxidex_csv'::regclass::oid::bigint").unwrap()[0]["bigInt"]
         .as_str()
         .unwrap()
@@ -102,7 +118,7 @@ fn postgres_17_csv_transfer() {
                     assert!((1..=CSV_CHUNK_BYTES).contains(&data.len()));
                     output.extend_from_slice(&data);
                 }
-                SessionReply::CsvFinished(result) => return (result, output),
+                SessionReply::CsvFinished(completion) => return (completion, output),
                 SessionReply::Pending => {
                     if let Some(chunks) = chunks.as_mut()
                         && let Some(data) = chunks.peek()
@@ -135,12 +151,12 @@ fn postgres_17_csv_transfer() {
          2,\"\",NaN,f,32767,-2147483648\n3,\"\\N\",-Infinity,t,0,0\n4,\"héllo,\"\"世界\"\"\r\nnext\",1.00,true,0,0\n"
     );
     assert_eq!(
-        transfer(writer, Some(good.as_bytes())).0,
+        transfer(writer, Some(good.as_bytes())).0.result,
         CsvResult::Complete
     );
     let bad = format!("{header}5,\"two\nlines\",1,t,0,0\n6,note,1,t,32768,0\n");
     assert_eq!(
-        transfer(writer, Some(bad.as_bytes())).0,
+        transfer(writer, Some(bad.as_bytes())).0.result,
         CsvResult::Input {
             record: 3,
             line: 4,
@@ -153,8 +169,9 @@ fn postgres_17_csv_transfer() {
     );
 
     sql("INSERT INTO public.oxidex_csv VALUES (7, repeat('x', 90000), 0, true, 0, 0)");
-    let (result, exported) = transfer(reader, None);
-    assert_eq!(result, CsvResult::Complete);
+    let (completion, exported) = transfer(reader, None);
+    assert_eq!(completion.result, CsvResult::Complete);
+    assert!(!completion.retired);
     assert!(exported.len() > CSV_CHUNK_BYTES);
     let text = std::str::from_utf8(&exported).unwrap();
     assert!(text.starts_with("\"id\",\"note\",\"amount\",\"ready\",\"low\",\"high\"\n"));
@@ -164,7 +181,10 @@ fn postgres_17_csv_transfer() {
     assert!(text.contains("\"héllo,\"\"世界\"\"\r\nnext\""));
 
     sql("TRUNCATE public.oxidex_csv");
-    assert_eq!(transfer(writer, Some(&exported)).0, CsvResult::Complete);
+    assert_eq!(
+        transfer(writer, Some(&exported)).0.result,
+        CsvResult::Complete
+    );
     assert_eq!(
         sql("SELECT count(*)::integer FROM public.oxidex_csv").unwrap()[0]["int32"],
         5
@@ -184,10 +204,9 @@ fn postgres_17_csv_transfer() {
          EXECUTE FUNCTION public.oxidex_csv_disconnect()",
     );
     let interrupted = format!("{header}9,commit,1,t,0,0\n");
-    assert_eq!(
-        transfer(writer, Some(interrupted.as_bytes())).0,
-        CsvResult::Unknown
-    );
+    let (completion, _) = transfer(writer, Some(interrupted.as_bytes()));
+    assert_eq!(completion.result, CsvResult::Unknown);
+    assert!(completion.retired);
     assert_eq!(
         wait_for_session(&engine, 1, writer),
         SessionReply::State(SessionState::Closed)
