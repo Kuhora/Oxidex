@@ -2,6 +2,14 @@
 
 The developer confirmed technical approval of 5.1, 5.2 and 5.3 against v0.1.0 (`eea909805b3709f61aacafa72be1fb33dad7e80e`). All four corrective findings on shutdown, recovery, admission and bootstrap cleanup were resolved. Task 5.3 integrated native profiles and Windows credentials and passed its directed closure checks. Task 5.4 implements opt-in SQL history. These contracts preserve the [requirements](requirements.md), [native grant and transport](architecture.md), [quality gates](quality.md) and [roadmap](roadmap.md).
 
+## Closure
+
+The independent code review approved checkpoint `4244649a7f1c97bdc4b670e545f7350f02db3d77`. The developer explicitly waived the remaining manual checkpoint and confirmed that it will not be run later. The keyboard walkthrough, Windows Narrator announcements, clipboard behavior, 150% display scaling and manual history and native consent flows were not performed or marked as passed.
+
+Closure uses the approved automated evidence at that checkpoint. The Rust workspace had 185 passing tests. Four targeted WebView2 and PostgreSQL 17 TLS integration cases passed, including the saved profile history flow. The history fixture uses automated consent and does not establish human usability or accessibility. The fixture does not verify interaction with the production consent dialog. The production build and previous validation results remain recorded as automated evidence.
+
+History remains opt-in for saved profiles. Original SQL can contain secrets and is stored as plaintext when recording is enabled. Logical deletion cannot guarantee physical erasure. A transaction admitted before revocation can finish even if its response is discarded.
+
 ## 5.2 — Profiles and preferences
 
 Use one desktop Rust worker with one bundled [rusqlite](https://docs.rs/rusqlite/0.44.0/rusqlite/) connection. Bundling fixes the tested SQLite version independently of the Windows installation and makes security updates our responsibility. Transactions, constraints and bounded eviction favor SQLite over rewriting a settings file. A single writer needs no WAL readers. Keep blocking work off the WebView2 thread, async executor and engine. Use a bounded queue (32 requests, 1 MiB total), reject excess explicitly and never delay query cancellation or result credit for storage.

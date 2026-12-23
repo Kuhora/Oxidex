@@ -113,4 +113,4 @@ The developer confirmed final independent approval of Sprint 04 after the instal
 
 ## Sprint 05 work items
 
-[v0.1.0](https://github.com/Kuhora/Oxidex/releases/tag/v0.1.0) shipped at `eea9098`. The developer confirmed independent approval of [5.1 and 5.2](sprint-05.md), including the four corrective findings. Native profile selection and Windows credentials are in 5.3. Opt-in plaintext history remains future work (5.4).
+[v0.1.0](https://github.com/Kuhora/Oxidex/releases/tag/v0.1.0) shipped at `eea9098`. Sprint 05 closed after independent code approval at `4244649`. It delivers local persistence, native connection profiles, Windows credentials and opt-in plaintext SQL history. The developer waived the remaining manual checkpoint. The [closure record](sprint-05.md#closure) identifies the automated evidence and the manual scenarios that were not performed.

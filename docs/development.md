@@ -32,6 +32,8 @@ The ignored vault test exits a child after a synthetic Local write and before SQ
 
 ## Native connection dialog manual checkpoint
 
+The developer waived this checkpoint for Sprint 05 closure. The scenarios below were not performed and remain documented as a reference. See the [Sprint 05 closure record](sprint-05.md#closure) for the verification limits.
+
 Use a disposable PostgreSQL 17 TLS fixture, a private test Windows profile and the production-mode build. Use synthetic credentials. Record the Windows version, display scale and Narrator result.
 
 1. In the startup dialog, use Tab, Shift+Tab and the keyboard accelerators. Confirm visible focus, correct action names and a working Escape key. Cancel and verify that no PostgreSQL session can open.
