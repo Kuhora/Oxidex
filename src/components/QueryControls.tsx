@@ -5,7 +5,16 @@ import { completeSql, highlightSql, indentation } from "../sql-workspace";
 import type { CatalogCandidate } from "../catalog-model";
 import type { TransactionState } from "../ipc/results";
 
-export type TransactionCommand = "Begin" | "Commit" | "Rollback";
+import type { TransactionCommand } from "../renderer-transport";
+
+export function TransactionControls({ state, change }: { state: TransactionState; change: (command: TransactionCommand) => void }) {
+  return <div role="group" aria-label="Transaction controls" className="flex gap-2">
+    <button type="button" className="action" disabled={state !== "idle"} onClick={() => change("Begin")}>Begin</button>
+    <button type="button" className="action" disabled={state !== "inTransaction"} onClick={() => change("Commit")}>Commit</button>
+    <button type="button" className="action" disabled={state !== "inTransaction" && state !== "failedTransaction"}
+      onClick={() => change("Rollback")}>Rollback</button>
+  </div>;
+}
 
 const stateLabels: Record<string, string> = {
   readOnlyRoleRequired: "Restricted PostgreSQL login required",
@@ -42,14 +51,7 @@ export function QueryToolbar(props: ToolbarProps) {
     {(props.ready || props.state !== "Disconnected") && <span id={props.stateId} role="status" className="session-state" data-state={props.state}>
       {stateLabels[props.state] ?? props.state}
     </span>}
-    <div role="group" aria-label="Transaction controls" className="flex gap-2">
-      <button type="button" className="action" disabled={props.transaction !== "idle"}
-        onClick={() => props.changeTransaction("Begin")}>Begin</button>
-      <button type="button" className="action" disabled={props.transaction !== "inTransaction"}
-        onClick={() => props.changeTransaction("Commit")}>Commit</button>
-      <button type="button" className="action" disabled={props.transaction !== "inTransaction" && props.transaction !== "failedTransaction"}
-        onClick={() => props.changeTransaction("Rollback")}>Rollback</button>
-    </div>
+    <TransactionControls state={props.transaction} change={props.changeTransaction} />
   </div>;
 }
 

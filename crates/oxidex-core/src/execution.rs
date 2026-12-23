@@ -65,6 +65,13 @@ pub struct ExecutionRequest {
     pub options: ExecutionOptions,
 }
 
+pub struct RecordEdit {
+    pub relation: u32,
+    pub column: i16,
+    pub version: String,
+    pub value: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionOptions {
     timeout: Duration,

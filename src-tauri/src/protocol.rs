@@ -181,6 +181,11 @@ pub enum SessionOp<'a> {
         relation: u32,
         page: u32,
     },
+    EditRecord {
+        session: u64,
+        relation: u32,
+        request: &'a [u8],
+    },
     State {
         session: u64,
     },
@@ -240,6 +245,16 @@ impl<'a> SessionOp<'a> {
             Self::Browse {
                 session, relation, ..
             } if session != 0 && relation != 0 => Ok(()),
+            Self::EditRecord {
+                session,
+                relation,
+                request,
+            } if session != 0 && relation != 0 => {
+                if request.len() > 32768 {
+                    return Err(PublicError::LimitExceeded);
+                }
+                crate::ipc::check_native_config(request)
+            }
             Self::Poll { session, query }
             | Self::Report { session, query }
             | Self::Cancel { session, query }
@@ -257,6 +272,7 @@ impl<'a> SessionOp<'a> {
             Self::Open { .. } => 1,
             Self::OpenCatalog { .. } => 9,
             Self::Browse { .. } => 15,
+            Self::EditRecord { .. } => 17,
             Self::State { .. } => 2,
             Self::Transaction { .. } => 16,
             Self::Execute { .. } => 3,
@@ -274,6 +290,11 @@ impl<'a> SessionOp<'a> {
                 (profile, 0, config)
             }
             Self::Execute { session, request } => (session, 0, request),
+            Self::EditRecord {
+                session,
+                relation,
+                request,
+            } => (session, u64::from(relation), request),
             Self::Browse {
                 session,
                 relation,
@@ -319,6 +340,15 @@ impl<'a> SessionOp<'a> {
                 relation: (query >> 32) as u32,
                 page: query as u32,
             },
+            17 if (34..=33 + 32768).contains(&bytes.len())
+                && (1..=u64::from(u32::MAX)).contains(&query) =>
+            {
+                Self::EditRecord {
+                    session: target,
+                    relation: query as u32,
+                    request: &bytes[33..],
+                }
+            }
             2 if bytes.len() == 33 && query == 0 => Self::State { session: target },
             16 if bytes.len() == 33 => Self::Transaction {
                 session: target,
@@ -489,7 +519,7 @@ pub fn session_response(
             _ => return Err(INVALID.into()),
         }),
         (5, [], 7) => SessionReply::Closing,
-        (3, bytes, 3 | 15 | 16) if bytes.len() == 8 && word(bytes) != 0 => {
+        (3, bytes, 3 | 15..=17) if bytes.len() == 8 && word(bytes) != 0 => {
             SessionReply::Started(word(bytes))
         }
         (4, [], 4 | 5) => SessionReply::Pending,

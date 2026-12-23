@@ -1,12 +1,12 @@
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { Ref } from "react";
-import { consume, exchange, loseTransport, requireReply, TransportLost } from "../renderer-transport";
+import { consume, exchange, loseTransport, observeTransaction, requireReply, transactionCodes, TransportLost } from "../renderer-transport";
+import type { TransactionCommand } from "../renderer-transport";
 import type { TerminalReport, TransactionState } from "../ipc/results";
 import { emptyResults, receiveResult } from "../result-model";
 import { cautionedSql } from "../sql-workspace";
 import type { CatalogCandidate } from "../catalog-model";
 import { QueryEditor, QueryToolbar } from "./QueryControls";
-import type { TransactionCommand } from "./QueryControls";
 import { ResultsPanel } from "./ResultsPanel";
 import { Splitter } from "./Splitter";
 import { exceedsHistoryLimit } from "../history-transport";
@@ -16,8 +16,6 @@ export type WorkspaceHandle = { closeTab: () => Promise<boolean>; restoreSql: (s
 const transactionText: Record<TransactionState, string> = {
   idle: "Transaction idle", inTransaction: "In transaction", failedTransaction: "Transaction aborted", unknown: "Transaction unknown",
 };
-const transactionStates: readonly TransactionState[] = ["unknown", "idle", "inTransaction", "failedTransaction"];
-const transactionCodes: Record<TransactionCommand, bigint> = { Begin: 1n, Commit: 2n, Rollback: 3n };
 
 export function EditorWorkspace({ ref, panel, selected, ready, production, catalog, reportClosable, resultsSize, resultsMax, resizeResults }: {
   ref: Ref<WorkspaceHandle>;
@@ -89,10 +87,7 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     if (name === "Closed") {
       setSession(undefined);
     } else if (name === "Connected") {
-      const reply = requireReply(await exchange(16, id));
-      const observed = transactionStates[reply.body[0]];
-      if (reply.tag !== 14 || reply.body.length !== 1 || !observed) throw new Error("protocol");
-      setTransaction(observed);
+      setTransaction(await observeTransaction(id));
     }
     return name;
   }

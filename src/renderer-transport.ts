@@ -1,3 +1,5 @@
+import type { TransactionState } from "./ipc/results";
+
 const frameLimit = 262144;
 const fieldsSize = 8;
 const headerSize = fieldsSize + 32;
@@ -140,6 +142,17 @@ export async function exchange(kind: number, session?: bigint, query = 0n, value
 export function requireReply(frame: Frame) {
   if (frame.tag === 9) throw new Error(JSON.parse(decoder.decode(frame.body)) as string);
   return frame;
+}
+
+export const transactionCodes = { Begin: 1n, Commit: 2n, Rollback: 3n };
+export type TransactionCommand = keyof typeof transactionCodes;
+const transactionStates: readonly TransactionState[] = ["unknown", "idle", "inTransaction", "failedTransaction"];
+
+export async function observeTransaction(session: bigint) {
+  const reply = requireReply(await exchange(16, session));
+  const state = transactionStates[reply.body[0]];
+  if (reply.tag !== 14 || reply.body.length !== 1 || !state) throw new Error("protocol");
+  return state;
 }
 
 export async function consume(

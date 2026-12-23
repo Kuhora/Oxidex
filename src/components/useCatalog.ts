@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { catalogCandidates, catalogDatabase, catalogKey, catalogLimits, catalogPage, retainCatalogPage, roots } from "../catalog-model";
+import { catalogCandidates, catalogDatabase, catalogKey, catalogLimits, catalogPage, catalogText, retainCatalogPage, roots } from "../catalog-model";
 import type { CatalogAddress, CatalogCache } from "../catalog-model";
-import type { ExecutionEvent, Field, TerminalReport } from "../ipc/results";
-import { consume, exchange, rendererReady, requireReply } from "../renderer-transport";
+import type { Column, ExecutionEvent, Field, TerminalReport, TransactionState } from "../ipc/results";
+import { consume, exchange, observeTransaction, rendererPolicy, rendererReady, requireReply, transactionCodes, TransportLost } from "../renderer-transport";
+import type { TransactionCommand } from "../renderer-transport";
 import { emptyResults, receiveResult } from "../result-model";
 import type { ResultSet } from "../result-model";
 
@@ -23,10 +24,15 @@ const messages: Record<string, string> = {
   recordsIncomplete: "The page exceeded the result limits or could not be delivered in full.",
   unsupported: "The table or its pagination order is no longer available. Refresh the Explorer and try again.",
   recordsFailed: "The records could not be loaded.",
+  editUnknown: "Record transaction outcome unknown. Reconnect and check the database before retrying.",
+  invalidParameters: "The value cannot be sent to PostgreSQL without loss.",
+  invalidInput: "The record or transaction state has changed. Check the Explorer session before retrying.",
 };
 
 type Table = { schema: string; name: string; relation: number };
-type Records = Table & { index: number; set?: ResultSet; ordered?: boolean; next?: boolean };
+type Version = { token: string; columns: number[] };
+type Records = Table & { index: number; set?: ResultSet; ordered?: boolean; next?: boolean; columns?: Column[]; versions?: (Version | undefined)[] };
+export type RecordChange = { column: number; version: string; value: string | null };
 export const recordsPageSize = 32;
 
 function identity(reply: ReturnType<typeof requireReply>, tag: number) {
@@ -89,18 +95,40 @@ async function readPage(id: bigint, opcode: number, scope: number, after: number
   return rows;
 }
 
-async function readRecords(id: bigint, relation: number, index: number, stale: () => boolean) {
-  const query = identity(requireReply(await exchange(15, id, (BigInt(relation) << 32n) | BigInt(index))), 3);
+async function collectRecords(id: bigint, query: bigint, stale: () => boolean) {
   let results = emptyResults();
   let terminal: TerminalReport | undefined;
+  let columns: Column[] | undefined;
   await consume(id, query, () => false, stale, (text, bytes) => {
     results = receiveResult(results, text, bytes, query);
+    if (text && !columns) {
+      const { kind } = JSON.parse(text) as ExecutionEvent;
+      if (typeof kind === "object" && "described" in kind && "statement" in kind.described.columns) {
+        columns = kind.described.columns.statement;
+      }
+    }
   }, (text) => { terminal = JSON.parse(text) as TerminalReport; });
   if (stale()) return;
   const status = terminal?.event.kind;
   if (!terminal || terminal.event.queryId !== query.toString() || terminal.event.requestId !== "1"
     || typeof status !== "object" || !("terminal" in status)) throw new Error("catalogProtocol");
-  const { report, outcome } = status.terminal;
+  return { results, terminal, status: status.terminal, columns };
+}
+
+function recordVersion(field: Field): Version | undefined {
+  try {
+    const token = catalogText(field, 8192);
+    if (new TextEncoder().encode(token).length > 8192) return;
+    const columns: unknown = JSON.parse(token)[3];
+    if (Array.isArray(columns) && columns.every((id) => Number.isInteger(id) && id > 0)) return { token, columns };
+  } catch { /* An unavailable version leaves the row read-only. */ }
+}
+
+async function readRecords(id: bigint, relation: number, index: number, stale: () => boolean) {
+  const query = identity(requireReply(await exchange(15, id, (BigInt(relation) << 32n) | BigInt(index))), 3);
+  const reply = await collectRecords(id, query, stale);
+  if (!reply) return;
+  const { results, terminal, columns, status: { report, outcome } } = reply;
   if (report.session === "retired") throw new Error("catalogRetired");
   if (report.sqlstate === "42501") throw new Error("recordsDenied");
   if (typeof outcome === "object" && "failed" in outcome && outcome.failed === "unsupported") throw new Error("unsupported");
@@ -109,11 +137,14 @@ async function readRecords(id: bigint, relation: number, index: number, stale: (
   if (!terminal.deliveryComplete || results.localLimit || results.omitted || set?.truncated) throw new Error("recordsIncomplete");
   const marker = set?.columns.at(-1)?.name;
   const ordered = marker === "__oxidex_ordered";
-  if (!set || results.sets.length !== 1 || (!ordered && (marker !== "__oxidex_preview" || index !== 0))
+  if (!set || !columns || set.columns.at(-2)?.name !== "__oxidex_version"
+    || results.sets.length !== 1 || (!ordered && (marker !== "__oxidex_preview" || index !== 0))
     || set.rows.length > recordsPageSize + Number(ordered)) throw new Error("catalogProtocol");
+  const rows = set.rows.slice(0, recordsPageSize);
   return {
     ordered, next: ordered && set.rows.length > recordsPageSize && index < 0xffffffff,
-    set: { ...set, columns: set.columns.slice(0, -1), rows: set.rows.slice(0, recordsPageSize).map((row) => row.slice(0, -1)) },
+    columns: columns.slice(0, -2), versions: rows.map((row) => recordVersion(row.at(-2) ?? null)),
+    set: { ...set, columns: set.columns.slice(0, -2), rows: rows.map((row) => row.slice(0, -2)) },
   };
 }
 
@@ -124,6 +155,10 @@ export function useCatalog() {
   const [problem, setProblem] = useState("");
   const [cache, setCache] = useState<CatalogCache>({});
   const [records, setRecords] = useState<Records>();
+  const [recordsTransaction, setRecordsTransaction] = useState<TransactionState>("unknown");
+  const [recordsNotice, setRecordsNotice] = useState("");
+  const [editPending, setEditPending] = useState(false);
+  const recordCommandActive = useRef(false);
   const recordsGeneration = useRef(0);
   const pages = useRef<CatalogCache>({});
   const session = useRef<bigint | undefined>(undefined);
@@ -135,11 +170,14 @@ export function useCatalog() {
     pages.current = {};
     setCache(pages.current);
     setDatabase(undefined);
-    closeRecords();
+    recordsGeneration.current++;
+    setRecords(undefined);
+    setRecordsTransaction("unknown");
+    setEditPending(false);
   }
 
   useEffect(() => {
-    const loss = () => { invalidate(); setProblem(messages.unauthorized); };
+    const loss = () => { invalidate(); setProblem(recordCommandActive.current ? messages.editUnknown : messages.unauthorized); };
     window.addEventListener("oxidex-renderer-lost", loss);
     return () => { window.removeEventListener("oxidex-renderer-lost", loss); generation.current++; };
   }, []);
@@ -220,22 +258,95 @@ export function useCatalog() {
   }
 
   function closeRecords() {
+    if (recordsTransaction === "inTransaction" || recordsTransaction === "failedTransaction" || active.current) return;
     recordsGeneration.current++;
     setRecords(undefined);
   }
 
   function browse(table: Table, index = 0) {
     const id = session.current;
-    if (active.current || !id || !database || !rendererReady()) return;
+    if (active.current || !id || !database || !rendererReady()
+      || recordsTransaction === "inTransaction" || recordsTransaction === "failedTransaction") return;
     const selection = ++recordsGeneration.current;
     const target = { schema: table.schema, name: table.name, relation: table.relation, index };
     setRecords(target);
+    setRecordsNotice("");
     run("records", async (epoch) => {
       const page = await readRecords(id, table.relation, index, () => epoch !== generation.current);
-      if (page && epoch === generation.current && selection === recordsGeneration.current) setRecords({ ...target, ...page });
+      if (page && epoch === generation.current && selection === recordsGeneration.current) {
+        if (await observeTransaction(id) !== "idle") throw new Error("catalogProtocol");
+        if (epoch !== generation.current || selection !== recordsGeneration.current) return;
+        setRecords({ ...target, ...page });
+        setRecordsTransaction("idle");
+      }
+    });
+  }
+
+  function changeRecords(command: TransactionCommand | RecordChange) {
+    const id = session.current;
+    if (!id || !records || rendererPolicy()?.readOnly || active.current || recordsTransaction === "unknown") return;
+    const editing = typeof command !== "string";
+    if (editing && (recordsTransaction !== "inTransaction" || editPending)) return;
+    run("recordCommand", async (epoch) => {
+      recordCommandActive.current = true;
+      setRecordsNotice("");
+      let accepted = false;
+      try {
+        const frame = requireReply(await (editing ? exchange(17, id, BigInt(records.relation), command) :
+          exchange(16, id, transactionCodes[command])));
+        accepted = true;
+        const query = identity(frame, 3);
+        const reply = await collectRecords(id, query, () => epoch !== generation.current);
+        if (!reply) return;
+        const { results, terminal, status: { outcome, report } } = reply;
+        if (typeof outcome === "object" && "unknown" in outcome) throw new Error("editUnknown");
+        setRecordsTransaction(report.session === "retired" ? "unknown" : report.transaction);
+        if (report.sqlstate === "42501" || report.sqlstate === "25006") {
+          setRecordsNotice("PostgreSQL denied permission to update the record.");
+          return;
+        }
+        if (outcome !== "succeeded") {
+          const code = typeof outcome === "object" && "failed" in outcome ? outcome.failed : "";
+          setRecordsNotice(messages[code] ?? "PostgreSQL did not complete the record command.");
+          return;
+        }
+        recordCommandActive.current = false;
+        if (editing) {
+          const count = results.completed[0]?.driverCount;
+          if (!terminal.deliveryComplete || (count !== "0" && count !== "1")) throw new Error("editUnknown");
+          setEditPending(true);
+          setRecordsNotice(count === "1" ? "Update pending. Commit or Rollback." :
+            "Record conflict. The row changed, was removed, or the update was suppressed. Finish the transaction to reload.");
+        } else if (command !== "Begin") {
+          setEditPending(false);
+          const notice = command === "Commit" ? "Transaction committed." : "Transaction rolled back.";
+          setRecordsNotice(notice);
+          const { schema, name, relation, index } = records;
+          const target = { schema, name, relation, index };
+          setRecords(target);
+          try {
+            const page = await readRecords(id, relation, index, () => epoch !== generation.current);
+            if (page && epoch === generation.current) setRecords({ ...target, ...page });
+          } catch {
+            if (epoch === generation.current) setRecordsNotice(`${notice} The page could not be reloaded.`);
+          }
+        }
+      } catch (error) {
+        if (epoch !== generation.current) return;
+        const code = error instanceof Error ? error.message : "";
+        if (accepted || error instanceof TransportLost || ["unavailable", "shutdown", "transport", "timeout", "protocol"].includes(code)) {
+          setRecordsTransaction("unknown");
+          setRecordsNotice(messages.editUnknown);
+        } else {
+          setRecordsNotice(messages[code] ?? "The record command could not be started.");
+        }
+      } finally {
+        recordCommandActive.current = false;
+      }
     });
   }
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, problem, cache, candidates, refresh, disconnect, load, records, browse, closeRecords };
+  return { database, connected, loading, problem, cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
+    recordsTransaction, recordsNotice, editPending, changeRecords };
 }

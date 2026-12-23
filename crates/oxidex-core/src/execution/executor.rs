@@ -31,6 +31,7 @@ mod browse;
 enum Work {
     Sql(Sql),
     TablePage { relation: u32, page: u32 },
+    EditRecord(RecordEdit),
 }
 
 struct Finish {
@@ -247,6 +248,31 @@ impl SessionManager {
         )
     }
 
+    pub fn edit_record(
+        &self,
+        session: crate::SessionId,
+        edit: RecordEdit,
+    ) -> Result<ExecutionStream, ExecutionError> {
+        if edit.relation == 0
+            || edit.column <= 0
+            || edit.version.is_empty()
+            || edit.version.len() > 8192
+            || edit.version.contains('\0')
+            || edit
+                .value
+                .as_ref()
+                .is_some_and(|value| value.len() > 8192 || value.contains('\0'))
+        {
+            return Err(ExecutionError::InvalidParameters);
+        }
+        self.start(
+            session,
+            RequestId(std::num::NonZeroU64::MIN),
+            ExecutionOptions::new(Duration::from_secs(5), 1, 262144, 1)?,
+            Work::EditRecord(edit),
+        )
+    }
+
     fn start(
         &self,
         session: crate::SessionId,
@@ -390,6 +416,10 @@ async fn run(guard: &ExecutionGuard, work: Work, output: &mut Output, finish: &m
                     Err(error) => Err(error),
                 }
             }
+            Work::EditRecord(edit) => match browse::update(guard, edit, output, report).await {
+                Ok(count) => output.complete(count).await,
+                Err(error) => Err(error),
+            },
         }
     };
     let mut sync = true;

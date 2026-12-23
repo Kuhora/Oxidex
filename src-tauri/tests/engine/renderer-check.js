@@ -319,7 +319,8 @@ void (async () => {
     for (const id of ["sql", "sql-1", "sql-2", "sql-3"]) {
       set(id, "SELECT n, repeat('x', 350000) FROM generate_series(1,11) AS n ORDER BY n");
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await wait(() => panels.every((panel) => !button("Run query", panel).disabled &&
+      panel.querySelector(".sql-highlight")?.textContent.includes("generate_series(1,11)")));
     for (const panel of panels) button("Run query", panel).click();
     await wait(() => panels.every((panel) => {
       const retained = panel.querySelector("[data-retained-bytes]");

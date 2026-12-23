@@ -50,6 +50,23 @@ void (async () => {
     await click("Close records", dialog);
     await wait(() => !dialog.isConnected);
   }
+  async function recordStep(step) {
+    location.hash = `catalog-edit-${step}`;
+    await wait(() => window.fixtureEditStep === step);
+  }
+  async function changeNote(dialog, row, value, outcome) {
+    await click("Begin", dialog);
+    await settled();
+    if (button("Close records", dialog)?.disabled !== true) throw new Error("open record transaction could be closed");
+    dialog.querySelectorAll("tbody tr")[row].cells[1].click();
+    if (!button("Edit cell", dialog).disabled) throw new Error("primary key was editable");
+    dialog.querySelectorAll("tbody tr")[row].cells[2].click();
+    await click("Edit cell", dialog);
+    set("record-value", value);
+    await click("Apply change", dialog);
+    await wait(() => dialog.textContent.includes(outcome));
+    await settled();
+  }
   async function sample(name) {
     location.hash = `catalog-sample-${name}`;
     await wait(() => window.fixtureCatalogSample === name);
@@ -188,6 +205,68 @@ void (async () => {
       await closeRecords(preview);
     }
     if (text("db-state") !== "Disconnected") throw new Error("record browsing opened an editor session");
+    stage = "edit-open";
+    const editable = await records(await show("table", "editable_records", sales));
+    if (!button("Edit cell", editable).disabled) throw new Error("record editing enabled outside a transaction");
+    if (restricted) {
+      stage = "edit-permission";
+      await changeNote(editable, 1, "denied", "PostgreSQL denied permission");
+      if (!button("Commit", editable).disabled) throw new Error("commit enabled after denied write");
+      await click("Rollback", editable);
+      await wait(() => editable.textContent.includes("protected"));
+      await settled();
+    } else {
+      location.hash = "catalog-hold-edit-connection";
+      await wait(() => window.fixtureCatalogHeld);
+      stage = "edit-out-of-range";
+      await click("Begin", editable);
+      await settled();
+      editable.querySelector("tbody tr").cells[3].click();
+      await click("Edit cell", editable);
+      set("record-value", "32768");
+      await click("Apply change", editable);
+      await wait(() => editable.textContent.includes("without loss"));
+      await click("Rollback", editable);
+      await settled();
+      stage = "edit-commit";
+      await changeNote(editable, 0, "committed ' value", "Update pending");
+      await recordStep("before-commit");
+      await click("Commit", editable);
+      await wait(() => editable.textContent.includes("committed ' value"));
+      await recordStep("after-commit");
+      stage = "edit-rollback";
+      await changeNote(editable, 0, "discarded", "Update pending");
+      await click("Rollback", editable);
+      await wait(() => editable.textContent.includes("Transaction rolled back"));
+      await recordStep("after-rollback");
+      stage = "edit-conflict";
+      await click("Begin", editable);
+      await settled();
+      await recordStep("concurrent");
+      editable.querySelector("tbody tr").cells[2].click();
+      await click("Edit cell", editable);
+      set("record-value", "overwrite");
+      await click("Apply change", editable);
+      await wait(() => editable.textContent.includes("Record conflict"));
+      await click("Rollback", editable);
+      await wait(() => editable.textContent.includes("concurrent"));
+      await recordStep("after-conflict");
+      stage = "edit-deleted";
+      await click("Begin", editable);
+      await settled();
+      await recordStep("delete");
+      editable.querySelector("tbody tr").cells[2].click();
+      await click("Edit cell", editable);
+      set("record-value", "restore deleted row");
+      await click("Apply change", editable);
+      await wait(() => editable.textContent.includes("Record conflict"));
+      await click("Rollback", editable);
+      await wait(() => editable.querySelectorAll("tbody tr").length === 1);
+      await recordStep("after-delete");
+      location.hash = "catalog-release-edit-connection";
+      await wait(() => !window.fixtureCatalogHeld);
+    }
+    await closeRecords(editable);
     if (restricted) {
       stage = "privileges";
       if (item("schema", "catalog_hidden") || item("table", "no_reader_access", warehouse) || item("column", "private_note", sameName)) {

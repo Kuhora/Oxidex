@@ -165,6 +165,7 @@ td i { color: var(--color-muted); }
 .table-records { width: min(900px, calc(100vw - 32px)); }
 .table-records[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 8px; max-height: calc(100dvh - 32px); }
 .table-records header { justify-content: space-between; overflow-wrap: anywhere; }
+.record-edit textarea { display: block; border: 1px solid var(--color-divider); border-radius: 3px; background: var(--color-canvas); padding: 4px 6px; }
 .history-list { display: grid; gap: 4px; margin-block: 8px; }
 .query-history :is(input, select, textarea) { color: var(--color-ink); background: var(--color-canvas); border: 1px solid var(--color-divider); border-radius: 3px; padding: 4px 6px; }
 .query-history input[type="number"] { width: 58px; }

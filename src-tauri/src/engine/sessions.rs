@@ -2,7 +2,8 @@ use oxidex_core::{
     ProfileId, SessionId, SessionManager, SessionState,
     execution::{
         ExecutionEvent, ExecutionEventKind, ExecutionOptions, ExecutionReport, ExecutionRequest,
-        ExecutionStream, RequestId, SessionDisposition, Sql, TextInterpretation, TransactionState,
+        ExecutionStream, RecordEdit, RequestId, SessionDisposition, Sql, TextInterpretation,
+        TransactionState,
     },
 };
 use oxidex_desktop::{
@@ -60,6 +61,7 @@ mod tests {
                 Session {
                     document: 1,
                     catalog: false,
+                    catalog_writes: false,
                     profile: 1,
                     core_profile,
                     id,
@@ -124,6 +126,7 @@ mod tests {
             Session {
                 document: 1,
                 catalog: false,
+                catalog_writes: false,
                 profile: 1,
                 core_profile,
                 id,
@@ -163,6 +166,7 @@ mod tests {
                 Session {
                     document: if serial == 4 { 2 } else { 1 },
                     catalog: false,
+                    catalog_writes: false,
                     profile: 1,
                     core_profile,
                     id,
@@ -179,6 +183,7 @@ mod tests {
             Session {
                 document: 2,
                 catalog: false,
+                catalog_writes: false,
                 profile: 1,
                 core_profile,
                 id: manager.create_session(core_profile).unwrap(),
@@ -219,6 +224,7 @@ mod tests {
             Session {
                 document: 1,
                 catalog: false,
+                catalog_writes: false,
                 profile: 1,
                 core_profile,
                 id,
@@ -247,11 +253,20 @@ mod tests {
 struct Session {
     document: u64,
     catalog: bool,
+    catalog_writes: bool,
     profile: u64,
     core_profile: ProfileId,
     id: SessionId,
     transition: Transition,
     query: Option<Query>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditInput {
+    column: i16,
+    version: String,
+    value: serde_json::Value,
 }
 
 struct Query {
@@ -558,6 +573,7 @@ impl Registry {
                 }
                 let config = ipc::native_config(config, profile)?;
                 let catalog = matches!(op, SessionOp::OpenCatalog { .. });
+                let catalog_writes = catalog && !config.read_only();
                 let config = if catalog {
                     config.for_catalog()
                 } else {
@@ -593,6 +609,7 @@ impl Registry {
                     Session {
                         document,
                         catalog,
+                        catalog_writes,
                         profile,
                         core_profile,
                         id,
@@ -609,7 +626,7 @@ impl Registry {
                 let entry = self
                     .sessions
                     .get(&session)
-                    .filter(|entry| entry.document == document && !entry.catalog)
+                    .filter(|entry| entry.document == document)
                     .ok_or(PublicError::Unauthorized)?;
                 let state =
                     if entry.query.is_none() && matches!(entry.transition, Transition::Ready) {
@@ -621,6 +638,7 @@ impl Registry {
             }
             SessionOp::Execute { session, .. }
             | SessionOp::Browse { session, .. }
+            | SessionOp::EditRecord { session, .. }
             | SessionOp::Transaction { session, .. } => {
                 let full = self
                     .sessions
@@ -643,18 +661,49 @@ impl Registry {
                 if full || entry.query.is_some() || !matches!(entry.transition, Transition::Ready) {
                     return Err(PublicError::Busy);
                 }
+                let current = self.manager.transaction_state(entry.id);
+                use TransactionState::{FailedTransaction, Idle, InTransaction};
                 let stream = match op {
-                    SessionOp::Execute { request, .. } => self
+                    SessionOp::Execute { request, .. } if !entry.catalog || current == Idle => self
                         .manager
                         .execute(ipc::native_execution(request, session, entry.id)?)?,
-                    SessionOp::Browse { relation, page, .. } if entry.catalog => {
+                    SessionOp::Browse { relation, page, .. }
+                        if entry.catalog && current == Idle =>
+                    {
                         self.manager.browse_table(entry.id, relation, page)?
                     }
-                    SessionOp::Transaction { action, .. } if !entry.catalog => {
-                        let current = self.manager.transaction_state(entry.id);
+                    SessionOp::EditRecord {
+                        relation, request, ..
+                    } if entry.catalog_writes && current == InTransaction => {
+                        let EditInput {
+                            column,
+                            version,
+                            value,
+                        } = serde_json::from_slice(request)
+                            .map_err(|_| PublicError::InvalidInput)?;
+                        let value = match value {
+                            serde_json::Value::Null => None,
+                            serde_json::Value::String(value) => Some(value),
+                            _ => return Err(PublicError::InvalidInput),
+                        };
+                        self.manager.edit_record(
+                            entry.id,
+                            RecordEdit {
+                                relation,
+                                column,
+                                version,
+                                value,
+                            },
+                        )?
+                    }
+                    SessionOp::Transaction { action, .. }
+                        if !entry.catalog || entry.catalog_writes =>
+                    {
                         use TransactionAction::{Begin, Commit, Rollback};
-                        use TransactionState::{FailedTransaction, Idle, InTransaction};
                         let sql = match (action, current) {
+                            (Begin, Idle) if entry.catalog => {
+                                "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"
+                            }
                             (Begin, Idle) => "BEGIN",
                             (Commit, InTransaction) => "COMMIT",
                             (Rollback, InTransaction | FailedTransaction) => "ROLLBACK",

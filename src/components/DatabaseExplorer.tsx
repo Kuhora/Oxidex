@@ -1,11 +1,14 @@
 import { ChevronRight, Columns3, Database, Eye, Folder, FolderTree, KeyRound, RefreshCw, Table2, Unplug, X } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { catalogKey, roots } from "../catalog-model";
+import { catalogKey, catalogText, roots } from "../catalog-model";
 import type { CatalogAddress, CatalogItem } from "../catalog-model";
-import { recordsPageSize, type useCatalog } from "./useCatalog";
+import { recordsPageSize, type RecordChange, type useCatalog } from "./useCatalog";
 import { quoteIdentifier } from "../sql-workspace";
 import { Grid } from "./ResultsPanel";
+import { TransactionControls } from "./QueryControls";
+import { rendererPolicy } from "../renderer-transport";
+import { valueText } from "../result-model";
 
 type Catalog = ReturnType<typeof useCatalog>;
 
@@ -72,31 +75,70 @@ function Relation({ item, schema, catalog }: { item: Extract<CatalogItem, { kind
 
 function TableRecords({ catalog, records }: { catalog: Catalog; records: NonNullable<Catalog["records"]> }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const [draft, setDraft] = useState<{ change: RecordChange; text: string; name: string }>();
   useEffect(() => {
     const modal = dialog.current;
     modal?.showModal();
     return () => modal?.close();
   }, []);
   const { index, set, ordered, next } = records;
-  const loading = catalog.loading === "records";
+  const loading = Boolean(catalog.loading);
+  const policy = rendererPolicy();
+  const writable = policy?.readOnly === false;
+  const transaction = catalog.recordsTransaction;
+  const editing = transaction === "inTransaction" && !catalog.editPending && !loading;
+  const navigation = transaction === "idle" && !loading;
+  const closable = !loading && transaction !== "inTransaction" && transaction !== "failedTransaction";
+  function edit(row: number, column: number) {
+    const target = records.columns?.[column];
+    const version = records.versions?.[row];
+    if (!editing || !target?.columnId || target.tableOid !== records.relation || !version?.columns.includes(target.columnId)) return;
+    const value = set?.rows[row]?.[column];
+    if (value === undefined || (value && "undecodable" in value)) return;
+    let text: string;
+    try {
+      text = value === null ? "" : target.oid === 25 ? catalogText(value, 8192) : valueText(value);
+    } catch { return; }
+    if (text.includes("\r") || new TextEncoder().encode(text).length > 8192) return;
+    const change = { column: target.columnId, version: version.token, value: value === null ? null : text };
+    return () => setDraft({ change, text, name: set?.columns[column]?.name ?? "Value" });
+  }
   return <dialog ref={dialog} className="sql-warning table-records" aria-labelledby="records-title"
+    onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}
     onCancel={(event) => { event.preventDefault(); catalog.closeRecords(); }}>
     <header className="history-line">
       <h2 id="records-title">{[records.schema, records.name].map(quoteIdentifier).join(".")}</h2>
-      <button type="button" className="action" onClick={catalog.closeRecords}>Close records</button>
+      {policy?.production && <span className="production-context">Production database</span>}
+      <button type="button" className="action" disabled={!closable} onClick={catalog.closeRecords}>Close records</button>
     </header>
     <div className="history-line" role="group" aria-label="Record pages">
-      <button type="button" className="action" disabled={loading || !ordered || index === 0}
+      <button type="button" className="action" disabled={!navigation || !ordered || index === 0}
         onClick={() => catalog.browse(records, index - 1)}>Previous page</button>
       <span>Page {index + 1}</span>
-      <button type="button" className="action" disabled={loading || !next}
+      <button type="button" className="action" disabled={!navigation || !next}
         onClick={() => catalog.browse(records, index + 1)}>Next page</button>
+      {writable && ordered && <TransactionControls
+        state={loading || (transaction === "idle" && !records.versions?.some((version) => version?.columns.length)) ? "unknown" : transaction}
+        change={(command) => { setDraft(undefined); catalog.changeRecords(command); }} />}
     </div>
     <div className="result-content" aria-busy={loading}>
-      <span role="status">{loading ? "Loading records…" : catalog.problem || (set && (ordered ?
+      <span role="status">{loading ? (catalog.loading === "records" ? "Loading records…" : "Running record command…") : catalog.recordsNotice || catalog.problem || (set && (ordered ?
         (set.rows.length ? "" : "No records on this page.") :
         (set.rows.length ? "Preview only. No supported primary-key order." : "No records. No supported primary-key order.")))}</span>
-      {set && <Grid key={index} set={set} tableId="record-table" rowOffset={index * recordsPageSize} label="Table records" />}
+      {draft && editing && <form className="history-line record-edit" onSubmit={(event) => {
+        event.preventDefault();
+        catalog.changeRecords({ ...draft.change, value: draft.change.value === null ? null : draft.text });
+        setDraft(undefined);
+      }}>
+        <label>{draft.name} <textarea id="record-value" aria-label="Record value" maxLength={8192} disabled={draft.change.value === null}
+          value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })} /></label>
+        <label><input type="checkbox" checked={draft.change.value === null} onChange={(event) => setDraft({ ...draft,
+          change: { ...draft.change, value: event.target.checked ? null : draft.text } })} /> Set NULL</label>
+        <button type="submit" className="action">Apply change</button>
+        <button type="button" className="action" onClick={() => setDraft(undefined)}>Cancel edit</button>
+      </form>}
+      {set && <Grid key={index} set={set} tableId="record-table" rowOffset={index * recordsPageSize} label="Table records"
+        edit={writable && ordered ? edit : undefined} />}
     </div>
   </dialog>;
 }

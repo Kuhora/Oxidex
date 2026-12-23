@@ -29,6 +29,8 @@ SELECT (i - 1) / 32, i, CASE WHEN i <> 1 THEN i + 0.1250 END
 FROM generate_series(67, 1, -1) AS g(i);
 CREATE TABLE "Sales Ω".records_without_key (id integer);
 INSERT INTO "Sales Ω".records_without_key SELECT 1 FROM generate_series(1, 67);
+CREATE TABLE "Sales Ω".editable_records (id bigint PRIMARY KEY, note text NOT NULL, quantity smallint NOT NULL);
+INSERT INTO "Sales Ω".editable_records VALUES (1, 'initial', 7), (2, 'protected', 5);
 CREATE TABLE warehouse.no_reader_access (id integer);
 CREATE TABLE catalog_hidden.secret (id integer);
 CREATE TABLE public.committed_catalog_fixture (id integer);
@@ -44,4 +46,5 @@ FROM generate_series(1,34) AS g(i) \gexec
 
 GRANT USAGE ON SCHEMA "Sales Ω", warehouse, catalog_empty TO oxidex_catalog_reader;
 GRANT SELECT ON "Sales Ω"."Orders", "Sales Ω"."Monthly ∑" TO oxidex_catalog_reader;
+GRANT SELECT ON "Sales Ω".editable_records TO oxidex_catalog_reader;
 GRANT SELECT (id) ON warehouse."Orders" TO oxidex_catalog_reader;

@@ -9,7 +9,10 @@ import { Splitter } from "./Splitter";
 const rowPageSize = 32;
 const columnPageSize = 24;
 
-export function Grid({ set, tableId, rowOffset = 0, label = "Query result" }: { set: ResultSet; tableId: string; rowOffset?: number; label?: string }) {
+export function Grid({ set, tableId, rowOffset = 0, label = "Query result", edit }: {
+  set: ResultSet; tableId: string; rowOffset?: number; label?: string;
+  edit?: (row: number, column: number) => (() => void) | undefined;
+}) {
   const [rowPage, setRowPage] = useState(0);
   const [columnPage, setColumnPage] = useState(0);
   const [selected, setSelected] = useState({ row: 0, column: 0, wholeRow: false });
@@ -23,6 +26,7 @@ export function Grid({ set, tableId, rowOffset = 0, label = "Query result" }: { 
   const tableWidth = columns.reduce((sum, _, index) => sum + (widths[columnStart + index] ?? 156), 42);
   const row = set.rows[selected.row];
   const cell = row?.[selected.column];
+  const editCell = selected.wholeRow ? undefined : edit?.(selected.row, selected.column);
 
   function selectionText(): string | undefined {
     if (!row) return undefined;
@@ -71,6 +75,7 @@ export function Grid({ set, tableId, rowOffset = 0, label = "Query result" }: { 
   return <div className="grid-results" onCopy={onCopy}>
     <div className="result-controls" role="group" aria-label="Result navigation">
       <button type="button" className="action" onClick={copy} disabled={!row}>{selected.wholeRow ? "Copy row" : "Copy cell"}</button>
+      {edit && <button type="button" className="action" onClick={editCell} disabled={!editCell}>Edit cell</button>}
       {set.rows.length > rowPageSize && <>
         <button type="button" className="action" aria-label="Previous rows" disabled={rowPage === 0} onClick={() => page(rowPage - 1, columnPage)}><ChevronLeft size={14} aria-hidden="true" /></button>
         <span>Rows {rowStart + 1}–{rowStart + rows.length}</span>

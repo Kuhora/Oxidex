@@ -777,8 +777,68 @@ fn check_catalog(view: &WebviewWindow, engine: &Engine, fixture: &PostgresFixtur
                     .unwrap();
             }
             match marker {
+                "catalog-edit-before-commit"
+                | "catalog-edit-after-commit"
+                | "catalog-edit-after-rollback"
+                | "catalog-edit-concurrent"
+                | "catalog-edit-after-conflict"
+                | "catalog-edit-delete"
+                | "catalog-edit-after-delete" => {
+                    let session = holder.expect("second PostgreSQL session");
+                    let current_note = match marker {
+                        "catalog-edit-before-commit" => serde_json::json!({"text": "initial"}),
+                        "catalog-edit-after-commit" | "catalog-edit-after-rollback" => {
+                            serde_json::json!({"text": "committed ' value"})
+                        }
+                        "catalog-edit-delete" | "catalog-edit-after-delete" => {
+                            serde_json::Value::Null
+                        }
+                        _ => serde_json::json!({"text": "concurrent"}),
+                    };
+                    let change = match marker {
+                        "catalog-edit-concurrent" => Some(
+                            "UPDATE \"Sales Ω\".editable_records SET note = 'concurrent' WHERE id = 1",
+                        ),
+                        "catalog-edit-delete" => {
+                            Some("DELETE FROM \"Sales Ω\".editable_records WHERE id = 1")
+                        }
+                        _ => None,
+                    };
+                    if let Some(sql) = change {
+                        let (_, terminal, _) =
+                            execute_sql(engine, session, serde_json::json!({"script": sql}), 5000);
+                        assert_eq!(terminal["outcome"], "succeeded");
+                    }
+                    let (row, terminal, _) = execute_sql(
+                        engine,
+                        session,
+                        serde_json::json!({
+                            "statement": {
+                                "text": "SELECT (SELECT note FROM \"Sales Ω\".editable_records WHERE id = 1) IS NOT DISTINCT FROM $1::text",
+                                "parameters": [current_note]
+                            }
+                        }),
+                        5000,
+                    );
+                    assert_eq!(terminal["outcome"], "succeeded");
+                    assert_eq!(row.unwrap()[0]["bool"], true);
+                    if marker == "catalog-edit-after-delete" {
+                        let (_, terminal, _) = execute_sql(
+                            engine,
+                            session,
+                            serde_json::json!({
+                                "script": "INSERT INTO \"Sales Ω\".editable_records VALUES (1, 'initial', 7)"
+                            }),
+                            5000,
+                        );
+                        assert_eq!(terminal["outcome"], "succeeded");
+                    }
+                    let step = marker.strip_prefix("catalog-edit-").unwrap();
+                    view.eval(format!("window.fixtureEditStep = {step:?}"))
+                        .unwrap();
+                }
                 "catalog-capture" => capture_workspace(view, captures.as_ref().unwrap()),
-                "catalog-hold-connection" => {
+                "catalog-hold-connection" | "catalog-hold-edit-connection" => {
                     let session = fixture.open(engine, 1, 1, &fixture.password);
                     assert_eq!(
                         wait_for_session(engine, 1, session),
@@ -787,7 +847,7 @@ fn check_catalog(view: &WebviewWindow, engine: &Engine, fixture: &PostgresFixtur
                     holder = Some(session);
                     view.eval("window.fixtureCatalogHeld = true").unwrap();
                 }
-                "catalog-release-connection" => {
+                "catalog-release-connection" | "catalog-release-edit-connection" => {
                     let session = holder.take().unwrap();
                     assert_eq!(
                         engine.session(1, SessionOp::Close { session }).unwrap(),
