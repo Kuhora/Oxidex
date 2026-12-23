@@ -59,6 +59,7 @@ mod tests {
                 7,
                 Session {
                     document: 1,
+                    catalog: false,
                     profile: 1,
                     core_profile,
                     id,
@@ -122,6 +123,7 @@ mod tests {
             1,
             Session {
                 document: 1,
+                catalog: false,
                 profile: 1,
                 core_profile,
                 id,
@@ -160,6 +162,7 @@ mod tests {
                 serial,
                 Session {
                     document: if serial == 4 { 2 } else { 1 },
+                    catalog: false,
                     profile: 1,
                     core_profile,
                     id,
@@ -175,6 +178,7 @@ mod tests {
             5,
             Session {
                 document: 2,
+                catalog: false,
                 profile: 1,
                 core_profile,
                 id: manager.create_session(core_profile).unwrap(),
@@ -214,6 +218,7 @@ mod tests {
             1,
             Session {
                 document: 1,
+                catalog: false,
                 profile: 1,
                 core_profile,
                 id,
@@ -241,6 +246,7 @@ mod tests {
 
 struct Session {
     document: u64,
+    catalog: bool,
     profile: u64,
     core_profile: ProfileId,
     id: SessionId,
@@ -551,7 +557,8 @@ impl Registry {
                     return Err(PublicError::LimitExceeded);
                 }
                 let config = ipc::native_config(config, profile)?;
-                let config = if matches!(op, SessionOp::OpenCatalog { .. }) {
+                let catalog = matches!(op, SessionOp::OpenCatalog { .. });
+                let config = if catalog {
                     config.for_catalog()
                 } else {
                     config
@@ -585,6 +592,7 @@ impl Registry {
                     serial,
                     Session {
                         document,
+                        catalog,
                         profile,
                         core_profile,
                         id,
@@ -594,7 +602,7 @@ impl Registry {
                 );
                 Ok(SessionReply::Opening(serial))
             }
-            SessionOp::Execute { session, request } => {
+            SessionOp::Execute { session, .. } | SessionOp::Browse { session, .. } => {
                 let full = self
                     .sessions
                     .values()
@@ -616,8 +624,15 @@ impl Registry {
                 if full || entry.query.is_some() || !matches!(entry.transition, Transition::Ready) {
                     return Err(PublicError::Busy);
                 }
-                let request = ipc::native_execution(request, session, entry.id)?;
-                let stream = self.manager.execute(request).map_err(PublicError::from)?;
+                let stream = match op {
+                    SessionOp::Execute { request, .. } => self
+                        .manager
+                        .execute(ipc::native_execution(request, session, entry.id)?)?,
+                    SessionOp::Browse { relation, page, .. } if entry.catalog => {
+                        self.manager.browse_table(entry.id, relation, page)?
+                    }
+                    _ => return Err(PublicError::Unauthorized),
+                };
                 let id = stream.query_id().get();
                 entry.query = Some(Query {
                     stream,

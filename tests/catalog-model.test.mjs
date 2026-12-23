@@ -11,7 +11,7 @@ test("paging continues past the retention limit and keeps the active schema visi
   let cache = { "schemas:0": { items: [{ key: 1, name: "public", kind: "schema" }] } };
   let sawEviction = false;
   for (let after = 0; after < 544; after += 32) {
-    const rows = Array.from({ length: 33 }, (_, i) => [id(after + i + 1), text(`table_${after + i + 1}`), text("table")]);
+    const rows = Array.from({ length: 33 }, (_, i) => [id(after + i + 1), text(`table_${after + i + 1}`), text("table"), { bool: true }]);
     const retained = retainCatalogPage(cache, address, catalogPage("relations", rows, after));
     cache = retained.cache;
     sawEviction ||= retained.evicted;

@@ -16,7 +16,8 @@ WHERE n.oid > $1::bigint::oid
 ORDER BY n.oid LIMIT $2::bigint"#;
 const RELATIONS: &str = r#"
 SELECT c.oid::bigint, c.relname::text,
-       CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END::text
+       CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END::text,
+       c.relkind = 'r'
 FROM pg_catalog.pg_class AS c
 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
 WHERE c.relnamespace = $1::bigint::oid AND c.oid > $2::bigint::oid

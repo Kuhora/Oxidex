@@ -651,6 +651,10 @@ The Windows grant owns the production and read-only flags. The protected mailbox
 
 The Database Explorer opens a dedicated session under the same grant and quotas when the user first loads the database. Its native mailbox operations carry an object scope and cursor. The host supplies fixed, prepared catalog queries, and the engine starts the session with read-only transactions. Editor SQL cannot target that session through the mailbox. The bounded renderer cache also provides local identifier suggestions. See the [4.5 review](sprint-04-task-4.5-review.md).
 
+Table browsing uses that same Explorer session and accepts a PostgreSQL relation OID and a page number through the protected mailbox. The engine resolves the relation, takes an access-share lock, rechecks its identity and streams typed rows inside a read-only transaction. The database enforces SELECT permissions and row-level security. Browse requests and results stay out of query history.
+
+Each page displays up to 32 rows. The engine fetches one extra row to detect a next page when a valid, immediate primary key supplies a compatible default B-tree order. Other ordinary tables offer a single preview. Reads address the exact table, including a leaf partition, and exclude descendants. Views, foreign tables and partitioned parents are outside this delivery. Each page uses a fresh snapshot, so concurrent writes can shift rows across offset boundaries. The existing result grid displays only complete pages within the result budget.
+
 References: [React state](https://react.dev/learn/managing-state), [TypeScript strict mode](https://www.typescriptlang.org/tsconfig/strict.html), [Vite](https://vite.dev/guide/), [Tailwind CSS](https://tailwindcss.com/docs/installation/using-vite), [shadcn/ui](https://ui.shadcn.com/docs), [Lucide](https://lucide.dev/guide/), [Monaco Editor](https://microsoft.github.io/monaco-editor/), [TanStack Table](https://tanstack.com/table/latest), [TanStack Virtual](https://tanstack.com/virtual/latest), [Zustand](https://zustand.docs.pmnd.rs/).
 
 ## Local storage and delivery

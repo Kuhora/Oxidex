@@ -18,6 +18,17 @@ CREATE TABLE "Sales Ω"."Orders" (
     destination bigint CONSTRAINT sales_fk REFERENCES warehouse."Orders" (id)
 );
 CREATE VIEW "Sales Ω"."Monthly ∑" AS SELECT "Order ""ref", "cód Ref" FROM "Sales Ω"."Orders";
+CREATE TABLE "Sales Ω"."Records ""Ω" (
+    group_id integer,
+    "Item ""ref" integer,
+    amount numeric(20,4),
+    PRIMARY KEY (group_id, "Item ""ref") INCLUDE (amount)
+);
+INSERT INTO "Sales Ω"."Records ""Ω"
+SELECT (i - 1) / 32, i, CASE WHEN i <> 1 THEN i + 0.1250 END
+FROM generate_series(67, 1, -1) AS g(i);
+CREATE TABLE "Sales Ω".records_without_key (id integer);
+INSERT INTO "Sales Ω".records_without_key SELECT 1 FROM generate_series(1, 67);
 CREATE TABLE warehouse.no_reader_access (id integer);
 CREATE TABLE catalog_hidden.secret (id integer);
 CREATE TABLE public.committed_catalog_fixture (id integer);

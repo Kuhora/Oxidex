@@ -10,6 +10,7 @@ use crate::{SessionManager, session::ExecutionGuard};
 pub(super) enum Failure {
     Driver(tokio_postgres::Error),
     InvalidParameters,
+    Unsupported,
     Protocol,
     Stopped,
     BeforeSubmission(CancelOrigin),
@@ -23,6 +24,14 @@ impl From<tokio_postgres::Error> for Failure {
 }
 
 pub(super) type Step = Result<(), Failure>;
+
+#[path = "browse.rs"]
+mod browse;
+
+enum Work {
+    Sql(Sql),
+    TablePage { relation: u32, page: u32 },
+}
 
 struct Finish {
     report: ExecutionReport,
@@ -203,27 +212,58 @@ impl SessionManager {
     /// Admit immediately or return a sanitized error. The producer owns the
     /// exclusive session guard until protocol completion or retirement.
     pub fn execute(&self, request: ExecutionRequest) -> Result<ExecutionStream, ExecutionError> {
-        logging::require_filter()?;
         let sql = match &request.sql {
             Sql::Statement { sql, .. } | Sql::Script(sql) => sql,
         };
         if sql.len() > MAX_BYTES || sql.contains('\0') {
             return Err(ExecutionError::InvalidSql);
         }
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|_| ExecutionError::RuntimeUnavailable)?;
         if let Sql::Statement { parameters, .. } = &request.sql {
             codec::validate_parameters(parameters)?;
         }
-        let (guard, closing) =
-            self.admit_execution(request.session_id, request.options.timeout())?;
+        self.start(
+            request.session_id,
+            request.request_id,
+            request.options,
+            Work::Sql(request.sql),
+        )
+    }
+
+    /// Read one page on the existing Explorer session.
+    pub fn browse_table(
+        &self,
+        session: crate::SessionId,
+        relation: u32,
+        page: u32,
+    ) -> Result<ExecutionStream, ExecutionError> {
+        if relation == 0 {
+            return Err(ExecutionError::Unsupported);
+        }
+        self.start(
+            session,
+            RequestId(std::num::NonZeroU64::MIN),
+            ExecutionOptions::new(Duration::from_secs(5), browse::PAGE_SIZE + 1, 262144, 16)?,
+            Work::TablePage { relation, page },
+        )
+    }
+
+    fn start(
+        &self,
+        session: crate::SessionId,
+        request_id: RequestId,
+        options: ExecutionOptions,
+        work: Work,
+    ) -> Result<ExecutionStream, ExecutionError> {
+        logging::require_filter()?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| ExecutionError::RuntimeUnavailable)?;
+        let (guard, closing) = self.admit_execution(session, options.timeout())?;
         let signals = guard.control.subscribe();
         let query_id = guard.query;
-        let request_id = request.request_id;
         let (tx, events) = mpsc::channel(1);
         let (done, completion) = oneshot::channel();
         let mut producer = Producer {
-            output: Output::new(tx.clone(), request.options, guard.control.clone()),
+            output: Output::new(tx.clone(), options, guard.control.clone()),
             guard: Some(guard),
             finish: Finish::interrupted(UnknownReason::ProtocolLost),
             done: Some(done),
@@ -239,7 +279,7 @@ impl SessionManager {
                     }
                 },
                 _ = tx.closed() => p.finish.outcome = ExecutionOutcome::Unknown(UnknownReason::SessionClosing),
-                safe = run(p.guard.as_ref().expect("live producer"), request.sql, &mut p.output, &mut p.finish) => p.safe = safe,
+                safe = run(p.guard.as_ref().expect("live producer"), work, &mut p.output, &mut p.finish) => p.safe = safe,
             }
         });
         Ok(ExecutionStream {
@@ -315,14 +355,14 @@ async fn fence(guard: &ExecutionGuard) -> Option<TransactionState> {
     Some(TransactionState::from_ready(result.ok()?.ok()?))
 }
 
-async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut Finish) -> bool {
+async fn run(guard: &ExecutionGuard, work: Work, output: &mut Output, finish: &mut Finish) -> bool {
     let report = &mut finish.report;
     let result = if guard.encoding_changed() {
         Err(Failure::Protocol)
     } else {
-        match &sql {
-            Sql::Statement { sql, parameters } => {
-                match statement(guard, sql, parameters, output, report).await {
+        match &work {
+            Work::Sql(Sql::Statement { sql, parameters }) => {
+                match statement(guard, sql, parameters, None, output, report).await {
                     Ok(count) => {
                         // The driver's RowStream already consumed ReadyForQuery.
                         // Shutdown can interrupt delivery without changing that evidence.
@@ -335,7 +375,7 @@ async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut
                     Err(error) => Err(error),
                 }
             }
-            Sql::Script(sql) => {
+            Work::Sql(Sql::Script(sql)) => {
                 phase(
                     guard,
                     report,
@@ -343,6 +383,12 @@ async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut
                     script(guard.client(), sql, output),
                 )
                 .await
+            }
+            Work::TablePage { relation, page } => {
+                match browse::read(guard, *relation, *page, output, report).await {
+                    Ok(count) => output.complete(count).await,
+                    Err(error) => Err(error),
+                }
             }
         }
     };
@@ -370,6 +416,7 @@ async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut
         Err(Failure::InvalidParameters) => {
             ExecutionOutcome::Failed(ExecutionError::InvalidParameters)
         }
+        Err(Failure::Unsupported) => ExecutionOutcome::Failed(ExecutionError::Unsupported),
         Err(Failure::Driver(error)) if error.as_db_error().is_some() => {
             use tokio_postgres::error::Severity;
             let db = error.as_db_error().unwrap();
@@ -422,6 +469,7 @@ async fn run(guard: &ExecutionGuard, sql: Sql, output: &mut Output, finish: &mut
         finish.outcome = confirmed;
     }
     report.delivery == CancelDelivery::NotAttempted
+        && (!matches!(work, Work::TablePage { .. }) || report.transaction == TransactionState::Idle)
         && !matches!(finish.outcome, ExecutionOutcome::Unknown(_))
 }
 
@@ -464,6 +512,7 @@ async fn statement(
     guard: &ExecutionGuard,
     sql: &str,
     parameters: &[Value],
+    relation: Option<u32>,
     output: &mut Output,
     report: &mut ExecutionReport,
 ) -> Result<Option<u64>, Failure> {
@@ -473,6 +522,15 @@ async fn statement(
         Ok(client.prepare(sql).await?)
     })
     .await?;
+    if let Some(relation) = relation
+        && prepared
+            .columns()
+            .last()
+            .and_then(|column| column.table_oid())
+            != Some(relation)
+    {
+        return Err(Failure::Unsupported);
+    }
     if prepared.params().len() != parameters.len() {
         return Err(Failure::InvalidParameters);
     }

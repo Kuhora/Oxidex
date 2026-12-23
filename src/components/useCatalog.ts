@@ -3,6 +3,8 @@ import { catalogCandidates, catalogDatabase, catalogKey, catalogLimits, catalogP
 import type { CatalogAddress, CatalogCache } from "../catalog-model";
 import type { ExecutionEvent, Field, TerminalReport } from "../ipc/results";
 import { consume, exchange, rendererReady, requireReply } from "../renderer-transport";
+import { emptyResults, receiveResult } from "../result-model";
+import type { ResultSet } from "../result-model";
 
 const tick = () => new Promise<void>((resolve) => window.setTimeout(resolve, 50));
 const opcodes = { schemas: 11, relations: 12, columns: 13, keys: 14 };
@@ -17,7 +19,15 @@ const messages: Record<string, string> = {
   readOnlyRoleRequired: "Restricted PostgreSQL login required.",
   tls: "PostgreSQL TLS verification failed.",
   authentication: "PostgreSQL authentication failed.",
+  recordsDenied: "PostgreSQL denied access to the table records.",
+  recordsIncomplete: "The page exceeded the result limits or could not be delivered in full.",
+  unsupported: "The table or its pagination order is no longer available. Refresh the Explorer and try again.",
+  recordsFailed: "The records could not be loaded.",
 };
+
+type Table = { schema: string; name: string; relation: number };
+type Records = Table & { index: number; set?: ResultSet; ordered?: boolean; next?: boolean };
+export const recordsPageSize = 32;
 
 function identity(reply: ReturnType<typeof requireReply>, tag: number) {
   if (reply.tag !== tag || reply.body.length !== 8) throw new Error("catalogProtocol");
@@ -79,12 +89,42 @@ async function readPage(id: bigint, opcode: number, scope: number, after: number
   return rows;
 }
 
+async function readRecords(id: bigint, relation: number, index: number, stale: () => boolean) {
+  const query = identity(requireReply(await exchange(15, id, (BigInt(relation) << 32n) | BigInt(index))), 3);
+  let results = emptyResults();
+  let terminal: TerminalReport | undefined;
+  await consume(id, query, () => false, stale, (text, bytes) => {
+    results = receiveResult(results, text, bytes, query);
+  }, (text) => { terminal = JSON.parse(text) as TerminalReport; });
+  if (stale()) return;
+  const status = terminal?.event.kind;
+  if (!terminal || terminal.event.queryId !== query.toString() || terminal.event.requestId !== "1"
+    || typeof status !== "object" || !("terminal" in status)) throw new Error("catalogProtocol");
+  const { report, outcome } = status.terminal;
+  if (report.session === "retired") throw new Error("catalogRetired");
+  if (report.sqlstate === "42501") throw new Error("recordsDenied");
+  if (typeof outcome === "object" && "failed" in outcome && outcome.failed === "unsupported") throw new Error("unsupported");
+  if (outcome !== "succeeded") throw new Error("recordsFailed");
+  const set = results.sets[0];
+  if (!terminal.deliveryComplete || results.localLimit || results.omitted || set?.truncated) throw new Error("recordsIncomplete");
+  const marker = set?.columns.at(-1)?.name;
+  const ordered = marker === "__oxidex_ordered";
+  if (!set || results.sets.length !== 1 || (!ordered && (marker !== "__oxidex_preview" || index !== 0))
+    || set.rows.length > recordsPageSize + Number(ordered)) throw new Error("catalogProtocol");
+  return {
+    ordered, next: ordered && set.rows.length > recordsPageSize && index < 0xffffffff,
+    set: { ...set, columns: set.columns.slice(0, -1), rows: set.rows.slice(0, recordsPageSize).map((row) => row.slice(0, -1)) },
+  };
+}
+
 export function useCatalog() {
   const [database, setDatabase] = useState<string>();
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState<string>();
   const [problem, setProblem] = useState("");
   const [cache, setCache] = useState<CatalogCache>({});
+  const [records, setRecords] = useState<Records>();
+  const recordsGeneration = useRef(0);
   const pages = useRef<CatalogCache>({});
   const session = useRef<bigint | undefined>(undefined);
   const generation = useRef(0);
@@ -95,6 +135,7 @@ export function useCatalog() {
     pages.current = {};
     setCache(pages.current);
     setDatabase(undefined);
+    closeRecords();
   }
 
   useEffect(() => {
@@ -178,6 +219,23 @@ export function useCatalog() {
     if (id && database) run(catalogKey(address), (epoch) => fetchPage(address, id, epoch));
   }
 
+  function closeRecords() {
+    recordsGeneration.current++;
+    setRecords(undefined);
+  }
+
+  function browse(table: Table, index = 0) {
+    const id = session.current;
+    if (active.current || !id || !database || !rendererReady()) return;
+    const selection = ++recordsGeneration.current;
+    const target = { schema: table.schema, name: table.name, relation: table.relation, index };
+    setRecords(target);
+    run("records", async (epoch) => {
+      const page = await readRecords(id, table.relation, index, () => epoch !== generation.current);
+      if (page && epoch === generation.current && selection === recordsGeneration.current) setRecords({ ...target, ...page });
+    });
+  }
+
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, problem, cache, candidates, refresh, disconnect, load };
+  return { database, connected, loading, problem, cache, candidates, refresh, disconnect, load, records, browse, closeRecords };
 }

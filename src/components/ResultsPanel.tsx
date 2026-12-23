@@ -9,7 +9,7 @@ import { Splitter } from "./Splitter";
 const rowPageSize = 32;
 const columnPageSize = 24;
 
-function Grid({ set, tableId }: { set: ResultSet; tableId: string }) {
+export function Grid({ set, tableId, rowOffset = 0, label = "Query result" }: { set: ResultSet; tableId: string; rowOffset?: number; label?: string }) {
   const [rowPage, setRowPage] = useState(0);
   const [columnPage, setColumnPage] = useState(0);
   const [selected, setSelected] = useState({ row: 0, column: 0, wholeRow: false });
@@ -83,8 +83,8 @@ function Grid({ set, tableId }: { set: ResultSet; tableId: string }) {
       </>}
       <span className="copy-status" role="status">{copyStatus}</span>
     </div>
-    <div className="table-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Query result table">
-      <table id={tableId} aria-label="Query result" style={{ width: tableWidth }}>
+    <div className="table-scroll" ref={scroll} tabIndex={0} role="region" aria-label={`${label} table`}>
+      <table id={tableId} aria-label={label} style={{ width: tableWidth }}>
         <colgroup><col style={{ width: 42 }} />{columns.map((_, index) => <col key={index} style={{ width: widths[index + columnStart] ?? 156 }} />)}</colgroup>
         <thead><tr><th scope="col">#</th>{columns.map((column, index) => {
           const absolute = columnStart + index;
@@ -99,8 +99,8 @@ function Grid({ set, tableId }: { set: ResultSet; tableId: string }) {
         <tbody>{rows.map((row, index) => {
           const absoluteRow = rowStart + index;
           return <tr key={absoluteRow} data-row-selected={selected.wholeRow && selected.row === absoluteRow}>
-            <th scope="row"><button type="button" tabIndex={set.columns.length ? -1 : 0} aria-label={`Select row ${absoluteRow + 1}`}
-              onClick={() => setSelected({ row: absoluteRow, column: columnStart, wholeRow: true })}>{absoluteRow + 1}</button></th>
+            <th scope="row"><button type="button" tabIndex={set.columns.length ? -1 : 0} aria-label={`Select row ${rowOffset + absoluteRow + 1}`}
+              onClick={() => setSelected({ row: absoluteRow, column: columnStart, wholeRow: true })}>{rowOffset + absoluteRow + 1}</button></th>
             {columns.map(({ numeric }, offset) => {
               const absoluteColumn = columnStart + offset;
               const value = row[absoluteColumn];

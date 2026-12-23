@@ -39,6 +39,17 @@ void (async () => {
   async function settled() {
     await wait(() => !busy());
   }
+  async function records(branch) {
+    await settled();
+    await click("Browse records", branch);
+    const dialog = await wait(() => document.querySelector(".table-records[open]"));
+    await settled();
+    return dialog;
+  }
+  async function closeRecords(dialog) {
+    await click("Close records", dialog);
+    await wait(() => !dialog.isConnected);
+  }
   async function sample(name) {
     location.hash = `catalog-sample-${name}`;
     await wait(() => window.fixtureCatalogSample === name);
@@ -129,6 +140,54 @@ void (async () => {
     key("ArrowRight");
     const columns = await suggestions('SELECT "Sales Ω" . "Orders" . "cód ');
     if (!columns.includes('"Sales Ω"."Orders"."cód Ref"')) throw new Error("qualified column missing");
+    if (restricted) {
+      stage = "records-denied";
+      const dialog = await records(sameName);
+      if (!dialog.textContent.includes("PostgreSQL denied access") || dialog.querySelector("table") || !button("Next page", dialog).disabled) {
+        throw new Error("column-only grant did not deny table browsing");
+      }
+      await closeRecords(dialog);
+    }
+    stage = "records-empty";
+    const emptyRecords = await records(orders);
+    if (!emptyRecords.textContent.includes("No records on this page") || emptyRecords.querySelector("tbody tr")
+      || !button("Previous page", emptyRecords).disabled || !button("Next page", emptyRecords).disabled) {
+      throw new Error("expected an empty, non-navigable page");
+    }
+    await closeRecords(emptyRecords);
+    if (!restricted) {
+      stage = "records-ordered";
+      const dialog = await records(await show("table", 'Records "Ω', sales));
+      function verifyPage(start, end) {
+        const rows = [...dialog.querySelectorAll("tbody tr")];
+        const ids = rows.map((row) => Number(row.cells[2].textContent));
+        if (ids.length !== end - start + 1 || ids.some((id, index) => id !== start + index)
+          || Number(rows[0].cells[0].textContent) !== start || dialog.querySelector("input, textarea, [contenteditable=true]")) {
+          throw new Error("incorrect ordered page or editable records");
+        }
+      }
+      verifyPage(1, 32);
+      if (!dialog.textContent.includes("NULL") || !button("Previous page", dialog).disabled) throw new Error("invalid first page");
+      await click("Next page", dialog);
+      await wait(() => dialog.textContent.includes("Page 2") && dialog.querySelector("tbody tr"));
+      verifyPage(33, 64);
+      await click("Next page", dialog);
+      await wait(() => dialog.textContent.includes("Page 3") && dialog.querySelector("tbody tr"));
+      verifyPage(65, 67);
+      if (!button("Next page", dialog).disabled) throw new Error("navigation beyond the last page");
+      await click("Previous page", dialog);
+      await wait(() => dialog.textContent.includes("Page 2") && dialog.querySelector("tbody tr"));
+      verifyPage(33, 64);
+      await closeRecords(dialog);
+      stage = "records-unordered";
+      const preview = await records(await show("table", "records_without_key", sales));
+      if (preview.querySelectorAll("tbody tr").length !== 32 || !preview.textContent.includes("Preview only")
+        || !button("Previous page", preview).disabled || !button("Next page", preview).disabled) {
+        throw new Error("unordered results allowed navigation");
+      }
+      await closeRecords(preview);
+    }
+    if (text("db-state") !== "Disconnected") throw new Error("record browsing opened an editor session");
     if (restricted) {
       stage = "privileges";
       if (item("schema", "catalog_hidden") || item("table", "no_reader_access", warehouse) || item("column", "private_note", sameName)) {

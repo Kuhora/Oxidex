@@ -1,9 +1,11 @@
 import { ChevronRight, Columns3, Database, Eye, Folder, FolderTree, KeyRound, RefreshCw, Table2, Unplug, X } from "lucide-react";
+import { useEffect, useRef } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { catalogKey, roots } from "../catalog-model";
 import type { CatalogAddress, CatalogItem } from "../catalog-model";
-import type { useCatalog } from "./useCatalog";
+import { recordsPageSize, type useCatalog } from "./useCatalog";
 import { quoteIdentifier } from "../sql-workspace";
+import { Grid } from "./ResultsPanel";
 
 type Catalog = ReturnType<typeof useCatalog>;
 
@@ -43,12 +45,14 @@ function Page({ address, catalog, children }: {
   </>;
 }
 
-function Relation({ item, catalog }: { item: Extract<CatalogItem, { kind: "table" | "view" }>; catalog: Catalog }) {
+function Relation({ item, schema, catalog }: { item: Extract<CatalogItem, { kind: "table" | "view" }>; schema: string; catalog: Catalog }) {
   const columns: CatalogAddress = { kind: "columns", scope: item.key };
   const keys: CatalogAddress = { kind: "keys", scope: item.key };
   const Icon = item.kind === "table" ? Table2 : Eye;
   return <Branch marker={item.kind} label={<><Icon size={14} aria-hidden="true" /><span className="catalog-name" title={item.name}>{item.name}</span></>}
     load={() => { if (!catalog.cache[catalogKey(columns)]) catalog.load(columns); }}>
+    {item.browseable && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading)}
+      onClick={() => catalog.browse({ schema, name: item.name, relation: item.key })}>Browse records</button>}
     <Page address={columns} catalog={catalog}>{(items) => items.map((column) => column.kind === "column" && <Branch key={column.key}
       marker="column" suffix={column.type} label={<><Columns3 size={13} aria-hidden="true" /><span className="catalog-name" title={column.name}>{column.name}</span></>}>
       <p className="catalog-message">{column.nullable ? "Nullable" : "Not nullable"}</p>
@@ -64,6 +68,37 @@ function Relation({ item, catalog }: { item: Extract<CatalogItem, { kind: "table
         </Branch>)}</Page>
     </Branch>}
   </Branch>;
+}
+
+function TableRecords({ catalog, records }: { catalog: Catalog; records: NonNullable<Catalog["records"]> }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const modal = dialog.current;
+    modal?.showModal();
+    return () => modal?.close();
+  }, []);
+  const { index, set, ordered, next } = records;
+  const loading = catalog.loading === "records";
+  return <dialog ref={dialog} className="sql-warning table-records" aria-labelledby="records-title"
+    onCancel={(event) => { event.preventDefault(); catalog.closeRecords(); }}>
+    <header className="history-line">
+      <h2 id="records-title">{[records.schema, records.name].map(quoteIdentifier).join(".")}</h2>
+      <button type="button" className="action" onClick={catalog.closeRecords}>Close records</button>
+    </header>
+    <div className="history-line" role="group" aria-label="Record pages">
+      <button type="button" className="action" disabled={loading || !ordered || index === 0}
+        onClick={() => catalog.browse(records, index - 1)}>Previous page</button>
+      <span>Page {index + 1}</span>
+      <button type="button" className="action" disabled={loading || !next}
+        onClick={() => catalog.browse(records, index + 1)}>Next page</button>
+    </div>
+    <div className="result-content" aria-busy={loading}>
+      <span role="status">{loading ? "Loading records…" : catalog.problem || (set && (ordered ?
+        (set.rows.length ? "" : "No records on this page.") :
+        (set.rows.length ? "Preview only. No supported primary-key order." : "No records. No supported primary-key order.")))}</span>
+      {set && <Grid key={index} set={set} tableId="record-table" rowOffset={index * recordsPageSize} label="Table records" />}
+    </div>
+  </dialog>;
 }
 
 export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
@@ -94,9 +129,10 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
         return <Branch key={schema.key} marker="schema" label={<><Folder size={14} aria-hidden="true" /><span className="catalog-name" title={schema.name}>{schema.name}</span></>}
           load={() => { if (!catalog.cache[catalogKey(address)]) catalog.load(address); }}>
           <Page address={address} catalog={catalog}>{(relations) => relations.map((relation) => (relation.kind === "table" || relation.kind === "view") &&
-            <Relation key={relation.key} item={relation} catalog={catalog} />)}</Page>
+            <Relation key={relation.key} item={relation} schema={schema.name} catalog={catalog} />)}</Page>
         </Branch>;
       })}</Page>}
     </div>
+    {catalog.records && <TableRecords catalog={catalog} records={catalog.records} />}
   </aside>;
 }

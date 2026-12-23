@@ -159,15 +159,45 @@ use oxidex_core::execution::{CancelOrigin, CancelStatus};
 
 #[derive(Clone, Copy)]
 pub enum SessionOp<'a> {
-    Open { profile: u64, config: &'a [u8] },
-    OpenCatalog { profile: u64, config: &'a [u8] },
-    State { session: u64 },
-    Execute { session: u64, request: &'a [u8] },
-    Poll { session: u64, query: u64 },
-    Report { session: u64, query: u64 },
-    Cancel { session: u64, query: u64 },
-    Abandon { session: u64, query: u64 },
-    Close { session: u64 },
+    Open {
+        profile: u64,
+        config: &'a [u8],
+    },
+    OpenCatalog {
+        profile: u64,
+        config: &'a [u8],
+    },
+    Browse {
+        session: u64,
+        relation: u32,
+        page: u32,
+    },
+    State {
+        session: u64,
+    },
+    Execute {
+        session: u64,
+        request: &'a [u8],
+    },
+    Poll {
+        session: u64,
+        query: u64,
+    },
+    Report {
+        session: u64,
+        query: u64,
+    },
+    Cancel {
+        session: u64,
+        query: u64,
+    },
+    Abandon {
+        session: u64,
+        query: u64,
+    },
+    Close {
+        session: u64,
+    },
 }
 
 impl<'a> SessionOp<'a> {
@@ -188,6 +218,9 @@ impl<'a> SessionOp<'a> {
                 crate::ipc::check_native_config(config)
             }
             Self::State { session } | Self::Close { session } if session != 0 => Ok(()),
+            Self::Browse {
+                session, relation, ..
+            } if session != 0 && relation != 0 => Ok(()),
             Self::Poll { session, query }
             | Self::Report { session, query }
             | Self::Cancel { session, query }
@@ -204,6 +237,7 @@ impl<'a> SessionOp<'a> {
         match self {
             Self::Open { .. } => 1,
             Self::OpenCatalog { .. } => 9,
+            Self::Browse { .. } => 15,
             Self::State { .. } => 2,
             Self::Execute { .. } => 3,
             Self::Poll { .. } => 4,
@@ -220,6 +254,15 @@ impl<'a> SessionOp<'a> {
                 (profile, 0, config)
             }
             Self::Execute { session, request } => (session, 0, request),
+            Self::Browse {
+                session,
+                relation,
+                page,
+            } => (
+                session,
+                (u64::from(relation) << 32) | u64::from(page),
+                &[][..],
+            ),
             Self::State { session } | Self::Close { session } => (session, 0, &[][..]),
             Self::Poll { session, query }
             | Self::Report { session, query }
@@ -249,6 +292,11 @@ impl<'a> SessionOp<'a> {
             9 if bytes.len() > 33 && query == 0 => Self::OpenCatalog {
                 profile: target,
                 config: &bytes[33..],
+            },
+            15 if bytes.len() == 33 && query >> 32 != 0 => Self::Browse {
+                session: target,
+                relation: (query >> 32) as u32,
+                page: query as u32,
             },
             2 if bytes.len() == 33 && query == 0 => Self::State { session: target },
             3 if bytes.len() > 33 && query == 0 => Self::Execute {
@@ -400,7 +448,9 @@ pub fn session_response(
             _ => return Err(INVALID.into()),
         }),
         (5, [], 7) => SessionReply::Closing,
-        (3, bytes, 3) if bytes.len() == 8 && word(bytes) != 0 => SessionReply::Started(word(bytes)),
+        (3, bytes, 3 | 15) if bytes.len() == 8 && word(bytes) != 0 => {
+            SessionReply::Started(word(bytes))
+        }
         (4, [], 4 | 5) => SessionReply::Pending,
         (6, [], 4) => SessionReply::Omitted,
         (7, [], 4) => SessionReply::End,

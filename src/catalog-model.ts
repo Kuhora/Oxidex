@@ -4,7 +4,7 @@ export type CatalogKind = "schemas" | "relations" | "columns" | "keys";
 export type CatalogAddress = { kind: CatalogKind; scope: number };
 export type CatalogItem =
   | { key: number; name: string; kind: "schema" }
-  | { key: number; name: string; kind: "table" | "view" }
+  | { key: number; name: string; kind: "table" | "view"; browseable: boolean }
   | { key: number; name: string; kind: "column"; type: string; nullable: boolean; value: string | null; shortened: boolean }
   | { key: number; name: string; kind: "primary" | "foreign"; definition: string; shortened: boolean; target: string[] | null };
 export type CatalogPage = { items: CatalogItem[]; next?: number };
@@ -49,7 +49,7 @@ function number(value: Field) {
 }
 
 function item(kind: CatalogKind, row: Field[]): CatalogItem {
-  const width = { schemas: 2, relations: 3, columns: 6, keys: 7 }[kind];
+  const width = { schemas: 2, relations: 4, columns: 6, keys: 7 }[kind];
   if (row.length !== width) throw new Error("catalogProtocol");
   const key = number(row[0]);
   const name = catalogText(row[1], 63);
@@ -57,7 +57,7 @@ function item(kind: CatalogKind, row: Field[]): CatalogItem {
   if (kind === "relations") {
     const kind = catalogText(row[2], 5);
     if (kind !== "table" && kind !== "view") throw new Error("catalogProtocol");
-    return { key, name, kind };
+    return { key, name, kind, browseable: boolean(row[3]) };
   }
   if (kind === "columns") {
     if (key > 32767) throw new Error("catalogProtocol");

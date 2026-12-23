@@ -193,6 +193,7 @@ fn renderer_session(request: &[u8]) -> std::result::Result<(u64, SessionOp<'_>),
         Open { .. } | OpenCatalog { .. } => Err(PublicError::Unauthorized),
         State { session }
         | Close { session }
+        | Browse { session, .. }
         | Execute { session, .. }
         | Poll { session, .. }
         | Report { session, .. }
@@ -286,6 +287,7 @@ fn dispatch(
     };
     if !sessions.contains(&session)
         || (*catalog == Some(session) && matches!(operation, Execute { .. }))
+        || (*catalog != Some(session) && matches!(operation, Browse { .. }))
     {
         return Error(PublicError::Unauthorized);
     }
@@ -543,6 +545,38 @@ mod tests {
         assert!(matches!(
             renderer_session(&state),
             Ok((42, SessionOp::State { session: 42 }))
+        ));
+    }
+
+    #[test]
+    fn record_request_accepts_only_a_relation_and_page_number() {
+        let mut wire = SessionOp::Browse {
+            session: 7,
+            relation: 42,
+            page: 2,
+        }
+        .encode(0, 0);
+        assert!(matches!(
+            renderer_session(&wire),
+            Ok((
+                7,
+                SessionOp::Browse {
+                    relation: 42,
+                    page: 2,
+                    ..
+                }
+            ))
+        ));
+        wire.push(b'x');
+        assert!(matches!(
+            renderer_session(&wire),
+            Err(PublicError::InvalidInput)
+        ));
+        wire.pop();
+        wire[25..29].fill(0);
+        assert!(matches!(
+            renderer_session(&wire),
+            Err(PublicError::InvalidInput)
         ));
     }
 }
