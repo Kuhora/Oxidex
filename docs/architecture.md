@@ -677,6 +677,12 @@ The same session-bound preview and apply operation supports one change at a time
 
 The generated script runs a PL/pgSQL block inside the implicit read-write transaction. It locks ONLY the named table in ACCESS EXCLUSIVE mode and checks the relation OID, kind and inheritance membership. A column operation also verifies the positive attribute number and name. A mismatch aborts the operation. The block delimiter is chosen after rendering the body to avoid collisions with identifiers. The Explorer reloads the first affected page and invalidates cached keys. External queries using an old name may need manual changes.
 
+### Restricted removal
+
+Drop table and Drop column reuse the locked identity checks, one-use preview and writable Explorer admission. Preview requires an empty confirmation. Apply requires the exact object name, including case and whitespace. The confirmation is never inserted into SQL. The name check protects against operator mistakes and does not authenticate the renderer.
+
+The generated statements always specify RESTRICT. An additional pg_depend check blocks column removal when local constraints, indexes or owned sequences depend directly on that column. Dropping the whole table removes its contents and attached objects. PostgreSQL enforces privileges and external dependencies. No undo, cascade option or automatic retry is provided.
+
 ## Local storage and delivery
 
 The Windows x64 v0.1.0 distribution uses a per-user NSIS installer. Tauri embeds the production assets in `oxidex.exe`, and the bundle installs `oxidex-engine.exe` beside it. The host resolves the engine relative to its own executable. Startup retains Windows Credential UI, the exclusive WebView2 profile and alternative A. The installer uses the Microsoft WebView2 bootstrapper when the Evergreen Runtime is missing. The [Sprint 04 validation record](sprint-04-task-4.6-review.md) documents the package and its remaining validation gates.
