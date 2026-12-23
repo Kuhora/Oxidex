@@ -46,6 +46,10 @@ For the same manual checkpoint, open SQL history with the keyboard and check ini
 
 The saved-profile case in the DialogProbe runner also exercises the history workspace in real WebView2. Native approval is supplied by its isolated SavedProbe fixture. Verify the actual consent dialog and clipboard during the manual checkpoint.
 
+Extend the same checkpoint with a display-name edit and an endpoint, database or username change. Verify the display edit retains history. Confirm the new-identity prompt creates a separate profile and preserves the original. Cancel removal once and confirm the original data remains. Confirm a later removal explicitly includes its saved SQL.
+
+In the history dialog, use keyboard focus to copy via the button and by pressing Ctrl+C in the read-only SQL preview. Confirm clipboard contents with synthetic SQL and clear the clipboard afterwards. Replace editor SQL and verify no query starts. Remove the entry, then verify copy and replace are disabled. When a mutation is unconfirmed, verify the page is blank, actions are blocked and Reload history resolves the view from SQLite. The deterministic Rust test supplies the timeout and late commit. It does not rely on making a real disk slow.
+
 ## Rust and the Windows toolchain
 
 1. Install **Build Tools for Visual Studio**. In Visual Studio Installer, select **Desktop development with C++**, the x64/x86 MSVC build tools, and a Windows SDK supported by that installer.

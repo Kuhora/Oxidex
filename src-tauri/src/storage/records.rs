@@ -210,12 +210,23 @@ pub(super) fn delete(tx: &Connection, id: Uuid, rev: i64) -> Result<Response> {
 }
 
 pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Response> {
+    execute_scoped(conn, request, || true)
+}
+
+pub(super) fn execute_scoped(
+    conn: &mut Connection,
+    request: Request,
+    authorized: impl Fn() -> bool,
+) -> Result<Response> {
     if let Request::Credential(record, action) = request {
         return protocol::execute(conn, record, action, &super::vault::WindowsVault);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Hold the reservation from validation through commit, including after another process writes.
     db::verify(&tx)?;
+    if !authorized() {
+        return Err(Error::Closed);
+    }
     let answer = match request {
         Request::History(id, action) => Response::History(history::execute(&tx, id, action)?),
         Request::Credential(..) => unreachable!(),
@@ -292,6 +303,10 @@ pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Respons
             Response::Deleted
         }
     };
+    // This final authorization check admits the commit. Revocation never waits for disk I/O.
+    if !authorized() {
+        return Err(Error::Closed);
+    }
     tx.commit().map_err(|_| Error::Unconfirmed)?;
     Ok(answer)
 }

@@ -136,7 +136,14 @@ impl Storage {
                         {
                             return Err(Error::Closed);
                         }
-                        records::execute(state.as_mut().ok_or(Error::Unavailable)?, job.request)
+                        let conn = state.as_mut().ok_or(Error::Unavailable)?;
+                        if let Some(scope) = job.scope.as_ref() {
+                            records::execute_scoped(conn, job.request, || {
+                                scope.load(Ordering::Acquire)
+                            })
+                        } else {
+                            records::execute(conn, job.request)
+                        }
                     })();
                     let fatal = matches!(
                         answer,
@@ -186,6 +193,12 @@ impl Storage {
         history_error: Option<Arc<AtomicBool>>,
     ) -> Result<oneshot::Receiver<Completion>> {
         request.validate()?;
+        if scope
+            .as_ref()
+            .is_some_and(|scope| !scope.load(Ordering::Acquire))
+        {
+            return Err(Error::Closed);
+        }
         let running = self.sender.lock().map_err(|_| Error::Closed)?;
         let running = running.as_ref().ok_or(Error::Closed)?;
         // Never queue a password behind another request.
@@ -232,11 +245,24 @@ impl Storage {
         action: history::Action,
         alive: Arc<AtomicBool>,
     ) -> Result<Response> {
-        let mut reply = self.submit_scoped(Request::History(id, action), Some(alive), None)?;
+        let reply = self.submit_scoped(Request::History(id, action), Some(alive.clone()), None)?;
+        Self::wait_history(reply, &alive)
+    }
+
+    fn wait_history(
+        mut reply: oneshot::Receiver<Completion>,
+        alive: &AtomicBool,
+    ) -> Result<Response> {
         let deadline = Instant::now() + std::time::Duration::from_millis(150);
         loop {
             match reply.try_recv() {
-                Ok((answer, _)) => return answer,
+                Ok((answer, _)) => {
+                    return if alive.load(Ordering::Acquire) {
+                        answer
+                    } else {
+                        Err(Error::Closed)
+                    };
+                }
                 Err(oneshot::error::TryRecvError::Closed) => return Err(Error::Unconfirmed),
                 Err(oneshot::error::TryRecvError::Empty) if Instant::now() >= deadline => {
                     return Err(Error::Unconfirmed);

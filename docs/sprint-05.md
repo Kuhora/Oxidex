@@ -67,6 +67,12 @@ Schema version 4 migrates profiles transactionally. The host binds history to it
 
 The editor exposes seven-entry pages, SQL text search, copying and replacement. Replacement leaves execution to the user. The host displays a separate limit warning above 4 KiB and never stores truncated SQL. Profile clear uses explicit confirmation in the workspace and global clear uses a native confirmation. SQLite prunes on open, writes and periodic heartbeats. Quotas include only SQL content. Bytes exposed in plaintext by a user's SQL, filesystem copies and physical deletion limits remain part of the approved design.
 
+The 5.4 follow-up distinguishes a definitive rejection from a mutation whose reply timed out. While the result is unknown the host suspends recording and rejects changes and record access until a fresh first page has been read from SQLite. The writer processes that read after the earlier mutation. There is no automatic retry. If the worker retired after an uncertain commit error, restart to reconcile. Recording requires renewed native consent after an uncertain change. Copy and editor restoration read the record again within its original profile and expiry window.
+
+A display-name change keeps the profile UUID, history and credential. Changing host, port, database or username through the native editor offers to create a distinct profile after confirmation. The original remains available. The worker also rejects in-place retargeting of profiles with history. Profile removal explicitly names the SQL history it will delete. No migration discards or reassigns stored rows.
+
+Revocation rejects queued work before it starts. An admitted transaction must pass a final liveness check before committing. Revocation after that decision cannot cancel an admitted SQLite commit. This boundary keeps shutdown independent of a stalled disk. The host drops history responses when revocation wins before delivery. Expiry and deletion checks use SQLite at the time of the copy or restore request.
+
 ## 5.1 evidence and acceptance
 
 Windows x64 build 26300, Rust 1.100.1. The [standalone probe](../experiments/sprint-05-storage/src/main.rs) has its own manifest and lockfile. Run from the repository root on Windows. The second command explicitly accesses two disposable generic credentials in the current user's vault.

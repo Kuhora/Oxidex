@@ -27,6 +27,7 @@ const MAX_SQL: usize = 4096;
 struct State {
     generation: Option<i64>,
     pending: bool,
+    reconcile: bool,
     notice: Option<&'static str>,
     last_prune: Option<Instant>,
 }
@@ -62,7 +63,7 @@ impl Scope {
         self.alive.store(false, Ordering::Release);
     }
 
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
 
@@ -75,8 +76,17 @@ impl Scope {
             return Err(PublicError::Shutdown);
         }
         let store = app.try_state::<Storage>().ok_or(PublicError::Unavailable)?;
+        let mutation = matches!(
+            &action,
+            Action::Configure { .. } | Action::Delete(_) | Action::Clear | Action::ClearAll
+        );
         match store.history_call(self.id, action, self.alive.clone()) {
             Ok(Response::History(reply)) => Ok(reply),
+            Err(super::storage::Error::Unconfirmed) if mutation => {
+                Err(PublicError::CleanupUnconfirmed)
+            }
+            Err(super::storage::Error::Conflict) => Err(PublicError::InvalidInput),
+            Err(super::storage::Error::Closed) => Err(PublicError::Shutdown),
             Err(super::storage::Error::Busy) => Err(PublicError::Busy),
             Err(super::storage::Error::Invalid) => Err(PublicError::InvalidInput),
             _ => Err(PublicError::Unavailable),
@@ -146,22 +156,46 @@ impl Scope {
         }
     }
 
-    fn mutate(&self, app: &AppHandle, action: Action, enable: bool) -> Result<(), PublicError> {
-        let was_enabled = self.state.lock().unwrap().generation.take().is_some();
-        if let Reply::Policy(policy) = self.call(app, action)? {
-            if (was_enabled || enable) && policy.enabled && self.live() {
-                self.state.lock().unwrap().generation = Some(policy.generation);
+    fn mutate(&self, app: &AppHandle, action: Action, enable: bool) -> Result<Policy, PublicError> {
+        let previous = self.state.lock().unwrap().generation.take();
+        let result = self.call(app, action);
+        let mut state = self.state.lock().unwrap();
+        match result {
+            Ok(Reply::Policy(policy)) => {
+                if (previous.is_some() || enable) && policy.enabled && self.live() {
+                    state.generation = Some(policy.generation);
+                }
+                Ok(policy)
             }
-            return Ok(());
+            Err(PublicError::CleanupUnconfirmed) => {
+                state.reconcile = true;
+                Err(PublicError::CleanupUnconfirmed)
+            }
+            Err(error) => {
+                if self.live() {
+                    state.generation = previous;
+                }
+                Err(error)
+            }
+            Ok(_) => {
+                state.reconcile = true;
+                Err(PublicError::CleanupUnconfirmed)
+            }
         }
-        Err(PublicError::Protocol)
     }
 
-    fn confirm(&self, app: &AppHandle, action: Action, enable: bool) -> Result<(), PublicError> {
+    fn confirm(
+        &self,
+        app: &AppHandle,
+        action: Action,
+        enable: bool,
+    ) -> Result<serde_json::Value, PublicError> {
         #[cfg(feature = "profile-review")]
         if app.try_state::<super::SavedProbe>().is_some() {
-            return self.mutate(app, action, enable);
+            let policy = self.mutate(app, action, enable)?;
+            return self.status(app, Some(policy));
         }
+        let policy = self.policy(app)?;
         self.state.lock().unwrap().pending = true;
         let owner = app.clone();
         let scope = self.clone();
@@ -173,29 +207,40 @@ impl Scope {
             };
             let message: Vec<_> = message.encode_utf16().chain([0]).collect();
             if scope.live() && unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(),
-                w!("Oxidex SQL history").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND) } == IDYES
-                && scope.mutate(&owner, action, enable).is_err()
-            {
-                scope.notice("The history change could not be confirmed. Reload history before retrying.");
+                w!("Oxidex SQL history").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND) } == IDYES {
+                match scope.mutate(&owner, action, enable) {
+                    Err(PublicError::CleanupUnconfirmed) => scope.notice("History change is unconfirmed. Reload history before any further changes."),
+                    Err(_) => scope.notice("History change failed. The SQL result is unchanged."),
+                    Ok(_) => (),
+                }
             }
             scope.state.lock().unwrap().pending = false;
         }).is_err() {
             self.state.lock().unwrap().pending = false;
             return Err(PublicError::Unavailable);
         }
-        Ok(())
+        let mut status = self.status(app, Some(policy))?;
+        status["pending"] = serde_json::Value::Bool(true);
+        Ok(status)
     }
 
-    fn status(&self, app: &AppHandle) -> Result<serde_json::Value, PublicError> {
+    fn status(
+        &self,
+        app: &AppHandle,
+        confirmed: Option<Policy>,
+    ) -> Result<serde_json::Value, PublicError> {
         let was_pending = self.state.lock().unwrap().pending;
-        let policy = self.policy(app)?;
+        let policy = match confirmed {
+            Some(policy) => policy,
+            None => self.policy(app)?,
+        };
         let mut state = self.state.lock().unwrap();
         if self.write_error.swap(false, Ordering::AcqRel) && state.notice.is_none() {
             state.notice = Some("A history write failed. The SQL result is unchanged.");
         }
         Ok(serde_json::json!({"kind":"status", "available":true,
             "enabled": state.generation == Some(policy.generation) && policy.enabled,
-            "days":policy.days, "pending":was_pending || state.pending, "notice":state.notice.take()}))
+            "days":policy.days, "pending":was_pending || state.pending, "reconcile":state.reconcile, "notice":state.notice.take()}))
     }
 }
 
@@ -324,6 +369,9 @@ enum Command {
         search: String,
         before: Option<String>,
     },
+    Read {
+        id: String,
+    },
     Delete {
         id: String,
     },
@@ -336,6 +384,10 @@ fn id(id: &str) -> Result<i64, PublicError> {
         .ok()
         .filter(|id| *id > 0)
         .ok_or(PublicError::InvalidInput)
+}
+
+fn entry(row: super::storage::history::Item) -> serde_json::Value {
+    serde_json::json!({"id":row.id.to_string(), "sql":row.sql, "mode":row.mode, "outcome":row.outcome, "created":row.timestamp})
 }
 
 pub(super) fn command(app: &AppHandle, scope: Option<&Scope>, data: &[u8], serial: u64) -> Vec<u8> {
@@ -354,12 +406,18 @@ pub(super) fn command(app: &AppHandle, scope: Option<&Scope>, data: &[u8], seria
                 Err(PublicError::Unauthorized)
             };
         };
-        let pending = scope.state.lock().unwrap().pending;
+        let (pending, reconcile) = {
+            let state = scope.state.lock().unwrap();
+            (state.pending, state.reconcile)
+        };
         if pending && !matches!(op, Command::Status) {
             return Err(PublicError::Busy);
         }
-        match op {
-            Command::Status => (),
+        if reconcile && !matches!(op, Command::Status | Command::Page { before: None, .. }) {
+            return Err(PublicError::CleanupUnconfirmed);
+        }
+        let confirmed = match op {
+            Command::Status => None,
             Command::Policy {
                 enabled: next,
                 days,
@@ -373,9 +431,9 @@ pub(super) fn command(app: &AppHandle, scope: Option<&Scope>, data: &[u8], seria
                     days,
                 };
                 if next {
-                    scope.confirm(app, action, true)?;
+                    return scope.confirm(app, action, true);
                 } else {
-                    scope.mutate(app, action, false)?;
+                    Some(scope.mutate(app, action, false)?)
                 }
             }
             Command::Page { search, before } => {
@@ -384,21 +442,32 @@ pub(super) fn command(app: &AppHandle, scope: Option<&Scope>, data: &[u8], seria
                 else {
                     return Err(PublicError::Protocol);
                 };
+                // A fresh page runs after the uncertain mutation on the same FIFO worker.
+                if before.is_none() {
+                    scope.state.lock().unwrap().reconcile = false;
+                }
                 let next = more.then(|| rows.last().unwrap().id.to_string());
-                let entries: Vec<_> = rows.into_iter().map(|r| serde_json::json!({
-                    "id":r.id.to_string(), "sql":r.sql, "mode":r.mode, "outcome":r.outcome, "created":r.timestamp
-                })).collect();
+                let entries: Vec<_> = rows.into_iter().map(entry).collect();
                 return Ok(serde_json::json!({"kind":"page","entries":entries,"next":next}));
             }
-            Command::Delete { id: value } => {
-                scope.mutate(app, Action::Delete(id(&value)?), false)?
+            Command::Read { id: value } => {
+                let Reply::Entry(row) = scope.call(app, Action::Read(id(&value)?))? else {
+                    return Err(PublicError::Protocol);
+                };
+                return Ok(serde_json::json!({"kind":"entry","entry":entry(row)}));
             }
-            Command::Clear => scope.mutate(app, Action::Clear, false)?,
-            Command::ClearAll => scope.confirm(app, Action::ClearAll, false)?,
-        }
-        scope.status(app)
+            Command::Delete { id: value } => {
+                Some(scope.mutate(app, Action::Delete(id(&value)?), false)?)
+            }
+            Command::Clear => Some(scope.mutate(app, Action::Clear, false)?),
+            Command::ClearAll => return scope.confirm(app, Action::ClearAll, false),
+        };
+        scope.status(app, confirmed)
     };
     match execute() {
+        Ok(_) if scope.is_some_and(|scope| !scope.live()) => {
+            SessionReply::Error(PublicError::Shutdown).encode(serial)
+        }
         Ok(value) => {
             let mut reply = serial.to_be_bytes().to_vec();
             reply.push(14);

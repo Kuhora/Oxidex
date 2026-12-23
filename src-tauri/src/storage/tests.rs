@@ -583,3 +583,158 @@ fn crash_fixture(invalid: bool) {
     close(&s);
     assert!(!journal.exists());
 }
+
+#[test]
+fn timed_out_history_clear_commits_and_followup_reads_reconcile() {
+    let f = Fixture::new();
+    let s = f.start();
+    let id = create(&s).id;
+    let live = Arc::new(AtomicBool::new(true));
+    let Response::History(history::Reply::Policy(policy)) = call(
+        &s,
+        Request::History(
+            id,
+            history::Action::Configure {
+                enabled: true,
+                days: 7,
+            },
+        ),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    call(
+        &s,
+        Request::History(
+            id,
+            history::Action::Insert {
+                generation: policy.generation,
+                key: Uuid::new_v4(),
+                sql: "SELECT 1".into(),
+                mode: history::Mode::Statement,
+                alive: live.clone(),
+            },
+        ),
+    )
+    .unwrap();
+    close(&s);
+
+    let (release, blocked) = mpsc::channel();
+    let path = f.0.clone();
+    let s = Storage::spawn(move |_| {
+        blocked.recv().unwrap();
+        Ok(path)
+    })
+    .unwrap();
+    assert!(matches!(
+        s.history_call(id, history::Action::Clear, live.clone()),
+        Err(Error::Unconfirmed)
+    ));
+    release.send(()).unwrap();
+    let read = Request::History(
+        id,
+        history::Action::List {
+            search: String::new(),
+            before: None,
+        },
+    );
+    assert!(
+        matches!(call(&s, read), Ok(Response::History(history::Reply::Page(rows, false))) if rows.is_empty())
+    );
+    close(&s);
+    let s = f.start();
+    let read = Request::History(
+        id,
+        history::Action::List {
+            search: String::new(),
+            before: None,
+        },
+    );
+    assert!(
+        matches!(call(&s, read), Ok(Response::History(history::Reply::Page(rows, false))) if rows.is_empty())
+    );
+    close(&s);
+}
+
+#[test]
+fn revoked_queued_history_mutation_never_reaches_sqlite() {
+    let f = Fixture::new();
+    let s = f.start();
+    let id = create(&s).id;
+    close(&s);
+
+    let (release, blocked) = mpsc::channel();
+    let path = f.0.clone();
+    let s = Storage::spawn(move |_| {
+        blocked.recv().unwrap();
+        Ok(path)
+    })
+    .unwrap();
+    let live = Arc::new(AtomicBool::new(true));
+    let request = || {
+        Request::History(
+            id,
+            history::Action::Configure {
+                enabled: true,
+                days: 7,
+            },
+        )
+    };
+    let queued = s
+        .submit_scoped(request(), Some(live.clone()), None)
+        .unwrap();
+    live.store(false, Ordering::Release);
+    assert!(matches!(
+        s.submit_scoped(request(), Some(live), None),
+        Err(Error::Closed)
+    ));
+    release.send(()).unwrap();
+    assert!(matches!(
+        queued.blocking_recv().unwrap().0,
+        Err(Error::Closed)
+    ));
+    let Response::History(history::Reply::Policy(policy)) =
+        call(&s, Request::History(id, history::Action::Policy)).unwrap()
+    else {
+        panic!()
+    };
+    assert!(!policy.enabled);
+    assert_eq!(policy.generation, 0);
+    close(&s);
+}
+
+#[test]
+fn revocation_discards_history_response_after_commit() {
+    let f = Fixture::new();
+    let s = f.start();
+    let id = create(&s).id;
+    let live = Arc::new(AtomicBool::new(true));
+    let reply = s
+        .submit_scoped(
+            Request::History(
+                id,
+                history::Action::Configure {
+                    enabled: true,
+                    days: 7,
+                },
+            ),
+            Some(live.clone()),
+            None,
+        )
+        .unwrap();
+    // A later read proves the writer committed and published the earlier response.
+    let Response::History(history::Reply::Policy(policy)) =
+        call(&s, Request::History(id, history::Action::Policy)).unwrap()
+    else {
+        panic!()
+    };
+    assert!(policy.enabled);
+    assert_eq!(policy.days, 7);
+
+    live.store(false, Ordering::Release);
+    assert!(matches!(
+        Storage::wait_history(reply, &live),
+        Err(Error::Closed)
+    ));
+    close(&s);
+}

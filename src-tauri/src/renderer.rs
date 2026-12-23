@@ -427,6 +427,7 @@ fn serve(window: &WebviewWindow) -> Result<()> {
         {
             probe.check_bytes(bytes);
         }
+        let history_reply = matches!(&request, Ok(data) if data.first() == Some(&20));
         let response = match request {
             Err(error) => SessionReply::Error(error).encode(sequence.into()),
             Ok(_) if super::is_shutting_down(app) => {
@@ -455,6 +456,16 @@ fn serve(window: &WebviewWindow) -> Result<()> {
         if window
             .with_webview(move |_| {
                 if super::is_shutting_down(&handle) {
+                    return;
+                }
+                if history_reply
+                    && handle
+                        .state::<RendererGrant>()
+                        .history
+                        .as_ref()
+                        .is_some_and(|scope| !scope.live())
+                {
+                    let _ = send.try_send(false);
                     return;
                 }
                 let result = POOL.with(|slot| {

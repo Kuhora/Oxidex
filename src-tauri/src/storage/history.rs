@@ -38,6 +38,7 @@ pub enum Action {
         search: String,
         before: Option<i64>,
     },
+    Read(i64),
     Delete(i64),
     Clear,
     ClearAll,
@@ -63,7 +64,7 @@ impl Action {
             Self::List { search, before } => {
                 search.len() <= 256 && !search.contains('\0') && before.is_none_or(|n| n > 0)
             }
-            Self::Delete(id) => *id > 0,
+            Self::Read(id) | Self::Delete(id) => *id > 0,
             Self::Insert {
                 generation,
                 alive,
@@ -105,6 +106,7 @@ pub struct Item {
 pub enum Reply {
     Policy(Policy),
     Page(Vec<Item>, bool),
+    Entry(Item),
     Done,
 }
 
@@ -175,26 +177,30 @@ fn list(db: &Connection, id: Uuid, search: String, before: Option<i64>, days: u8
         let Some(r) = rows.next()? else {
             return Ok(Reply::Page(page, false));
         };
-        page.push(Item {
-            id: r.get(0)?,
-            timestamp: r.get(1)?,
-            sql: r.get(2)?,
-            mode: match r.get::<_, i64>(3)? {
-                0 => Mode::Statement,
-                1 => Mode::Script,
-                _ => return Err(Error::Corrupt),
-            },
-            outcome: match r.get::<_, i64>(4)? {
-                0 => Outcome::Unknown,
-                1 => Outcome::Succeeded,
-                2 => Outcome::Failed,
-                3 => Outcome::Cancelled,
-                4 => Outcome::Partial,
-                _ => return Err(Error::Corrupt),
-            },
-        });
+        page.push(item(r)?);
     }
     Ok(Reply::Page(page, rows.next()?.is_some()))
+}
+
+fn item(row: &rusqlite::Row<'_>) -> Result<Item> {
+    Ok(Item {
+        id: row.get(0)?,
+        timestamp: row.get(1)?,
+        sql: row.get(2)?,
+        mode: match row.get::<_, i64>(3)? {
+            0 => Mode::Statement,
+            1 => Mode::Script,
+            _ => return Err(Error::Corrupt),
+        },
+        outcome: match row.get::<_, i64>(4)? {
+            0 => Outcome::Unknown,
+            1 => Outcome::Succeeded,
+            2 => Outcome::Failed,
+            3 => Outcome::Cancelled,
+            4 => Outcome::Partial,
+            _ => return Err(Error::Corrupt),
+        },
+    })
 }
 
 pub(super) fn execute(db: &Connection, id: Uuid, action: Action) -> Result<Reply> {
@@ -209,6 +215,14 @@ pub(super) fn execute(db: &Connection, id: Uuid, action: Action) -> Result<Reply
     let profile = id.as_bytes();
     match action {
         Action::Policy => return Ok(Reply::Policy(current)),
+        Action::Read(entry) => {
+            let mut stmt = db.prepare(
+                "SELECT id,created,source,mode,outcome FROM history
+                WHERE profile=?1 AND id=?2 AND created>unixepoch()-86400*?3",
+            )?;
+            let mut rows = stmt.query(params![profile, entry, current.days])?;
+            return Ok(Reply::Entry(item(rows.next()?.ok_or(Error::Conflict)?)?));
+        }
         Action::List { search, before } => return list(db, id, search, before, current.days),
         _ => prune(db)?,
     }
@@ -403,6 +417,51 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn revoked_history_transaction_rolls_back_before_commit_admission() {
+        let (mut db, profile, _) = setup();
+        let generation = configure(&mut db, profile, true, 7);
+        apply(
+            &mut db,
+            profile,
+            insert(generation, Uuid::new_v4(), "SELECT 1"),
+        )
+        .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let clear = || Request::History(profile, Action::Clear);
+        assert!(matches!(
+            records::execute_scoped(&mut db, clear(), || {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            }),
+            Err(Error::Closed)
+        ));
+        assert_eq!(calls.get(), 2);
+        let row = list_page(&mut db, profile, "", None)[0].id;
+        assert_eq!(policy(&db, profile).unwrap().generation, generation);
+        assert!(
+            matches!(apply(&mut db, profile, Action::Read(row)), Ok(Reply::Entry(item)) if item.sql=="SELECT 1")
+        );
+
+        // After the final admission decision the transaction can finish despite revocation.
+        let live = AtomicBool::new(true);
+        calls.set(0);
+        records::execute_scoped(&mut db, clear(), || {
+            calls.set(calls.get() + 1);
+            let admitted = live.load(Ordering::Acquire);
+            if calls.get() == 2 {
+                live.store(false, Ordering::Release);
+            }
+            admitted
+        })
+        .unwrap();
+        assert!(!live.load(Ordering::Acquire));
+        assert!(matches!(
+            apply(&mut db, profile, Action::Read(row)),
+            Err(Error::Conflict)
+        ));
     }
 
     #[test]
