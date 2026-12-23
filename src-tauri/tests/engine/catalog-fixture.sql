@@ -28,6 +28,10 @@ INSERT INTO "Sales Ω"."Records ""Ω"
 SELECT (i - 1) / 32, i, CASE WHEN i <> 1 THEN i + 0.1250 END
 FROM generate_series(67, 1, -1) AS g(i);
 CREATE TABLE "Sales Ω".records_without_key (id integer);
+CREATE TABLE "Sales Ω".records_over_budget (id integer PRIMARY KEY, note text);
+-- Row 65 is the lookahead for page two. Only page three exceeds the byte budget.
+INSERT INTO "Sales Ω".records_over_budget
+SELECT i, CASE WHEN i = 66 THEN repeat('x', 300000) ELSE 'ok' END FROM generate_series(1, 66) AS g(i);
 INSERT INTO "Sales Ω".records_without_key SELECT 1 FROM generate_series(1, 67);
 CREATE TABLE "Sales Ω".editable_records (id bigint PRIMARY KEY, note text NOT NULL, quantity smallint NOT NULL);
 INSERT INTO "Sales Ω".editable_records VALUES (1, 'initial', 7), (2, 'protected', 5);

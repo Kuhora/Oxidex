@@ -196,6 +196,23 @@ void (async () => {
       await wait(() => dialog.textContent.includes("Page 2") && dialog.querySelector("tbody tr"));
       verifyPage(33, 64);
       await closeRecords(dialog);
+      stage = "records-page-failure";
+      const limited = await records(await show("table", "records_over_budget", sales));
+      await click("Next page", limited);
+      await wait(() => limited.textContent.includes("Page 2") && !busy());
+      const page = limited.querySelector("tbody").textContent;
+      await click("Next page", limited);
+      await wait(() => limited.textContent.includes("The page exceeded the result limits") && !busy());
+      if (!limited.textContent.includes("Page 2") || limited.querySelector("tbody")?.textContent !== page
+        || button("Previous page", limited).disabled || button("Next page", limited).disabled) {
+        throw new Error("failed navigation discarded the current page");
+      }
+      await click("Previous page", limited);
+      await wait(() => limited.textContent.includes("Page 1") && !busy());
+      if (limited.querySelector("tbody tr").cells[1].textContent !== "1" || limited.textContent.includes("The page exceeded")) {
+        throw new Error("failed to return to the first page");
+      }
+      await closeRecords(limited);
       stage = "records-unordered";
       const preview = await records(await show("table", "records_without_key", sales));
       if (preview.querySelectorAll("tbody tr").length !== 32 || !preview.textContent.includes("Preview only")

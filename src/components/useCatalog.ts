@@ -279,7 +279,7 @@ export function useCatalog() {
       || recordsTransaction === "inTransaction" || recordsTransaction === "failedTransaction") return;
     const selection = ++recordsGeneration.current;
     const target = { schema: table.schema, name: table.name, relation: table.relation, index };
-    setRecords(target);
+    if (!records) setRecords(target);
     setRecordsNotice("");
     run("records", async (epoch) => {
       const page = await readRecords(id, table.relation, index, () => epoch !== generation.current);
