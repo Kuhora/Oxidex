@@ -183,6 +183,7 @@ export function useCatalog() {
   const [designNotice, setDesignNotice] = useState("");
   const pendingDesign = useRef("");
   const [transferNotice, setTransferNotice] = useState("");
+  const [csvCleanupPending, setCsvCleanupPending] = useState(false);
   const pendingImport = useRef(false);
   const [unknownNotice, setUnknownNotice] = useState("");
   const outcomeUnknown = Boolean(unknownNotice);
@@ -225,6 +226,10 @@ export function useCatalog() {
       if (epoch !== generation.current) return;
       const code = error instanceof Error ? error.message : "unavailable";
       if (["unauthorized", "catalogRetired", "catalogProtocol", "cleanupUnconfirmed"].includes(code)) invalidate();
+      if (label === "disconnect" && csvCleanupPending) {
+        setProblem("Explorer cleanup could not be confirmed. Restart Oxidex before reconnecting.");
+        return;
+      }
       setProblem(label === "design" && code === "invalidInput" ? "Check names, key columns and the Explorer transaction, then preview again." : messages[code] ?? "The catalog request failed. Try loading the objects again.");
     }).finally(() => {
       setLoading(undefined);
@@ -259,7 +264,7 @@ export function useCatalog() {
   }
 
   function refresh() {
-    if (outcomeUnknown || active.current || !rendererReady()) return;
+    if (outcomeUnknown || csvCleanupPending || active.current || !rendererReady()) return;
     setDesignNotice("");
     invalidate();
     run(catalogKey(roots), async (epoch) => {
@@ -295,7 +300,8 @@ export function useCatalog() {
       await closeSession(id);
       setUnknownNotice("");
       setDesignNotice("");
-      setTransferNotice("");
+      if (!csvCleanupPending) setTransferNotice("");
+      setCsvCleanupPending(false);
       session.current = undefined;
       setConnected(false);
     });
@@ -344,8 +350,7 @@ export function useCatalog() {
           const { result: status, retired } = completion;
           pendingImport.current = false;
           if (status === "complete") {
-            const notice = importing ? "CSV imported." : "CSV exported.";
-            setTransferNotice(retired ? notice + " The Explorer session ended. Load the database to reconnect." : notice);
+            setTransferNotice(importing ? "CSV imported." : "CSV exported.");
             if (importing && records?.relation === table.relation) {
               recordsGeneration.current++;
               setRecords(undefined);
@@ -383,8 +388,12 @@ export function useCatalog() {
               await closeSession(id);
               session.current = undefined;
               setConnected(false);
+              if (status === "complete") {
+                setTransferNotice(notice => notice + " Load the database to reconnect.");
+              }
             } catch {
-              setProblem(current => [current, messages.cleanupUnconfirmed].filter(Boolean).join(" "));
+              setCsvCleanupPending(true);
+              setProblem(current => [current, "Use Disconnect Explorer to retry cleanup. If it still fails, restart Oxidex."].filter(Boolean).join(" "));
             }
             invalidate();
           }
@@ -608,6 +617,6 @@ export function useCatalog() {
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
   return { database, connected, loading, loadOptions, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
-    cache, candidates, refresh, disconnect, load, records, browse, closeRecords, transferCsv, transferNotice,
+    cache, candidates, refresh, disconnect, load, records, browse, closeRecords, transferCsv, transferNotice, csvCleanupPending,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }
