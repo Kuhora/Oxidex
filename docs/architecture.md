@@ -683,6 +683,12 @@ Drop table and Drop column reuse the locked identity checks, one-use preview and
 
 The generated statements always specify RESTRICT. An additional pg_depend check blocks column removal when local constraints, indexes, extended statistics or owned sequences depend directly on that column. A schema rename can redirect DROP TABLE after the precondition check. Before the implicit transaction commits, the engine-generated block checks that the original relation OID is gone and raises OX002 to roll back if it survives. Dropping the whole table removes its contents and attached objects. PostgreSQL enforces privileges and external dependencies. No undo, cascade option or automatic retry is provided.
 
+### Unique constraints and foreign keys
+
+Alter table uses the existing catalog pages and protected design operation for named UNIQUE constraints and foreign keys with 1–32 ordered columns. A reference contains a schema, a table name and OID, ordered column names and attribute numbers, and separate ON DELETE and ON UPDATE actions. Both default to NO ACTION. Rust only accepts NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. The selected actions govern future changes to referenced rows.
+
+The source table retains its exclusive lock and ordinary-table check. PostgreSQL validates privileges, compatibility, uniqueness and existing rows. Before commit the block verifies the constraint on the selected source OID, including its ordered column numbers and, for foreign keys, the target OID and ordered target numbers. A mismatch raises OX003, rolling back the statement. Successful changes reload Keys. The metadata query applies the same column privilege filter to primary and unique constraints and also checks the referenced side for foreign keys.
+
 ## Local storage and delivery
 
 The Windows x64 v0.1.0 distribution uses a per-user NSIS installer. Tauri embeds the production assets in `oxidex.exe`, and the bundle installs `oxidex-engine.exe` beside it. The host resolves the engine relative to its own executable. Startup retains Windows Credential UI, the exclusive WebView2 profile and alternative A. The installer uses the Microsoft WebView2 bootstrapper when the Evergreen Runtime is missing. The [Sprint 04 validation record](sprint-04-task-4.6-review.md) documents the package and its remaining validation gates.

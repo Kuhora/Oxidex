@@ -41,3 +41,13 @@ Review the combined diff with `git diff 5d6bcb0..7019daf`. The independent revie
 - `36a0cc5` protects extended statistics. `7019daf` places the regression before the successful column drop and restores focus to the visible Explorer toggle when the opener disappears or is disabled. The final fixture verifies the statistics entry survives, then removes the fixture statistics and drops the column. It checks visible focus after column rename, column removal and table removal.
 
 Frontend types, lint and build, workspace Clippy, Rustfmt, three focused designer tests and both disposable PostgreSQL TLS WebView2 Explorer profiles passed on the combined changes. Both profiles released all client backends. Manual accessibility, durable DDL acknowledgement loss, interruption during ALTER or DROP and independent re-review remain open.
+
+## 7.4 — Unique constraints and foreign keys
+
+The independent review approved 7.2 and 7.3 through `48acadd`. Review `git diff 48acadd..3cae158 -- src src-tauri` for native generation (`b53bc11`) and the Explorer, metadata and tests (`3cae158`). See [the constraint contract](architecture.md#unique-constraints-and-foreign-keys).
+
+The first native test exposed a preflight rejection of nested column lists. The two key-list depths now accept up to 32 entries each. Four designer tests and the metadata test passed, as did frontend type checking, lint, build, Rustfmt and workspace Clippy. The disposable TLS WebView2 Explorer fixture passed both profiles with zero remaining client backends.
+
+The fixture checks ordered composite UNIQUE, single and composite foreign keys, a cross-schema reference, retained source selection, Keys visibility and catalog action codes for RESTRICT on delete and CASCADE on update. A violating insert returned 23503. Replacing the referenced table between preview and confirmation caused rollback. A separate editor could drop the replacement with RESTRICT. Restoring the original and previewing again allowed creation.
+
+No constraint editing or removal is included. Actual cascading row changes, SET NULL and SET DEFAULT execution, key-specific interruption and manual accessibility remain unverified. Independent review of 7.4 is pending.
