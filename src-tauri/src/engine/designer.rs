@@ -114,10 +114,11 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
             confirmation,
         } if confirmed(&confirmation, &column) => {
             let name = target(number, &column)?;
-            // RESTRICT alone still removes local indexes and constraints.
+            // RESTRICT alone still removes local indexes, constraints and statistics.
             guard.push_str(&format!("\n      AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
         WHERE d.refclassid = 'pg_catalog.pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid = {number}
-          AND d.classid IN ('pg_catalog.pg_class'::regclass, 'pg_catalog.pg_constraint'::regclass))"));
+          AND d.classid IN ('pg_catalog.pg_class'::regclass, 'pg_catalog.pg_constraint'::regclass,
+                           'pg_catalog.pg_statistic_ext'::regclass))"));
             format!("DROP COLUMN {name} RESTRICT")
         }
         Change::RenameTable { to } if to != plan.name => format!("RENAME TO {}", identifier(&to)?),

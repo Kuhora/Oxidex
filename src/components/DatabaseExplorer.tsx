@@ -225,7 +225,7 @@ function TableDesigner({ catalog, schema, close }: {
           <option value="2">{dropLabel}</option>
         </select></label>
         {dropping ? <p role="alert" className="drop-warning">{column ?
-          "Permanently deletes this column and its values in every row. Linked indexes and constraints block this operation." :
+          "Permanently deletes this column and its values in every row. Linked indexes, constraints and extended statistics block this operation." :
           "Permanently deletes the entire table, all its rows, indexes, constraints and triggers."} No CASCADE.</p> : <>
         <div className="history-line">
           {!(column && alternate) && <label>{alternate ? "Column name" : "New name"} <input id="alter-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>}
