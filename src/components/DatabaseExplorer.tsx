@@ -48,16 +48,21 @@ function Page({ address, catalog, children }: {
   </>;
 }
 
-function Relation({ item, schema, catalog }: { item: Extract<CatalogItem, { kind: "table" | "view" }>; schema: string; catalog: Catalog }) {
+type Selection = { key: number; name: string; trigger: HTMLButtonElement; table?: { key: number; name: string }; column?: Extract<CatalogItem, { kind: "column" }> };
+function Relation({ item, schema, catalog, alter }: { alter: (trigger: HTMLButtonElement, column?: Selection["column"]) => void; item: Extract<CatalogItem, { kind: "table" | "view" }>; schema: string; catalog: Catalog }) {
   const columns: CatalogAddress = { kind: "columns", scope: item.key };
   const keys: CatalogAddress = { kind: "keys", scope: item.key };
   const Icon = item.kind === "table" ? Table2 : Eye;
   return <Branch marker={item.kind} label={<><Icon size={14} aria-hidden="true" /><span className="catalog-name" title={item.name}>{item.name}</span></>}
     load={() => { if (!catalog.cache[catalogKey(columns)]) catalog.load(columns); }}>
+    {item.browseable && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading) || rendererPolicy()?.readOnly !== false}
+      onClick={(event) => alter(event.currentTarget)}>Alter table</button>}
     {item.browseable && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading)}
       onClick={() => catalog.browse({ schema, name: item.name, relation: item.key })}>Browse records</button>}
     <Page address={columns} catalog={catalog}>{(items) => items.map((column) => column.kind === "column" && <Branch key={column.key}
       marker="column" suffix={column.type} label={<><Columns3 size={13} aria-hidden="true" /><span className="catalog-name" title={column.name}>{column.name}</span></>}>
+      {item.browseable && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading) || rendererPolicy()?.readOnly !== false}
+        onClick={(event) => alter(event.currentTarget, column)}>Alter column</button>}
       <p className="catalog-message">{column.nullable ? "Nullable" : "Not nullable"}</p>
       {column.value !== null && <p className="catalog-message">Default <code>{column.value}{column.shortened && "…"}</code></p>}
     </Branch>)}</Page>
@@ -144,9 +149,14 @@ function TableRecords({ catalog, records }: { catalog: Catalog; records: NonNull
 }
 
 function TableDesigner({ catalog, schema, close }: {
-  catalog: Catalog; schema: { key: number; name: string }; close: () => void;
+  catalog: Catalog; schema: Selection; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const { table, column } = schema;
+  const [alternate, setAlternate] = useState(false);
+  const [kind, setKind] = useState("integer");
+  const [nullable, setNullable] = useState(true);
+  const types = ["integer", "bigint", "text", "boolean"];
   const blank = { name: "", kind: "integer", nullable: false, primary: false };
   const [name, setName] = useState("");
   const [columns, setColumns] = useState([blank]);
@@ -170,10 +180,20 @@ function TableDesigner({ catalog, schema, close }: {
     setColumns(columns.map((column, i) => i === index ? { ...column, ...change } : column));
   }
   function submit(apply: boolean) {
-    const names = [name, ...columns.map((column) => column.name)];
+    const names = table ? (column && alternate ? [] : [name]) : [name, ...columns.map((column) => column.name)];
     const invalid = names.findIndex((value) => !value.trim() || new TextEncoder().encode(value).length > 63 ||
       [...value].some((char) => char.charCodeAt(0) < 32 || (char.charCodeAt(0) >= 127 && char.charCodeAt(0) <= 159)));
     if (invalid >= 0) return setError((invalid ? "Column " + invalid : "Table") + " needs a nonblank name of at most 63 UTF-8 bytes without control characters.");
+    if (table) {
+      if (!alternate && name === (column ?? table).name) return setError("Choose a different name.");
+      const change = column ? (alternate ?
+        { setNullable: { column: column.name, number: column.key, nullable: !column.nullable } } :
+        { renameColumn: { column: column.name, number: column.key, to: name } }) :
+        (alternate ? { addColumn: { name, kind, nullable } } : { renameTable: { to: name } });
+      changed();
+      catalog.design(schema.key, { schema: schema.name, name: table.name, relation: table.key, change }, apply, setPreview, close);
+      return;
+    }
     if (new Set(names.slice(1)).size !== columns.length) return setError("Choose a unique name for each column.");
     if (columns.filter((column) => column.primary).length > 32) return setError("Select at most 32 primary key columns.");
     if (columns.some((column) => column.nullable && column.primary)) return setError("Clear Nullable for each primary key column.");
@@ -183,26 +203,43 @@ function TableDesigner({ catalog, schema, close }: {
   return <dialog ref={dialog} className="sql-warning designer" aria-labelledby="designer-title"
     onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}
     onCancel={(event) => { event.preventDefault(); if (!loading) close(); }}>
-    <h2 id="designer-title">Create table in {quoteIdentifier(schema.name)}</h2>
+    <h2 id="designer-title">{table ? "Alter " + [schema.name, table.name, ...(column ? [column.name] : [])].map(quoteIdentifier).join(".") : "Create table in " + quoteIdentifier(schema.name)}</h2>
     {rendererPolicy()?.production && <span className="production-context">Production database</span>}
     <fieldset disabled={loading}>
+      {table ? <>
+        <label>Change <select id="alter-action" value={Number(alternate)} onChange={(event) => { changed(); setAlternate(event.target.value === "1"); setName(""); }}>
+          <option value="0">{column ? "Rename column" : "Rename table"}</option>
+          <option value="1">{column ? (column.nullable ? "Set NOT NULL" : "Allow NULL") : "Add column"}</option>
+        </select></label>
+        <div className="history-line">
+          {!(column && alternate) && <label>{alternate ? "Column name" : "New name"} <input id="alter-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>}
+          {!column && alternate && <>
+            <select id="alter-type" aria-label="Type" value={kind} onChange={(event) => { changed(); setKind(event.target.value); }}>
+              {types.map((type) => <option key={type}>{type}</option>)}
+            </select>
+            <label><input type="checkbox" checked={nullable} onChange={(event) => { changed(); setNullable(event.target.checked); }} /> Nullable</label>
+          </>}
+        </div>
+        <p>Requires an exclusive table lock. {alternate ? "Existing rows must satisfy the new constraint." : "Queries using the old name may break."}</p>
+      </> : <>
       <label>Table name <input id="design-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>
       <p>Primary key columns follow the order below.</p>
       {columns.map((column, index) => <div className="history-line" key={index} role="group" aria-label={"Column " + (index + 1)}>
         <input aria-label="Column name" id={"design-column-" + index} value={column.name} onChange={(event) => update(index, { name: event.target.value })} />
         <select aria-label="Type" id={"design-type-" + index} value={column.kind} onChange={(event) => update(index, { kind: event.target.value })}>
-          {["integer", "bigint", "text", "boolean"].map((kind) => <option key={kind}>{kind}</option>)}
+          {types.map((kind) => <option key={kind}>{kind}</option>)}
         </select>
         <label><input type="checkbox" checked={column.nullable} onChange={(event) => update(index, { nullable: event.target.checked })} /> Nullable</label>
         <label><input type="checkbox" checked={column.primary} onChange={(event) => update(index, { primary: event.target.checked })} /> Primary key</label>
         <button className="action" disabled={columns.length === 1} onClick={() => { changed(); setColumns(columns.filter((_, i) => i !== index)); }}>Remove</button>
       </div>)}
       <button className="action" disabled={columns.length >= 64} onClick={() => { changed(); setColumns([...columns, blank]); }}>Add column</button>
+      </>}
       {preview && <pre tabIndex={-1} dir="ltr" aria-label="DDL preview">{preview}</pre>}
       <p role="status">{loading ? "Working…" : error || catalog.problem}</p>
       <div className="history-line">
         <button className="action" onClick={close}>Cancel</button>
-        {preview ? <button key="apply" className="action run" onClick={() => submit(true)}>Confirm creation</button> :
+        {preview ? <button key="apply" className="action run" onClick={() => submit(true)}>{table ? "Confirm change" : "Confirm creation"}</button> :
           <button key="preview" className="action run" onClick={() => submit(false)}>Preview DDL</button>}
       </div>
     </fieldset>
@@ -212,10 +249,13 @@ function TableDesigner({ catalog, schema, close }: {
 export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
   catalog: Catalog; open: boolean; ready: boolean; lost: boolean; onClose: () => void;
 }) {
-  const [design, setDesign] = useState<{ key: number; name: string; trigger: HTMLButtonElement }>();
+  const [design, setDesign] = useState<Selection>();
   function closeDesign() {
     setDesign(undefined);
-    requestAnimationFrame(() => design?.trigger.focus());
+    requestAnimationFrame(() => {
+      if (design?.trigger.isConnected) design.trigger.focus();
+      else document.getElementById("explorer-close")?.focus();
+    });
   }
   return <aside id="explorer" aria-label="Database explorer" className="explorer" data-open={open} hidden={!open}>
     <div className="pane-heading"><FolderTree size={15} aria-hidden="true" /><h2>Database Explorer</h2>
@@ -235,7 +275,7 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
       <div className="database-item"><Database size={15} aria-hidden="true" /><span className="catalog-name" data-catalog-database={catalog.database} title={catalog.database}>{catalog.database ?? "PostgreSQL"}</span></div>
       {!ready || lost ? <p className="catalog-message">{lost ? "Database transport lost" : "Database access from this window is disabled"}</p> :
         !catalog.connected && <button className="action run" type="button" disabled={Boolean(catalog.loading)} onClick={catalog.refresh}>Load database</button>}
-      {catalog.creationNotice && !catalog.outcomeUnknown && <p role="status" className="catalog-message">{catalog.creationNotice}</p>}
+      {catalog.designNotice && !catalog.outcomeUnknown && <p role="status" className="catalog-message">{catalog.designNotice}</p>}
       {catalog.problem && <p className="catalog-message catalog-problem" role="status">{catalog.problem}</p>}
       {catalog.loading && !catalog.database && <p className="catalog-message" role="status">{catalog.loading === "disconnect" ? "Closing metadata session…" : "Loading database…"}</p>}
       {catalog.database && <Page address={roots} catalog={catalog}>{(items) => items.map((schema) => {
@@ -245,7 +285,8 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
           <button type="button" className="catalog-more" disabled={Boolean(catalog.loading) || rendererPolicy()?.readOnly !== false || catalog.outcomeUnknown}
             onClick={(event) => setDesign({ key: schema.key, name: schema.name, trigger: event.currentTarget })}>Create table</button>
           <Page address={address} catalog={catalog}>{(relations) => relations.map((relation) => (relation.kind === "table" || relation.kind === "view") &&
-            <Relation key={relation.key} item={relation} schema={schema.name} catalog={catalog} />)}</Page>
+            <Relation key={relation.key} item={relation} schema={schema.name} catalog={catalog}
+              alter={(trigger, column) => setDesign({ key: schema.key, name: schema.name, table: relation, column, trigger })} />)}</Page>
         </Branch>;
       })}</Page>}
     </div>

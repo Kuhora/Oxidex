@@ -425,6 +425,53 @@ void (async () => {
       await click("Disconnect Explorer", root);
       await wait(() => !root.querySelector("[data-catalog-database]") && button("Load database", root));
       await sample("disconnected");
+      await loadDatabase();
+      const alterSchema = await show("schema", "warehouse");
+      async function alter(branch, action, alternate, name, expected, failure) {
+        await settled();
+        await click(action, branch);
+        const dialog = await wait(() => root.querySelector(".designer[open]"));
+        if (alternate) set("alter-action", "1");
+        await wait(() => alternate ? (name ? document.getElementById("alter-type") : !document.getElementById("alter-name")) : document.getElementById("alter-name"));
+        if (name) set("alter-name", name);
+        if (alternate && name) set("alter-type", "boolean");
+        await click("Preview DDL", dialog);
+        await wait(() => dialog.querySelector("pre")?.textContent.includes(expected));
+        await click("Confirm change", dialog);
+        await wait(() => !busy() && (!dialog.isConnected || problem()));
+        if (failure) {
+          if (!problem().includes(failure)) throw new Error();
+          await click("Cancel", dialog);
+          await wait(() => !dialog.isConnected);
+        } else if (problem()) {
+          stage += "-" + (problem().match(/[A-Z0-9]{5}$/)?.[0] ?? "rejected");
+          throw new Error();
+        }
+      }
+      stage = "alter-add";
+      const original = await show("table", designed, alterSchema);
+      await wait(() => item("column", "note", original));
+      await alter(original, "Alter table", true, "flag", 'ADD COLUMN "flag" boolean');
+      stage = "alter-null";
+      await alter(await show("column", "flag", original), "Alter column", true, "", "SET NOT NULL");
+      await wait(() => tree(item("column", "flag", original)).textContent.includes("Not nullable"));
+      stage = "alter-rename-column";
+      await alter(await show("column", "flag", original), "Alter column", false, 'new"flag', 'TO "new""flag"');
+      stage = "alter-drop-not-null";
+      await alter(await show("column", 'new"flag', original), "Alter column", true, "", "DROP NOT NULL");
+      stage = "alter-rename-table";
+      const renamed = designed + " updated";
+      await alter(original, "Alter table", false, renamed, "RENAME TO");
+      const updated = await show("table", renamed, alterSchema);
+      const changedColumn = await show("column", 'new"flag', updated);
+      if (!changedColumn.textContent.includes("Nullable") || !changedColumn.textContent.includes("boolean") || item("table", designed, alterSchema)) throw new Error();
+      stage = "alter-stale";
+      set("db-mode", "script");
+      await query(`ALTER TABLE warehouse."${renamed}" RENAME COLUMN "new""flag" TO changed`, '"succeeded"');
+      await alter(changedColumn, "Alter column", false, "stale", "RENAME COLUMN", "Selection changed");
+      set("db-mode", "statement");
+      await click("Disconnect Explorer", root);
+      await wait(() => button("Load database", root) && !busy());
       stage = "designer-loss";
       await query("SELECT setval('public.creation_attempts', 1, false)", '"succeeded"');
       await loadDatabase();

@@ -11,6 +11,7 @@ const tick = () => new Promise<void>((resolve) => window.setTimeout(resolve, 50)
 const opcodes = { schemas: 11, relations: 12, columns: 13, keys: 14 };
 const messages: Record<string, string> = {
   designBusy: "Finish the Explorer transaction or reconnect before creating a table.",
+  alterUnknown: "Table change outcome unknown. Reconnect and check the database before retrying.",
   designUnknown: "Table creation outcome unknown. Reconnect and check the database before retrying.",
   busy: "Metadata is temporarily unavailable. Try again when an operation finishes.",
   limitExceeded: "Metadata is temporarily unavailable. The connection or request limit was reached.",
@@ -31,7 +32,14 @@ const messages: Record<string, string> = {
   invalidInput: "The record or transaction state has changed. Check the Explorer session before retrying.",
 };
 
-export type TablePlan = { schema: string; name: string; columns: { name: string; kind: string; primary: boolean; nullable: boolean }[] };
+type ColumnTarget = { number: number; column: string };
+type AlterPlan = { schema: string; name: string; relation: number; change:
+  | { renameTable: { to: string } }
+  | { addColumn: { name: string; kind: string; nullable: boolean } }
+  | { renameColumn: ColumnTarget & { to: string } }
+  | { setNullable: ColumnTarget & { nullable: boolean } }
+};
+export type TablePlan = AlterPlan | { schema: string; name: string; columns: { name: string; kind: string; primary: boolean; nullable: boolean }[] };
 type Table = { schema: string; name: string; relation: number };
 type Version = { token: string; columns: number[] };
 type Records = Table & { index: number; set?: ResultSet; ordered?: boolean; next?: boolean; columns?: Column[]; versions?: (Version | undefined)[] };
@@ -162,8 +170,8 @@ export function useCatalog() {
   const [recordsNotice, setRecordsNotice] = useState("");
   const [editPending, setEditPending] = useState(false);
   const recordCommandActive = useRef(false);
-  const [creationNotice, setCreationNotice] = useState("");
-  const creating = useRef(false);
+  const [designNotice, setDesignNotice] = useState("");
+  const pendingDesign = useRef("");
   const [unknownNotice, setUnknownNotice] = useState("");
   const outcomeUnknown = Boolean(unknownNotice);
   const recordsGeneration = useRef(0);
@@ -185,7 +193,7 @@ export function useCatalog() {
 
   useEffect(() => {
     const loss = () => {
-      if (creating.current) setUnknownNotice(messages.designUnknown);
+      if (pendingDesign.current) setUnknownNotice(pendingDesign.current);
       if (recordCommandActive.current) setUnknownNotice(messages.editUnknown);
       invalidate();
       setProblem(messages.unauthorized);
@@ -227,7 +235,7 @@ export function useCatalog() {
 
   function refresh() {
     if (outcomeUnknown || active.current || !rendererReady()) return;
-    setCreationNotice("");
+    setDesignNotice("");
     invalidate();
     run(catalogKey(roots), async (epoch) => {
       let id = session.current;
@@ -261,7 +269,7 @@ export function useCatalog() {
     run("disconnect", async () => {
       await closeSession(id);
       setUnknownNotice("");
-      setCreationNotice("");
+      setDesignNotice("");
       session.current = undefined;
       setConnected(false);
     });
@@ -370,7 +378,7 @@ export function useCatalog() {
     const id = session.current;
     if (!id || !database || outcomeUnknown || rendererPolicy()?.readOnly !== false) return;
     run("design", async (epoch) => {
-      setCreationNotice("");
+      setDesignNotice("");
       if (await observeTransaction(id) !== "idle") throw new Error("designBusy");
       if (epoch !== generation.current) return;
       if (!apply) {
@@ -379,7 +387,8 @@ export function useCatalog() {
         preview(new TextDecoder("utf-8", { fatal: true }).decode(frame.body));
         return;
       }
-      creating.current = true;
+      const altering = "change" in plan;
+      pendingDesign.current = altering ? messages.alterUnknown : messages.designUnknown;
       let accepted = false;
       try {
         const frame = requireReply(await exchange(18, id, 1n, plan));
@@ -389,6 +398,20 @@ export function useCatalog() {
         const { outcome, report } = reply.status;
         if (typeof outcome === "object" && "unknown" in outcome) throw new Error("designUnknown");
         if (outcome !== "succeeded") {
+          if (altering) {
+            const reason: Record<string, string> = {
+              OX001: "Selection changed or involves inheritance. Refresh Explorer and choose a standalone table.",
+              "42P01": "Table unavailable. Refresh Explorer.",
+              "42703": "Column unavailable. Refresh Explorer.",
+              "42701": "Column name already in use. Choose another name.",
+              "42P07": "Table name already in use. Choose another name.",
+              "42501": "PostgreSQL denied the change. Check ownership and privileges.",
+              "23502": "Existing rows would contain NULL. Allow NULL or update those rows first.",
+              "42P16": "Check primary key and identity constraints before allowing NULL.",
+            };
+            setProblem(reason[report.sqlstate ?? ""] ?? ("Table change failed. Check constraints and permissions. " + (report.sqlstate ?? "")));
+            return;
+          }
           setProblem(report.sqlstate === "42501" || report.sqlstate === "25006" ?
             "PostgreSQL denied table creation. Check CREATE privileges and write access." :
             report.sqlstate === "42P07" || report.sqlstate === "42710" ?
@@ -399,25 +422,31 @@ export function useCatalog() {
       } catch (error) {
         const code = error instanceof Error ? error.message : "";
         if (!accepted && !(error instanceof TransportLost) && !["unavailable", "shutdown", "transport", "timeout", "protocol"].includes(code)) throw error;
-        setUnknownNotice(messages.designUnknown);
+        setUnknownNotice(pendingDesign.current);
         invalidate();
         return;
       } finally {
-        creating.current = false;
+        pendingDesign.current = "";
       }
-      setCreationNotice("Table created.");
-      const address: CatalogAddress = { kind: "relations", scope };
+      const notice = altering ? "Table changed." : "Table created.";
+      setDesignNotice(notice);
+      const rename = altering && "renameTable" in plan.change ? plan.change.renameTable.to : undefined;
+      const address: CatalogAddress = altering && !rename ? { kind: "columns", scope: plan.relation } : { kind: "relations", scope };
       const key = catalogKey(address);
       pages.current = { ...pages.current };
       delete pages.current[key];
+      if (altering) {
+        delete pages.current[catalogKey({ kind: "keys", scope: plan.relation })];
+        delete pages.current[catalogKey({ kind: "columns", scope: plan.relation })];
+      }
       setCache(pages.current);
       try {
         await fetchPage(address, id, epoch);
-        if (!pages.current[key]?.items.some((item) => item.name === plan.name)) {
-          setCreationNotice("Table created. Load more objects or refresh to locate it.");
+        if (address.kind === "relations" && !pages.current[key]?.items.some((item) => item.name === (rename ?? plan.name))) {
+          setDesignNotice(notice + " Load more objects or refresh to locate it.");
         }
       } catch {
-        setCreationNotice("Table created. Explorer refresh failed. Reload the schema.");
+        setDesignNotice(notice + " Explorer refresh failed. Reload the schema.");
       } finally {
         close();
       }
@@ -425,7 +454,7 @@ export function useCatalog() {
   }
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, design, creationNotice, problem: unknownNotice || problem, outcomeUnknown,
+  return { database, connected, loading, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
     cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }
