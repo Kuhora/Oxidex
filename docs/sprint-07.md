@@ -59,3 +59,15 @@ Review `git diff 4b5ad5b..de3cff2`. Commit `4764ad9` checks all index attributes
 Before `de3cff2`, loading page 15 of a 520-table schema removed the source branch in WebView2. The corrected selector crossed 17 pages with the form and selections intact. The test selected relation_520, returned to the first page, verified the selection and continued the foreign key flow. Both PostgreSQL TLS profiles passed and released all client backends. Types, lint, build, Rustfmt and workspace Clippy passed.
 
 Separate disposable PostgreSQL 17.12 TLS checks exercised DELETE and UPDATE with each of the five actions at SQL level. These did not exercise all five through the UI. Independent review remains pending.
+
+## 7.5 — B-tree indexes
+
+Independent review approved 7.4 through `ad7fd88`. Review `git diff ad7fd88..1758645` for the native guard, metadata and tests in `b9589b7` and Explorer integration in `1758645`. See [index scope and locking](architecture.md#b-tree-indexes).
+
+The five focused designer tests, fixed catalog request and ownership tests, Rustfmt, workspace Clippy, frontend type checking, lint and build passed. The initial type check caught a widened picker field type after adding sort direction. Restricting column selection to local and remote fields resolved it.
+
+The disposable PostgreSQL 17.12 TLS WebView2 Explorer fixture passed both profiles with zero remaining client backends. It checked ordinary and unique composite creation, direction edits invalidating preview, catalog order and uniqueness, PK and UNIQUE protection, included-column visibility, incorrect confirmation, cancellation and removal. A second session replaced an index after preview. The drop was refused and the observer confirmed both indexes survived. Restoring the original required another preview.
+
+The first run after screenshot instrumentation reused the capture-enabled test executable and failed on a missing capture directory. Refreshing timestamps on the restored test sources forced a rebuild. The rebuilt fixture passed without capture hooks. The failure and successful run remain in local target logs.
+
+Manual accessibility, index-specific connection loss, lock contention, and a schema swap during DROP INDEX remain untested. Independent review and final sprint validation are pending.

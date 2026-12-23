@@ -691,6 +691,12 @@ The source table retains its exclusive lock and ordinary-table check. PostgreSQL
 
 The selector reads pages through the same Explorer session and admission controls. It borrows loaded tree options initially. Subsequent pages stay in the dialog with selected entries pinned, so browsing a large target cannot evict the source from the tree. Changing targets releases obsolete reference pages. Closing the dialog discards the picker state.
 
+### B-tree indexes
+
+Alter table offers Create index with 1–32 distinct columns in selection order, ASC or DESC per column, and optional uniqueness. The existing design operation requires a writable idle Explorer, native preview and matching confirmation. The script takes an ACCESS EXCLUSIVE lock, so this first version can block readers and writers. It does not use CONCURRENTLY. The engine excludes name conflicts on the locked source and checks the resulting table OID, index name, ordered attribute numbers and uniqueness before commit.
+
+Catalog operation 19 lists visible column-based B-tree indexes for ordinary tables by OID. It requires schema usage and SELECT on every indexed or included column. Partial and expression indexes are omitted. The shared removal predicate excludes invalid, clustered, inherited, replica identity and constraint-linked indexes. A named drop requires confirmation, rechecks index OID, source table and eligibility under lock, uses RESTRICT, and aborts if the original index survives. Successful index changes reload the first index page. Table, column and key changes invalidate cached index definitions.
+
 ## Local storage and delivery
 
 The Windows x64 v0.1.0 distribution uses a per-user NSIS installer. Tauri embeds the production assets in `oxidex.exe`, and the bundle installs `oxidex-engine.exe` beside it. The host resolves the engine relative to its own executable. Startup retains Windows Credential UI, the exclusive WebView2 profile and alternative A. The installer uses the Microsoft WebView2 bootstrapper when the Evergreen Runtime is missing. The [Sprint 04 validation record](sprint-04-task-4.6-review.md) documents the package and its remaining validation gates.
