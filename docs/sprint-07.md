@@ -72,7 +72,7 @@ The disposable PostgreSQL 17.12 TLS WebView2 Explorer fixture passed both profil
 
 The first run after screenshot instrumentation reused the capture-enabled test executable and failed on a missing capture directory. Refreshing timestamps on the restored test sources forced a rebuild. The rebuilt fixture passed without capture hooks. The failure and successful run remain in local target logs.
 
-Manual accessibility, index-specific connection loss, lock contention, and a schema swap during DROP INDEX remain untested. Interruption during ALTER or DROP and loss of the acknowledgement after durable DDL also remain untested.
+Manual accessibility, index-specific connection loss, and lock contention remain untested. Interruption during ALTER or DROP and loss of the acknowledgement after durable DDL also remain untested.
 
 ## Local closeout
 
@@ -80,4 +80,10 @@ Validated `a292a8f` on Windows. Frontend type checking, lint and production buil
 
 Disposable PostgreSQL 17 TLS runs passed 20 checks (8 core, 1 engine, 2 Explorer and 9 desktop). Both WebView2 Explorer profiles left zero fixture client backends. After engine and parent loss, the last remote backend cleared after 34.6 and 35.1 seconds respectively. Cleanup does not resolve the unknown SQL outcome.
 
-Independent review approved through 7.4 (`ad7fd88`). The next checkpoint is independent review of `git diff ad7fd88..a292a8f` for 7.5. Local verification does not include remote CI or release.
+Independent review approved through 7.4 and approved 7.5 through `9012eeb` with one minor cache finding. The reviewer verified that a schema swap during DROP INDEX returned OX004 and preserved both indexes. Duplicate rejection, multiple NULLs and protection for FK, replica identity and clustered indexes also passed.
+
+### Index cache follow-up
+
+Creating a foreign key now invalidates the referenced table's index page. Dropping a table clears all cached index pages because outgoing references may be unloaded. The WebView2 regression checks an independent composite UNIQUE index across schemas. Drop index is available before the FK, protected after creation and available again after dropping the source table, without a global refresh.
+
+Both Explorer profiles passed on disposable PostgreSQL 17 with TLS and left zero fixture client backends. Type checking, lint, production build and diff checks passed. The remaining suite uses the evidence above. The follow-up was locally tested. Remote CI and publication are pending.

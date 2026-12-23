@@ -509,7 +509,20 @@ COMMIT`, '"transaction":"idle"');
       const original = await show("table", designed, alterSchema);
       await wait(() => item("column", "note", original));
       stage = "key-parent";
-      await query('CREATE TABLE IF NOT EXISTS "Sales Ω".accounts (id integer, region bigint, PRIMARY KEY (id, region))', '"succeeded"');
+      await query('CREATE TABLE IF NOT EXISTS "Sales Ω".accounts (id integer, region bigint)', '"succeeded"');
+      await query('CREATE UNIQUE INDEX IF NOT EXISTS accounts_pair ON "Sales Ω".accounts (id, region)', '"succeeded"');
+      const accounts = await show("table", "accounts", await show("schema", "Sales Ω"));
+      await wait(() => item("column", "region", accounts) && !busy());
+      const accountIndexes = await show("indexes", "Indexes", accounts);
+      async function checkAccountIndex(removable) {
+        stage = removable ? "account-removable" : "account-protected";
+        if (!item("index", "accounts_pair", accountIndexes)) await click("Load objects", accountIndexes);
+        const index = await show("index", "accounts_pair", accountIndexes);
+        if (Boolean(button("Drop index", index)) !== removable ||
+            index.textContent.includes("Protected index") === removable) throw new Error();
+      }
+      await wait(() => item("index", "accounts_pair", accountIndexes) && !busy());
+      await checkAccountIndex(true);
       async function addKey(kind, name, local, remote, table) {
         stage = "key-" + name;
         await settled();
@@ -596,6 +609,7 @@ COMMIT`, '"transaction":"idle"');
       }
       await addKey("unique", "order_unique", ["alpha", 'z"key']);
       await addKey("foreign", "order_account", ['z"key', "alpha"], ["id", "region"], "accounts");
+      await checkAccountIndex(false);
       await addKey("foreign", "order_parent", ["alpha"], ["id"], "Orders");
       stage = "key-catalog";
       await query(`SELECT count(*) = 3 FROM pg_constraint WHERE conrelid = 'warehouse."${designed}"'::regclass AND (
@@ -742,6 +756,7 @@ SELECT pg_advisory_xact_lock(7301)`, '"inTransaction"');
       stage = "drop-table";
       await drop(updated, renamed, false);
       await expectExplorerFocus();
+      await checkAccountIndex(true);
       await wait(() => !item("table", renamed, alterSchema) && item("table", "Orders", alterSchema));
       set("db-mode", "statement");
       await click("Disconnect Explorer", root);

@@ -462,7 +462,7 @@ export function useCatalog() {
         pendingDesign.current = "";
       }
       const dropped = altering && "dropTable" in plan.change;
-      const addingKey = altering && "addKey" in plan.change;
+      const addingKey = altering && "addKey" in plan.change ? plan.change.addKey : undefined;
       const indexChange = altering && ("createIndex" in plan.change || "dropIndex" in plan.change);
       const notice = indexChange ? ("createIndex" in plan.change ? "Index created." : "Index dropped.") : addingKey ? "Constraint added." : dropped ? "Table dropped." : altering && "dropColumn" in plan.change ? "Column dropped." : altering ? "Table changed." : "Table created.";
       setDesignNotice(notice);
@@ -471,7 +471,16 @@ export function useCatalog() {
       const key = catalogKey(address);
       pages.current = { ...pages.current };
       delete pages.current[key];
-      if (altering) delete pages.current[catalogKey({ kind: "indexes", scope: plan.relation })];
+      if (dropped) {
+        // Outgoing FKs can protect indexes on tables outside the loaded key pages.
+        for (const page of Object.keys(pages.current)) {
+          if (page.startsWith("indexes:")) delete pages.current[page];
+        }
+      } else if (altering) {
+        delete pages.current[catalogKey({ kind: "indexes", scope: plan.relation })];
+        const target = addingKey?.reference;
+        if (target) delete pages.current[catalogKey({ kind: "indexes", scope: target.relation })];
+      }
       if (altering && !addingKey && !indexChange) {
         delete pages.current[catalogKey({ kind: "keys", scope: plan.relation })];
         delete pages.current[catalogKey({ kind: "columns", scope: plan.relation })];
