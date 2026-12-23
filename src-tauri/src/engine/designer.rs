@@ -25,8 +25,131 @@ fn identifier(name: &str) -> Result<String, PublicError> {
     Ok(format!("\"{}\"", name.replace('"', "\"\"")))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alter {
+    schema: String,
+    name: String,
+    relation: u32,
+    change: Change,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum Change {
+    RenameTable {
+        to: String,
+    },
+    AddColumn {
+        name: String,
+        kind: String,
+        nullable: bool,
+    },
+    RenameColumn {
+        number: i16,
+        column: String,
+        to: String,
+    },
+    SetNullable {
+        number: i16,
+        column: String,
+        nullable: bool,
+    },
+}
+
+fn column_type(kind: &str) -> Result<&'static str, PublicError> {
+    match kind {
+        "integer" => Ok("integer"),
+        "bigint" => Ok("bigint"),
+        "text" => Ok("pg_catalog.text"),
+        "boolean" => Ok("boolean"),
+        _ => Err(InvalidInput),
+    }
+}
+
+fn literal(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn alter(plan: Alter) -> Result<String, PublicError> {
+    let oid = plan.relation;
+    if oid == 0 {
+        return Err(InvalidInput);
+    }
+    let table = format!("{}.{}", identifier(&plan.schema)?, identifier(&plan.name)?);
+    let mut guard = String::new();
+    let mut target = |number: i16, column: &str| {
+        if number <= 0 {
+            return Err(InvalidInput);
+        }
+        guard = format!(
+            "\n      AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = c.oid AND attnum = {number} AND NOT attisdropped AND attname = {})",
+            literal(column)
+        );
+        identifier(column)
+    };
+    let action = match plan.change {
+        Change::RenameTable { to } if to != plan.name => format!("RENAME TO {}", identifier(&to)?),
+        Change::AddColumn {
+            name,
+            kind,
+            nullable,
+        } => format!(
+            "ADD COLUMN {} {}{}",
+            identifier(&name)?,
+            column_type(&kind)?,
+            if nullable { "" } else { " NOT NULL" }
+        ),
+        Change::RenameColumn { number, column, to } if column != to => format!(
+            "RENAME COLUMN {} TO {}",
+            target(number, &column)?,
+            identifier(&to)?
+        ),
+        Change::SetNullable {
+            number,
+            column,
+            nullable,
+        } => format!(
+            "ALTER COLUMN {} {} NOT NULL",
+            target(number, &column)?,
+            if nullable { "DROP" } else { "SET" }
+        ),
+        _ => return Err(InvalidInput),
+    };
+    // Lock and compare catalog identities before altering a possibly stale selection.
+    let body = format!("BEGIN
+  LOCK TABLE ONLY {table} IN ACCESS EXCLUSIVE MODE;
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_class c
+    WHERE c.oid = {oid} AND c.oid = pg_catalog.to_regclass({})
+      AND c.relkind = 'r' AND c.relpersistence <> 't'
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE c.oid IN (inhrelid, inhparent)){guard}
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OX001', MESSAGE = 'Refresh Explorer';
+  END IF;
+  ALTER TABLE ONLY {table} {action};
+END;", literal(&table));
+    let mut tag = String::from("ox");
+    while body.contains(&format!("${tag}$")) {
+        tag.push('x');
+    }
+    Ok(format!(
+        "SET TRANSACTION READ WRITE;\nDO ${tag}$\n{body}\n${tag}$ LANGUAGE plpgsql;"
+    ))
+}
+
 pub(super) fn ddl(request: &[u8]) -> Result<String, PublicError> {
-    let table: Table = serde_json::from_slice(request).map_err(|_| InvalidInput)?;
+    let sql = match serde_json::from_slice::<Table>(request) {
+        Ok(table) => create(table)?,
+        Err(_) => alter(serde_json::from_slice(request).map_err(|_| InvalidInput)?)?,
+    };
+    if sql.len() > oxidex_desktop::protocol::MAX_PREVIEW {
+        return Err(PublicError::LimitExceeded);
+    }
+    Ok(sql)
+}
+
+fn create(table: Table) -> Result<String, PublicError> {
     if !(1..=64).contains(&table.columns.len()) {
         return Err(InvalidInput);
     }
@@ -38,13 +161,7 @@ pub(super) fn ddl(request: &[u8]) -> Result<String, PublicError> {
         if !names.insert(column.name) || (column.primary && column.nullable) {
             return Err(InvalidInput);
         }
-        let kind = match column.kind.as_str() {
-            "integer" => "integer",
-            "bigint" => "bigint",
-            "text" => "pg_catalog.text",
-            "boolean" => "boolean",
-            _ => return Err(InvalidInput),
-        };
+        let kind = column_type(&column.kind)?;
         let constraint = if column.nullable { "" } else { " NOT NULL" };
         definitions.push(format!("{name} {kind}{constraint}"));
         if column.primary {
@@ -64,9 +181,6 @@ pub(super) fn ddl(request: &[u8]) -> Result<String, PublicError> {
         identifier(&table.name)?,
         definitions.join(",\n  ")
     );
-    if sql.len() > oxidex_desktop::protocol::MAX_PREVIEW {
-        return Err(PublicError::LimitExceeded);
-    }
     Ok(sql)
 }
 
@@ -74,6 +188,26 @@ pub(super) fn ddl(request: &[u8]) -> Result<String, PublicError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn designer_alter_guards_and_quotes() {
+        let mut plan = json!({"schema":"a","name":"x$ox$","relation":17,"change":{"renameColumn":{"column":"c'\\","number":2,"to":"\";END;--"}}});
+        let sql = ddl(plan.to_string().as_bytes()).unwrap();
+        assert!(sql.contains("DO $oxx$"));
+        assert!(sql.contains("c.oid = 17"));
+        assert!(sql.contains("attnum = 2"));
+        assert!(sql.contains("attname = E'c''\\\\'"));
+        assert!(sql.contains("TO \"\"\";END;--\""));
+        for change in [
+            json!({"renameTable":{"to":"x$ox$"}}),
+            json!({"addColumn":{"name":"x","kind":"int;","nullable":true}}),
+            json!({"setNullable":{"column":"x","number":0,"nullable":false}}),
+            json!({"sql":"ALTER TABLE"}),
+        ] {
+            plan["change"] = change;
+            assert!(ddl(plan.to_string().as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn designer_quotes_and_validates() {
