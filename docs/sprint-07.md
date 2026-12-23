@@ -16,3 +16,11 @@ Starting from `6c9c3da`, the native contract and bounded preflight are in `4b026
 The first preview exposed a rejected array in IPC preflight. The catalog assertion initially used script output and now reads a typed statement result. A suggestions check failed once before the designer opened and now waits for the editor to render the input. One restricted run timed out after document revocation. Both final Explorer runs passed consecutively. A concurrent fixture rebuild failed during workspace validation and passed in isolation. Local logs remain under ignored target files.
 
 Manual accessibility, explicit refresh failure after successful creation, a physical network partition, durable commit acknowledgement loss, and a separate boolean or single-key creation in WebView2 remain unverified. Independent review and hosted CI are pending.
+
+## 7.2 — Alter table and column
+
+The 7.1 review fixes bounded previews and handled contention before Poll admission in `c5e5b10` and `cdf0f5c`. Review the [alteration contract](architecture.md#visual-table-alterations) and `git diff cdf0f5c..c543032 -- src src-tauri`. Native generation is in `bde6314`, with UI and fixture in `c543032`.
+
+Both designer unit tests, frontend types, lint, build, Rustfmt and workspace Clippy passed. The PostgreSQL TLS Explorer fixture passed both WebView2 profiles with zero remaining client backends. It added a boolean column, set NOT NULL, renamed the column with an embedded quote, restored nullability, renamed the table and checked the refreshed tree. A second session renamed the column and the stale Explorer action failed as expected. The first run loaded extra columns before the existing cache pressure check. Moving the scenario to a fresh Explorer session preserved the original cache assertions.
+
+Type conversion, defaults, destructive removal, inheritance and partition editing are outside this increment. Manual accessibility, concurrent table replacement, lock timeout and interruption specifically during ALTER remain untested.

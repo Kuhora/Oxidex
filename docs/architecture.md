@@ -671,6 +671,12 @@ Mailbox operation 18 carries a structured definition and a preview/apply flag. T
 
 The engine submits SET TRANSACTION READ WRITE and CREATE TABLE together in one simple-query message. PostgreSQL's implicit transaction rolls back on error and leaves the read-only default intact. Editor transactions are separate. Only confirmed success reloads the schema's first relations page. Larger schemas may require Load more. A refresh error preserves the creation notice. Unconfirmed submission invalidates the tree and requires explicit recovery without replay.
 
+### Visual table alterations
+
+The same session-bound preview and apply operation supports one change at a time on a standalone ordinary table. Alter table offers rename and add column. Alter column offers rename and SET or DROP NOT NULL. Add column uses the creation type list without defaults or backfills. PostgreSQL checks privileges, constraints and existing data.
+
+The generated script runs a PL/pgSQL block inside the implicit read-write transaction. It locks ONLY the named table in ACCESS EXCLUSIVE mode and checks the relation OID, kind and inheritance membership. A column operation also verifies the positive attribute number and name. A mismatch aborts the operation. The block delimiter is chosen after rendering the body to avoid collisions with identifiers. The Explorer reloads the first affected page and invalidates cached keys. External queries using an old name may need manual changes.
+
 ## Local storage and delivery
 
 The Windows x64 v0.1.0 distribution uses a per-user NSIS installer. Tauri embeds the production assets in `oxidex.exe`, and the bundle installs `oxidex-engine.exe` beside it. The host resolves the engine relative to its own executable. Startup retains Windows Credential UI, the exclusive WebView2 profile and alternative A. The installer uses the Microsoft WebView2 bootstrapper when the Evergreen Runtime is missing. The [Sprint 04 validation record](sprint-04-task-4.6-review.md) documents the package and its remaining validation gates.
