@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { catalogCandidates, catalogDatabase, catalogKey, catalogLimits, catalogPage, catalogText, retainCatalogPage, roots } from "../catalog-model";
-import type { CatalogAddress, CatalogCache } from "../catalog-model";
+import type { CatalogAddress, CatalogCache, CatalogPage } from "../catalog-model";
 import type { Column, ExecutionEvent, Field, TerminalReport, TransactionState } from "../ipc/results";
 import { consume, exchange, observeTransaction, rendererPolicy, rendererReady, requireReply, transactionCodes, TransportLost } from "../renderer-transport";
 import type { TransactionCommand } from "../renderer-transport";
@@ -226,14 +226,26 @@ export function useCatalog() {
     });
   }
 
+  async function readCatalogPage(address: CatalogAddress, id: bigint, epoch: number, after: number) {
+    const rows = await readPage(id, opcodes[address.kind], address.scope, after, () => epoch !== generation.current);
+    if (epoch === generation.current) return catalogPage(address.kind, rows, after);
+  }
+
+  function loadOptions(address: CatalogAddress, after: number, accept: (page: CatalogPage) => void) {
+    const id = session.current;
+    if (!id || !database || outcomeUnknown) return;
+    run("keyOptions", async (epoch) => {
+      const page = await readCatalogPage(address, id, epoch, after);
+      if (page && epoch === generation.current) accept(page);
+    });
+  }
+
   async function fetchPage(address: CatalogAddress, id: bigint, epoch: number) {
     const key = catalogKey(address);
     const existing = pages.current[key];
     if ((existing && existing.next === undefined) || epoch !== generation.current) return;
-    const after = existing?.next ?? 0;
-    const rows = await readPage(id, opcodes[address.kind], address.scope, after, () => epoch !== generation.current);
-    if (epoch !== generation.current) return;
-    const page = catalogPage(address.kind, rows, after);
+    const page = await readCatalogPage(address, id, epoch, existing?.next ?? 0);
+    if (!page || epoch !== generation.current) return;
     const retained = retainCatalogPage(pages.current, address, page);
     pages.current = retained.cache;
     setCache(pages.current);
@@ -472,7 +484,7 @@ export function useCatalog() {
   }
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
+  return { database, connected, loading, loadOptions, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
     cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }

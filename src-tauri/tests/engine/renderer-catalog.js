@@ -522,6 +522,36 @@ COMMIT`, '"transaction":"idle"');
         }
         if (remote) {
           await choose("Column 1", local[0]);
+          if (name === "order_account") {
+            stage = "key-selector-pressure";
+            await choose("Schema", "catalog_pressure");
+            await choose("Table", "relation_001");
+            await choose("Reference 1", "id");
+            await settled();
+            const selected = (label) => dialog.querySelector(`select[aria-label="${label}"]`)?.value;
+            const source = selected("Column 1");
+            const target = selected("Table");
+            const column = selected("Reference 1");
+            for (let page = 2; page <= 17; page++) {
+              await click("Load more tables", dialog);
+              await settled();
+              if (!dialog.isConnected || !original.isConnected) {
+                stage = "key-selector-evicted-" + page;
+                throw new Error();
+              }
+              if (selected("Column 1") !== source || selected("Table") !== target || selected("Reference 1") !== column ||
+                document.getElementById("key-name").value !== name) throw new Error();
+            }
+            await choose("Table", "relation_520");
+            await settled();
+            await choose("Reference 1", "id");
+            const lastTable = selected("Table");
+            await click("First page of tables", dialog);
+            await settled();
+            if (selected("Table") !== lastTable || selected("Reference 1") !== column ||
+              ![...dialog.querySelector('select[aria-label="Table"]').options].some((o) => o.textContent === "relation_001")) throw new Error();
+            stage = "key-" + name;
+          }
           await choose("Schema", table === "accounts" ? "Sales Ω" : "warehouse");
           await choose("Table", table);
           await settled();
