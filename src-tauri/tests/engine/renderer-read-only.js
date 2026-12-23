@@ -29,6 +29,12 @@ void (async () => {
   }
   try {
     await wait(() => document.querySelector(".production-context") && document.querySelector(".read-only-context"));
+    stage = "designer-read-only";
+    button("Load database").click();
+    await wait(() => button("Create table"));
+    if (!button("Create table").disabled) throw new Error();
+    document.querySelector('[aria-label="Disconnect Explorer"]').click();
+    await wait(() => button("Load database"));
     stage = "select";
     await run("SELECT id FROM public.oxidex_policy_probe", '"succeeded"');
     await wait(() => document.querySelector("#result-table tbody td")?.textContent === "1");

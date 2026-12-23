@@ -80,6 +80,7 @@ void (async () => {
     const sql = document.getElementById("sql");
     sql.focus();
     set("sql", value);
+    await wait(() => editor(0).querySelector(".sql-highlight")?.textContent === value + "\n");
     sql.setSelectionRange(value.length, value.length);
     sql.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", key: " ", ctrlKey: true, bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -284,6 +285,55 @@ void (async () => {
       await wait(() => !window.fixtureCatalogHeld);
     }
     await closeRecords(editable);
+    stage = "designer";
+    const designed = "Designed " + Date.now();
+    async function design(name, branch = warehouse) {
+      await click("Create table", branch);
+      const form = await wait(() => root.querySelector(".designer[open]"));
+      stage = "designer-fields";
+      set("design-name", name);
+      set("design-column-0", 'z"key');
+      form.querySelectorAll("input[type=checkbox]")[1].click();
+      await click("Add column", form);
+      await wait(() => document.getElementById("design-column-1"));
+      set("design-column-1", "alpha");
+      set("design-type-1", "bigint");
+      form.querySelectorAll("input[type=checkbox]")[3].click();
+      await click("Add column", form);
+      await wait(() => document.getElementById("design-column-2"));
+      set("design-column-2", "note");
+      set("design-type-2", "text");
+      form.querySelectorAll("input[type=checkbox]")[4].click();
+      stage = "designer-preview";
+      await click("Preview DDL", form);
+      await wait(() => form.querySelector("pre")?.textContent.includes('PRIMARY KEY ("z""key", "alpha")'));
+      return form;
+    }
+    const cancelled = await design(designed);
+    await click("Cancel", cancelled);
+    await wait(() => !cancelled.isConnected && document.activeElement === button("Create table", warehouse));
+    stage = "designer-invalidation";
+    const form = await design("discard");
+    set("design-name", designed);
+    await wait(() => !button("Confirm creation", form) && !form.querySelector("pre"));
+    await click("Preview DDL", form);
+    await wait(() => form.querySelector("pre")?.textContent.includes(designed));
+    stage = restricted ? "designer-denied" : "designer-create";
+    await click("Confirm creation", form);
+    if (restricted) {
+      await wait(() => form.textContent.includes("denied table creation"));
+      await click("Cancel", form);
+    } else {
+      await wait(() => item("table", designed, warehouse));
+      stage = "designer-conflict";
+      const duplicate = await design(designed);
+      await click("Confirm creation", duplicate);
+      await wait(() => duplicate.textContent.includes("Name already in use"));
+      if (document.getElementById("design-name").value !== designed) throw new Error();
+      await click("Cancel", duplicate);
+    }
+    await wait(() => !root.querySelector(".designer"));
+
     if (restricted) {
       stage = "privileges";
       if (item("schema", "catalog_hidden") || item("table", "no_reader_access", warehouse) || item("column", "private_note", sameName)) {
@@ -296,6 +346,7 @@ void (async () => {
       await wait(() => window.fixtureCatalogArmed);
       await show("view", "Monthly ∑", sales);
       await wait(busy);
+      stage = "revocation-clear";
       location.hash = "catalog-revoke";
       await wait(() => !root.querySelector("[data-catalog-database]"));
       stage = "revocation-status";
@@ -322,6 +373,15 @@ void (async () => {
       await wait(() => item("table", "committed_catalog_fixture", publicTree));
       if (item("table", "oxidex_catalog_uncommitted", publicTree)) throw new Error("shared editor transaction");
       await query("ROLLBACK", '"transaction":"idle"');
+      stage = "designer-catalog";
+      set("db-mode", "statement");
+      await query(`SELECT array_agg(attname::text ORDER BY attnum) = ARRAY['z"key','alpha','note']
+        AND array_agg(format_type(atttypid,atttypmod) ORDER BY attnum) = ARRAY['integer','bigint','text']
+        AND array_agg(attnotnull ORDER BY attnum) = ARRAY[true,true,false]
+        AND (SELECT conkey FROM pg_constraint WHERE conrelid = 'warehouse."${designed}"'::regclass AND contype = 'p') = ARRAY[1,2]::smallint[]
+        FROM pg_attribute WHERE attrelid = 'warehouse."${designed}"'::regclass AND attnum > 0`, '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
+      set("db-mode", "script");
       stage = "cache-pressure";
       const pressure = await show("schema", "catalog_pressure");
       for (let edge = 32; edge <= 512; edge += 32) {
@@ -365,6 +425,19 @@ void (async () => {
       await click("Disconnect Explorer", root);
       await wait(() => !root.querySelector("[data-catalog-database]") && button("Load database", root));
       await sample("disconnected");
+      stage = "designer-loss";
+      await query("SELECT setval('public.creation_attempts', 1, false)", '"succeeded"');
+      await loadDatabase();
+      const target = await show("schema", "warehouse");
+      await settled();
+      const lost = await design("interrupt_creation", target);
+      await click("Confirm creation", lost);
+      await wait(() => problem().includes("Table creation outcome unknown") && !busy());
+      if (!button("Refresh metadata", root).disabled || root.querySelector("[data-catalog-database]")) throw new Error();
+      await click("Disconnect Explorer", root);
+      await wait(() => button("Load database", root) && !busy());
+      await query("SELECT last_value = 1 AND is_called AND to_regclass('warehouse.interrupt_creation') IS NULL FROM public.creation_attempts", '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
       // Measurement runs share one disposable server across independent WebView2 processes.
       await query("SELECT setval('public.update_attempts', 1, false), setval('public.commit_attempts', 1, false)", '"succeeded"');
       for (const command of ["update", "commit"]) {

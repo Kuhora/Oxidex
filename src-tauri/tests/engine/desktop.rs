@@ -730,9 +730,65 @@ fn check_renderer_postgres(view: &WebviewWindow, engine: &Engine) {
     }
 }
 
+fn check_design_policy(engine: &Engine, fixture: &PostgresFixture, read_only: bool) {
+    let user = if read_only {
+        "oxidex_reader"
+    } else {
+        "oxidex_probe"
+    };
+    let config = fixture.config_for(2, &fixture.password, user, read_only);
+    let SessionReply::Opening(session) = fixture_session(
+        engine,
+        1,
+        SessionOp::OpenCatalog {
+            profile: 2,
+            config: &config,
+        },
+    ) else {
+        panic!("catalog admission")
+    };
+    assert_eq!(
+        wait_for_session(engine, 1, session),
+        SessionReply::State(SessionState::Connected)
+    );
+    let plan = br#"{"schema":"public","name":"probe","columns":[{"name":"id","kind":"integer","nullable":false,"primary":true}]}"#;
+    let design = |apply, request: &[u8]| {
+        fixture_session(
+            engine,
+            1,
+            SessionOp::Design {
+                session,
+                apply,
+                request,
+            },
+        )
+    };
+    let reject = SessionReply::Error(PublicError::Unauthorized);
+    if read_only {
+        assert_eq!(design(false, plan), reject);
+        assert_eq!(design(true, plan), reject);
+    } else {
+        let invalid = SessionReply::Error(PublicError::InvalidInput);
+        assert_eq!(design(true, plan), invalid);
+        assert!(matches!(design(false, plan), SessionReply::Preview(_)));
+        let changed = std::str::from_utf8(plan).unwrap().replace("probe", "other");
+        assert_eq!(design(true, changed.as_bytes()), invalid);
+        assert_eq!(design(true, plan), invalid);
+    }
+    assert_eq!(
+        fixture_session(engine, 1, SessionOp::Close { session }),
+        SessionReply::Closing
+    );
+    assert_eq!(
+        wait_for_session(engine, 1, session),
+        SessionReply::State(SessionState::Closed)
+    );
+}
+
 fn check_catalog(view: &WebviewWindow, engine: &Engine, fixture: &PostgresFixture, exit: Exit) {
     let restricted = matches!(exit, Exit::Catalog(true));
     if !restricted {
+        check_design_policy(engine, fixture, false);
         load::memory("catalog-baseline", engine);
     }
     let captures = std::env::var_os("OXIDEX_CATALOG_CAPTURES").map(std::path::PathBuf::from);
@@ -970,6 +1026,7 @@ fn check_read_only(view: &WebviewWindow, engine: &Engine, fixture: &PostgresFixt
             SessionReply::State(SessionState::Closed)
         );
     }
+    check_design_policy(engine, fixture, true);
     view.eval(include_str!("renderer-read-only.js")).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(16);
     loop {

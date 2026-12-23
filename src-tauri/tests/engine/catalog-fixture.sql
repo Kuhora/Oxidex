@@ -74,3 +74,18 @@ CREATE TRIGGER during_update AFTER UPDATE ON public.loss_probe
     FOR EACH ROW EXECUTE FUNCTION public.interrupt_record();
 CREATE CONSTRAINT TRIGGER during_commit AFTER UPDATE ON public.loss_probe
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.interrupt_record();
+
+CREATE SEQUENCE public.creation_attempts;
+CREATE FUNCTION public.interrupt_creation() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_event_trigger_ddl_commands()
+               WHERE object_identity = 'warehouse.interrupt_creation') THEN
+        PERFORM nextval('public.creation_attempts');
+        PERFORM pg_terminate_backend(pg_backend_pid());
+        PERFORM pg_sleep(2);
+        RAISE EXCEPTION 'expected backend termination';
+    END IF;
+END
+$$;
+CREATE EVENT TRIGGER interrupt_creation ON ddl_command_end
+    WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION public.interrupt_creation();
