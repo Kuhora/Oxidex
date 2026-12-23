@@ -45,6 +45,26 @@ const CREDENTIALS: &str = "CREATE TABLE credentials(
     CHECK(deleting=0 OR active IS NULL)
 ) STRICT, WITHOUT ROWID";
 
+const HISTORY_POLICY: &str = "CREATE TABLE history_policy(
+    profile BLOB PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL CHECK(generation>0),
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+    days INTEGER NOT NULL CHECK(days BETWEEN 1 AND 30)
+) STRICT, WITHOUT ROWID";
+
+const HISTORY: &str = "CREATE TABLE history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id BETWEEN 1 AND 9007199254740991),
+    profile BLOB NOT NULL REFERENCES history_policy(profile) ON DELETE CASCADE,
+    generation INTEGER NOT NULL CHECK(generation>0),
+    ticket BLOB NOT NULL CHECK(length(ticket)=16),
+    created INTEGER NOT NULL CHECK(created BETWEEN 0 AND 253402300799),
+    source TEXT NOT NULL CHECK(octet_length(source) BETWEEN 1 AND 4096 AND instr(source,char(0))=0),
+    mode INTEGER NOT NULL CHECK(mode IN (0,1)),
+    outcome INTEGER NOT NULL CHECK(outcome BETWEEN 0 AND 4)
+) STRICT";
+
+const TICKET: &str = "CREATE UNIQUE INDEX history_ticket ON history(ticket)";
+
 // The participant lease is held across marker creation, publication and cleanup.
 fn begin_bootstrap(path: &Path) -> Result<std::path::PathBuf> {
     let id = Uuid::new_v4();
@@ -286,14 +306,23 @@ pub(super) fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
         tx.execute_batch(CREDENTIALS)?;
         tx.pragma_update(None, "user_version", 3)?;
     }
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == 3 {
+        check_schema(&tx, 3)?;
+        tx.execute_batch(HISTORY_POLICY)?;
+        tx.execute_batch(HISTORY)?;
+        tx.execute_batch(TICKET)?;
+        tx.pragma_update(None, "user_version", 4)?;
+    }
     verify(&tx)?;
+    super::history::on_open(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
 pub(super) fn verify(db: &Connection) -> Result<()> {
-    check_schema(db, 3)?;
-    validate_rows(db)
+    check_schema(db, 4)?;
+    validate_rows(db)?;
+    super::history::verify(db)
 }
 
 fn check_schema(db: &Connection, version: i32) -> Result<()> {
@@ -310,7 +339,7 @@ fn check_schema(db: &Connection, version: i32) -> Result<()> {
     // Reject extra objects (even triggers, indexes and views) before reading user rows.
     if db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
         r.get::<_, i32>(0)
-    })? != version
+    })? != if version == 4 { 7 } else { version }
     {
         return Err(Error::Incompatible);
     }
@@ -320,6 +349,10 @@ fn check_schema(db: &Connection, version: i32) -> Result<()> {
     if !table.exists(["profiles", PROFILES])?
         || (version >= 2 && !table.exists(["preferences", PREFERENCES])?)
         || (version >= 3 && !table.exists(["credentials", CREDENTIALS])?)
+        || (version >= 4 && (!table.exists(["history_policy", HISTORY_POLICY])?
+            || !table.exists(["history", HISTORY])?
+            || !table.exists(["sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)"])?
+            || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='history_ticket' AND tbl_name='history' AND sql=?1")?.exists([TICKET])?))
     {
         return Err(Error::Incompatible);
     }
@@ -469,6 +502,45 @@ mod tests {
     }
 
     #[test]
+    fn version_three_upgrade_preserves_vault_link_and_rolls_back_partial_history_schema() {
+        let mut db = version_one();
+        db.execute_batch(PREFERENCES).unwrap();
+        db.execute_batch(CREDENTIALS).unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+        let id = Uuid::new_v4();
+        let active = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO profiles VALUES(?1,2,'test','localhost',5432,'db','user',0,0,NULL)",
+            [id.as_bytes()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO credentials VALUES(?1,?2,NULL,0)",
+            [id.as_bytes(), active.as_bytes()],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA max_page_count=5").unwrap();
+        assert!(migrate(&mut db, false).is_err());
+        check_schema(&db, 3).unwrap();
+        db.execute_batch("PRAGMA max_page_count=8192").unwrap();
+        migrate(&mut db, false).unwrap();
+        assert!(
+            db.prepare("SELECT 1 FROM credentials WHERE profile=?1 AND active=?2")
+                .unwrap()
+                .exists([id.as_bytes(), active.as_bytes()])
+                .unwrap()
+        );
+        assert!(
+            !db.prepare("SELECT 1 FROM history_policy")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        db.execute_batch("DROP INDEX history_ticket").unwrap();
+        assert!(matches!(verify(&db), Err(Error::Incompatible)));
+    }
+
+    #[test]
     fn invalid_legacy_uuid_rolls_back_ddl_and_version() {
         let mut db = version_one();
         // Structurally valid SQLite row, but a nil UUID is never an Oxidex profile.
@@ -489,7 +561,7 @@ mod tests {
     fn rejects_foreign_future_and_modified_schemas_without_migration() {
         for sql in [
             "PRAGMA application_id=0",
-            "PRAGMA user_version=4",
+            "PRAGMA user_version=5",
             "CREATE TRIGGER extra BEFORE DELETE ON profiles BEGIN SELECT 1; END",
             "ALTER TABLE profiles ADD COLUMN extra TEXT",
         ] {

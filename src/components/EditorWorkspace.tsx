@@ -8,9 +8,10 @@ import type { CatalogCandidate } from "../catalog-model";
 import { QueryEditor, QueryToolbar } from "./QueryControls";
 import { ResultsPanel } from "./ResultsPanel";
 import { Splitter } from "./Splitter";
+import { exceedsHistoryLimit } from "../history-transport";
 
 type Submission = { sql: string; mode: string; parameters: unknown[]; timeout: number };
-export type WorkspaceHandle = { closeTab: () => Promise<boolean> };
+export type WorkspaceHandle = { closeTab: () => Promise<boolean>; restoreSql: (sql: string, mode: string) => boolean };
 const transactionText: Record<TransactionState, string> = {
   idle: "Transaction idle", inTransaction: "In transaction", failedTransaction: "Transaction aborted", unknown: "Transaction unknown",
 };
@@ -165,10 +166,21 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     }
   }
   useEffect(() => reportClosable(panel, closable), [panel, closable, reportClosable]);
-  useImperativeHandle(ref, () => ({ closeTab: async () => {
-    if (!closable || working.current) return false;
-    return session ? run(() => close(session)) : true;
-  } }));
+  useImperativeHandle(ref, () => ({
+    closeTab: async () => {
+      if (!closable || working.current) return false;
+      return session ? run(() => close(session)) : true;
+    },
+    restoreSql: (text, savedMode) => {
+      if (working.current || warning) return false;
+      setSql(text);
+      setMode(savedMode);
+      setParams("[]");
+      setFeedback("SQL restored. Review it and supply any required parameters before running.");
+      requestAnimationFrame(() => document.getElementById(field("sql"))?.focus());
+      return true;
+    },
+  }));
 
   async function close(id: bigint) {
     try {
@@ -187,6 +199,9 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     }
   }
   function dispatch(submission: Submission) {
+    if (exceedsHistoryLimit(submission.sql)) {
+      setFeedback("This SQL exceeds the 4 KiB history limit. It will run without being saved.");
+    }
     run(async () => execute(session ?? await open(), submission));
   }
   function submit(text: string) {

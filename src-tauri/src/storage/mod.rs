@@ -1,5 +1,6 @@
 //! Native host only. No renderer commands or caller-selected SQL, targets or paths.
 mod db;
+pub(crate) mod history;
 mod path;
 mod protocol;
 mod records;
@@ -16,7 +17,11 @@ use rusqlite::ErrorCode;
 use std::{
     os::windows::io::AsRawHandle,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -56,6 +61,8 @@ struct Job {
     request: Request,
     reply: oneshot::Sender<Completion>,
     slot: OwnedSemaphorePermit,
+    scope: Option<Arc<AtomicBool>>,
+    history_error: Option<Arc<AtomicBool>>,
 }
 
 pub struct Storage {
@@ -100,7 +107,13 @@ impl Storage {
                 let mut state = None;
                 for job in std::iter::once(first).chain(jobs) {
                     let answer = (|| {
-                        if failed || expired() {
+                        if failed
+                            || expired()
+                            || job
+                                .scope
+                                .as_ref()
+                                .is_some_and(|s| !s.load(Ordering::Acquire))
+                        {
                             return Err(Error::Closed);
                         }
                         let path = file.as_ref().map_err(|e| *e)?;
@@ -115,7 +128,12 @@ impl Storage {
                             state = Some(db::open(path)?);
                             path::check(path)?;
                         }
-                        if expired() {
+                        if expired()
+                            || job
+                                .scope
+                                .as_ref()
+                                .is_some_and(|s| !s.load(Ordering::Acquire))
+                        {
                             return Err(Error::Closed);
                         }
                         records::execute(state.as_mut().ok_or(Error::Unavailable)?, job.request)
@@ -134,6 +152,13 @@ impl Storage {
                         }
                         failed = true;
                     }
+                    if let Some(flag) = job.history_error
+                        && answer
+                            .as_ref()
+                            .is_err_and(|e| !matches!(e, Error::Conflict | Error::Closed))
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
                     let _ = job.reply.send((answer, job.slot));
                 }
                 match state {
@@ -151,6 +176,15 @@ impl Storage {
     }
 
     fn submit(&self, request: Request) -> Result<oneshot::Receiver<Completion>> {
+        self.submit_scoped(request, None, None)
+    }
+
+    fn submit_scoped(
+        &self,
+        request: Request,
+        scope: Option<Arc<AtomicBool>>,
+        history_error: Option<Arc<AtomicBool>>,
+    ) -> Result<oneshot::Receiver<Completion>> {
         request.validate()?;
         let running = self.sender.lock().map_err(|_| Error::Closed)?;
         let running = running.as_ref().ok_or(Error::Closed)?;
@@ -171,12 +205,47 @@ impl Storage {
                 request,
                 reply,
                 slot,
+                scope,
+                history_error,
             })
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => Error::Busy,
                 mpsc::TrySendError::Disconnected(_) => Error::Closed,
             })?;
         Ok(receiver)
+    }
+
+    pub(crate) fn history_enqueue(
+        &self,
+        id: uuid::Uuid,
+        action: history::Action,
+        alive: Arc<AtomicBool>,
+        error: Arc<AtomicBool>,
+    ) -> Result<()> {
+        self.submit_scoped(Request::History(id, action), Some(alive), Some(error))
+            .map(|_| ())
+    }
+
+    pub(crate) fn history_call(
+        &self,
+        id: uuid::Uuid,
+        action: history::Action,
+        alive: Arc<AtomicBool>,
+    ) -> Result<Response> {
+        let mut reply = self.submit_scoped(Request::History(id, action), Some(alive), None)?;
+        let deadline = Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            match reply.try_recv() {
+                Ok((answer, _)) => return answer,
+                Err(oneshot::error::TryRecvError::Closed) => return Err(Error::Unconfirmed),
+                Err(oneshot::error::TryRecvError::Empty) if Instant::now() >= deadline => {
+                    return Err(Error::Unconfirmed);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    thread::sleep(std::time::Duration::from_millis(2))
+                }
+            }
+        }
     }
 
     // Only the native prompt coordinator may wait here, between modal dialogs.

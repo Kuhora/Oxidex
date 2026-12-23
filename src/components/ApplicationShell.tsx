@@ -7,6 +7,7 @@ import type { WorkspaceHandle } from "./EditorWorkspace";
 import { Splitter } from "./Splitter";
 import { DatabaseExplorer } from "./DatabaseExplorer";
 import { useCatalog } from "./useCatalog";
+import { QueryHistory } from "./QueryHistory";
 
 function EditorTabs({ panels, active, closable, add, select, close }: {
   panels: number[]; active: number; closable: Record<number, boolean>; add: (() => void) | undefined;
@@ -61,6 +62,7 @@ export function ApplicationShell() {
   const [ready, setReady] = useState(rendererReady);
   const [policy, setPolicy] = useState(rendererPolicy);
   const [lost, setLost] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [panels, setPanels] = useState([0]);
   const [active, setActive] = useState(0);
   const [closingTab, setClosingTab] = useState(false);
@@ -157,8 +159,11 @@ export function ApplicationShell() {
   return <div className="app" style={{ "--explorer-size": `${explorerSize}px`, "--results-size": `${resultsSize}px` } as CSSProperties}>
     <header className="topbar">
       <div className="identity"><span className="mark"><Database size={16} aria-hidden="true" /></span><h1>Oxidex</h1></div>
-      <button id="explorer-toggle" type="button" className="icon" aria-label="Toggle Explorer" aria-controls="explorer"
-        aria-expanded={showExplorer} onClick={toggleExplorer}><PanelLeft size={17} aria-hidden="true" /></button>
+      <div className="history-line">
+        <button type="button" className="action" disabled={!ready || lost} onClick={() => setShowHistory(true)}>SQL history</button>
+        <button id="explorer-toggle" type="button" className="icon" aria-label="Toggle Explorer" aria-controls="explorer"
+          aria-expanded={showExplorer} onClick={toggleExplorer}><PanelLeft size={17} aria-hidden="true" /></button>
+      </div>
     </header>
     <div className="body" data-explorer={showExplorer} onKeyDown={(event) => {
       if (event.key === "Escape" && showExplorer && size.width <= 760) hideExplorer();
@@ -177,5 +182,7 @@ export function ApplicationShell() {
       </main>
     </div>
     <StatusBar ready={ready} lost={lost} policy={policy} />
+    {showHistory && !lost && <QueryHistory dismiss={() => setShowHistory(false)}
+      restore={(entry) => workspaces.current.get(activePanel.current)?.restoreSql(entry.sql, entry.mode) ?? false} />}
   </div>;
 }

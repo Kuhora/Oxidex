@@ -40,6 +40,7 @@ pub struct RendererGrant {
     profile: Mutex<Option<Zeroizing<Vec<u8>>>>,
     started: OnceLock<()>,
     policy: u8,
+    history: Option<super::query_history::Scope>,
 }
 
 impl RendererGrant {
@@ -49,6 +50,7 @@ impl RendererGrant {
             profile: Mutex::new(Some(profile)),
             started: OnceLock::new(),
             policy: u8::from(read_only),
+            history: None,
         })
     }
 
@@ -57,7 +59,15 @@ impl RendererGrant {
         self
     }
 
+    pub(super) fn with_saved_profile(mut self, id: uuid::Uuid) -> Self {
+        self.history = Some(super::query_history::Scope::new(id));
+        self
+    }
+
     pub(super) fn revoke(&self) {
+        if let Some(history) = &self.history {
+            history.revoke();
+        }
         if let Ok(mut profile) = self.profile.lock() {
             profile.take();
         }
@@ -211,6 +221,7 @@ fn dispatch(
     sessions: &mut BTreeSet<u64>,
     catalog: &mut Option<u64>,
     request: &[u8],
+    tracking: &mut super::query_history::Tracking,
 ) -> SessionReply {
     use SessionOp::*;
     use SessionReply::Error;
@@ -278,10 +289,16 @@ fn dispatch(
     {
         return Error(PublicError::Unauthorized);
     }
+    let grant = app.state::<RendererGrant>();
+    let scope = grant.history.as_ref();
+    let capture = scope.and_then(|history| history.admit(operation));
     let reply = app
         .state::<Engine>()
         .session(DOCUMENT, operation)
         .unwrap_or_else(Error);
+    if let Some(scope) = scope {
+        tracking.observe(app, scope, session, operation, &reply, capture);
+    }
     if reply == SessionReply::State(oxidex_core::SessionState::Closed) {
         sessions.remove(&session);
         if *catalog == Some(session) {
@@ -371,6 +388,9 @@ fn serve(window: &WebviewWindow) -> Result<()> {
     let app = window.app_handle();
     let mut sessions = BTreeSet::new();
     let mut catalog = None;
+    let mut tracking = super::query_history::Tracking::default();
+    let grant = app.state::<RendererGrant>();
+    let _revoke_history = super::query_history::RevokeOnDrop(grant.history.as_ref());
     for sequence in 1..u32::MAX {
         let idle = Instant::now() + CREDIT_IDLE;
         let request = loop {
@@ -412,12 +432,19 @@ fn serve(window: &WebviewWindow) -> Result<()> {
             Ok(_) if super::is_shutting_down(app) => {
                 SessionReply::Error(PublicError::Shutdown).encode(sequence.into())
             }
+            Ok(data) if data.first() == Some(&20) => {
+                super::query_history::command(app, grant.history.as_ref(), &data, sequence.into())
+            }
             Ok(data) if *data == [0] => {
+                if let Some(scope) = &grant.history {
+                    scope.tick(app);
+                }
                 let mut frame = SessionReply::Pending.encode(sequence.into());
                 frame.push(app.state::<RendererGrant>().policy);
                 frame
             }
-            Ok(data) => dispatch(app, &mut sessions, &mut catalog, &data).encode(sequence.into()),
+            Ok(data) => dispatch(app, &mut sessions, &mut catalog, &data, &mut tracking)
+                .encode(sequence.into()),
         };
         #[cfg(feature = "profile-review")]
         if let Some(probe) = app.try_state::<super::SavedProbe>() {

@@ -406,6 +406,7 @@ fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
     #[cfg(feature = "profile-review")]
     if matches!(exit, Exit::Saved) {
         check_dialog_tls(&view, true);
+        check_saved_history(&view);
         app.exit(23);
         return;
     }
@@ -551,6 +552,31 @@ fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
     } else {
         let process = watch(engine.id(), PROCESS_TERMINATE);
         assert_ne!(unsafe { TerminateProcess(process.as_raw_handle(), 4) }, 0);
+    }
+}
+
+#[cfg(feature = "profile-review")]
+fn check_saved_history(view: &WebviewWindow) {
+    view.eval(include_str!("history-check.js")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(marker) = view
+            .url()
+            .unwrap()
+            .fragment()
+            .filter(|s| s.starts_with("history-"))
+        {
+            assert_eq!(marker, "history-ok");
+            println!(
+                "History fixture verified default off, plaintext round trip, terminal outcome, restore and clear."
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "history fixture timed out"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

@@ -323,7 +323,7 @@ fn checked_grant(
     if &current != expected {
         return Err(Error::Conflict);
     }
-    Ok(grant)
+    Ok(grant.with_saved_profile(expected.id))
 }
 
 pub(super) fn prompt(fixture: Option<&DialogFixture>) -> Option<RendererGrant> {

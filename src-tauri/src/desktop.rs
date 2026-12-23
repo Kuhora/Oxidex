@@ -14,6 +14,8 @@ mod mapped_assets;
 mod profile_prompt;
 #[path = "profile_ui.rs"]
 mod profile_ui;
+#[path = "query_history.rs"]
+mod query_history;
 #[path = "renderer.rs"]
 mod renderer;
 #[path = "storage/mod.rs"]

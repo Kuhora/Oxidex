@@ -1,6 +1,6 @@
 # Sprint 05 — Local profiles, credentials and SQL history
 
-The developer confirmed independent approval of 5.1 and 5.2 against v0.1.0 (`eea909805b3709f61aacafa72be1fb33dad7e80e`). All four corrective findings on shutdown, recovery, admission and bootstrap cleanup were resolved. Task 5.3 integrates native profiles and Windows credentials. History remains a plan only. These contracts preserve the [requirements](requirements.md), [native grant and transport](architecture.md), [quality gates](quality.md) and [roadmap](roadmap.md).
+The developer confirmed technical approval of 5.1, 5.2 and 5.3 against v0.1.0 (`eea909805b3709f61aacafa72be1fb33dad7e80e`). All four corrective findings on shutdown, recovery, admission and bootstrap cleanup were resolved. Task 5.3 integrated native profiles and Windows credentials and passed its directed closure checks. Task 5.4 implements opt-in SQL history. These contracts preserve the [requirements](requirements.md), [native grant and transport](architecture.md), [quality gates](quality.md) and [roadmap](roadmap.md).
 
 ## 5.2 — Profiles and preferences
 
@@ -62,6 +62,10 @@ Default off per profile, always off for temporary sessions. Require explicit inf
 The developer approved alternative B for 5.4 only. Store original SQL as plaintext in SQLite after explicit consent and a privacy warning. SQL itself may contain secrets in literals, comments or procedure bodies. The developer acknowledged this risk. Never attach bound parameters, result data or connection credentials. Encryption is optional. Retention and deletion must be configurable.
 
 Limit to 1,000 entries per profile, 5,000 globally, 30 days, 4 KiB per SQL entry and 8 MiB total SQL text. Evict oldest first with stable ID tie-breaking in the insert transaction. Hide expired entries immediately and prune on open, write and daily while running. Scope reads and individual deletes to the authorized profile. Provide profile clear and an explicitly confirmed native clear across all profiles. Logical deletion and secure_delete cannot guarantee physical erasure on SSDs, journals or backups.
+
+Schema version 4 migrates profiles transactionally. The host binds history to its saved-profile grant and authorized document. Native confirmation displays the selected retention period for each enable or retention change. Consent starts off on every launch. The host checks the local consent generation before dispatch and SQLite checks it again at insertion. Individual deletion and clears invalidate queued inserts. A terminal report can update a surviving row but never create one. A result stays unknown when no definitive report reaches the host. Partial execution requires a failed terminal report and observed command completion. Storage is best effort and leaves the SQL response intact.
+
+The editor exposes seven-entry pages, SQL text search, copying and replacement. Replacement leaves execution to the user. The host displays a separate limit warning above 4 KiB and never stores truncated SQL. Profile clear uses explicit confirmation in the workspace and global clear uses a native confirmation. SQLite prunes on open, writes and periodic heartbeats. Quotas include only SQL content. Bytes exposed in plaintext by a user's SQL, filesystem copies and physical deletion limits remain part of the approved design.
 
 ## 5.1 evidence and acceptance
 

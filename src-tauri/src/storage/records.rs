@@ -1,5 +1,5 @@
 use super::{
-    Error, Result, db,
+    Error, Result, db, history,
     protocol::{self, Action, Status},
 };
 use oxidex_core::PostgresConfig;
@@ -33,6 +33,7 @@ pub struct Preferences {
 }
 
 pub enum Request {
+    History(Uuid, history::Action),
     Credential(Record, Action),
     Create(Profile),
     List,
@@ -45,6 +46,7 @@ pub enum Request {
 }
 
 pub enum Response {
+    History(history::Reply),
     Status(Status),
     Secret(zeroize::Zeroizing<String>),
     Profile(Record),
@@ -87,6 +89,7 @@ impl Preferences {
 impl Request {
     pub(super) fn validate(&self) -> Result<()> {
         let valid = match self {
+            Self::History(id, action) => valid_id(*id) && action.valid(),
             Self::Create(p) => p.valid(),
             Self::Credential(_, Action::Save(s))
                 if s.is_empty() || s.len() > 1024 || s.contains('\0') =>
@@ -200,6 +203,7 @@ pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Respons
     // Hold the reservation from validation through commit, including after another process writes.
     db::verify(&tx)?;
     let answer = match request {
+        Request::History(id, action) => Response::History(history::execute(&tx, id, action)?),
         Request::Credential(..) => unreachable!(),
         Request::List => Response::Profiles(
             profiles(&tx)?

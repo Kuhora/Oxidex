@@ -158,6 +158,15 @@ td i { color: var(--color-muted); }
 .sql-warning p { margin-block: 8px 14px; }
 .sql-warning::backdrop { background: #0009; }
 .warning-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.query-history { width: min(740px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; }
+.history-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.query-history .history-line { margin-block: 8px; }
+.query-history header { justify-content: space-between; }
+.history-list { display: grid; gap: 4px; margin-block: 8px; }
+.query-history :is(input, select, textarea) { color: var(--color-ink); background: var(--color-canvas); border: 1px solid var(--color-divider); border-radius: 3px; padding: 4px 6px; }
+.query-history input[type="number"] { width: 58px; }
+.query-history :is(textarea, select) { width: 100%; min-width: 0; }
+.query-history textarea { font: 12px var(--font-mono); resize: vertical; }
 @media (forced-colors: active) {
   .sql-highlight { visibility: hidden; }
   .sql { color: CanvasText; caret-color: CanvasText; }

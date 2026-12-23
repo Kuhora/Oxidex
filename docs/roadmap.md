@@ -98,7 +98,7 @@ At the 3.1 and 3.2 checkpoint, the developer approved the desktop foundation and
 
 ## Sprint 04 work items
 
-Sprint 03 closed at `bcfdadf` with independent approval and [passing CI](https://github.com/Kuhora/Oxidex/actions/runs/50322822440). The developer confirmed independent approval of 4.1–4.5 and authorized 4.6. The [Sprint 04 record](sprint-04.md) carries forward the original v0.1 acceptance criteria.
+Sprint 03 closed at `bcfdadf` with independent approval and [passing CI](https://github.com/Kuhora/Oxidex/actions/runs/50322822440). The developer confirmed technical approval of [5.1, 5.2 and 5.3](sprint-05.md). Sprint 05 validation includes opt-in plaintext SQL history (5.4).
 
 The developer confirmed final independent approval of Sprint 04 after the installed validation checkpoint. The [review record](sprint-04-task-4.6-review.md#final-independent-approval) documents the approved scope and retained limitations.
 

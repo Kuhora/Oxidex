@@ -42,6 +42,10 @@ Use a disposable PostgreSQL 17 TLS fixture, a private test Windows profile and t
 
 Preserve the recorded renderer retention failure from the first 5.3 integration run and its passing isolated rerun. The targeted dialog checks do not replace that evidence.
 
+For the same manual checkpoint, open SQL history with the keyboard and check initial focus, focus confinement and Escape. Verify that Narrator announces the plaintext warning, the current recording status and the selected query. Repeat at 150% scale. Decline native consent once, then approve a one-day retention period. Verify a retention extension requires a new native confirmation. Search for an original query, copy it and replace editor SQL without execution. Check individual removal, profile clear and native all-profile clear using fixture data. Decline all-profile clear before confirming it. Restart and verify recording is off. Try a temporary connection and verify history is unavailable.
+
+The saved-profile case in the DialogProbe runner also exercises the history workspace in real WebView2. Native approval is supplied by its isolated SavedProbe fixture. Verify the actual consent dialog and clipboard during the manual checkpoint.
+
 ## Rust and the Windows toolchain
 
 1. Install **Build Tools for Visual Studio**. In Visual Studio Installer, select **Desktop development with C++**, the x64/x86 MSVC build tools, and a Windows SDK supported by that installer.
