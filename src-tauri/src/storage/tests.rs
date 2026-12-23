@@ -318,6 +318,10 @@ fn blocked_worker_expires_without_dispatching_the_saturated_queue() {
     assert!(!confirm(s.stop(end).unwrap(), end));
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
     assert!(matches!(s.submit(Request::List), Err(Error::Closed)));
+    // Windows waits in whole milliseconds and can return before the Rust deadline.
+    while Instant::now() < end {
+        thread::yield_now();
+    }
     release.send(()).unwrap();
     for reply in replies {
         assert!(matches!(
