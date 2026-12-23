@@ -6,7 +6,7 @@ export type CatalogItem =
   | { key: number; name: string; kind: "schema" }
   | { key: number; name: string; kind: "table" | "view"; browseable: boolean }
   | { key: number; name: string; kind: "column"; type: string; nullable: boolean; value: string | null; shortened: boolean }
-  | { key: number; name: string; kind: "primary" | "foreign"; definition: string; shortened: boolean; target: string[] | null };
+  | { key: number; name: string; kind: "primary" | "foreign" | "unique"; definition: string; shortened: boolean; target: string[] | null };
 export type CatalogPage = { items: CatalogItem[]; next?: number };
 export type CatalogCache = Record<string, CatalogPage>;
 export type CatalogCandidate = { path: string[]; kind: "schema" | "table" | "view" | "column" };
@@ -64,9 +64,10 @@ function item(kind: CatalogKind, row: Field[]): CatalogItem {
     return { key, name, kind: "column", type: catalogText(row[2], 256), nullable: boolean(row[3]),
       value: row[4] === null ? null : catalogText(row[4]), shortened: boolean(row[5]) };
   }
-  const primary = boolean(row[2]);
-  const target = primary ? null : [catalogText(row[5], 63), catalogText(row[6], 63)];
-  return { key, name, kind: primary ? "primary" : "foreign", definition: catalogText(row[3]), shortened: boolean(row[4]), target };
+  const code = catalogText(row[2], 1);
+  if (code !== "p" && code !== "f" && code !== "u") throw new Error("catalogProtocol");
+  const target = code !== "f" ? null : [catalogText(row[5], 63), catalogText(row[6], 63)];
+  return { key, name, kind: code === "p" ? "primary" : code === "u" ? "unique" : "foreign", definition: catalogText(row[3]), shortened: boolean(row[4]), target };
 }
 
 export function catalogDatabase(rows: Field[][]) {

@@ -5,6 +5,7 @@ import { catalogKey, catalogText, roots } from "../catalog-model";
 import type { CatalogAddress, CatalogItem } from "../catalog-model";
 import { recordsPageSize, type RecordChange, type useCatalog } from "./useCatalog";
 import { quoteIdentifier } from "../sql-workspace";
+import { emptyKey, KeyFields, keyPlan } from "./KeyFields";
 import { Grid } from "./ResultsPanel";
 import { TransactionControls } from "./QueryControls";
 import { rendererPolicy } from "../renderer-transport";
@@ -68,8 +69,8 @@ function Relation({ item, schema, catalog, alter }: { alter: (trigger: HTMLButto
     </Branch>)}</Page>
     {item.kind === "table" && <Branch marker="keys" label={<><KeyRound size={13} aria-hidden="true" /><span>Keys</span></>}
       load={() => { if (!catalog.cache[catalogKey(keys)]) catalog.load(keys); }}>
-      <Page address={keys} catalog={catalog}>{(items) => items.map((key) => (key.kind === "primary" || key.kind === "foreign") &&
-        <Branch key={key.key} marker={key.kind} suffix={key.kind === "primary" ? "PK" : "FK"}
+      <Page address={keys} catalog={catalog}>{(items) => items.map((key) => (key.kind === "primary" || key.kind === "foreign" || key.kind === "unique") &&
+        <Branch key={key.key} marker={key.kind} suffix={key.kind === "primary" ? "PK" : key.kind === "unique" ? "UQ" : "FK"}
           label={<><KeyRound size={13} aria-hidden="true" /><span className="catalog-name" title={key.name}>{key.name}</span></>}>
           <p className="catalog-message"><code>{key.definition}{key.shortened && "…"}</code></p>
           {key.target && <p className="catalog-message">References <code>{key.target.map(quoteIdentifier).join(".")}</code></p>}
@@ -155,6 +156,8 @@ function TableDesigner({ catalog, schema, close }: {
   const { table, column } = schema;
   const [action, setAction] = useState("0");
   const alternate = action === "1";
+  const [draft, setDraft] = useState(emptyKey);
+  const addingKey = action === "unique" || action === "foreign";
   const dropping = action === "2";
   const dropLabel = column ? "Drop column" : "Drop table";
   const [confirmation, setConfirmation] = useState("");
@@ -195,8 +198,18 @@ function TableDesigner({ catalog, schema, close }: {
     const names = table ? (column && alternate ? [] : [name]) : [name, ...columns.map((column) => column.name)];
     const invalid = names.findIndex((value) => !value.trim() || new TextEncoder().encode(value).length > 63 ||
       [...value].some((char) => char.charCodeAt(0) < 32 || (char.charCodeAt(0) >= 127 && char.charCodeAt(0) <= 159)));
-    if (invalid >= 0) return setError((invalid ? "Column " + invalid : "Table") + " needs a nonblank name of at most 63 UTF-8 bytes without control characters.");
+    if (invalid >= 0) return setError((addingKey ? "Constraint" : invalid ? "Column " + invalid : "Name") + " needs a nonblank name of at most 63 UTF-8 bytes without control characters.");
     if (table) {
+      if (addingKey) {
+        try {
+          const addKey = keyPlan(catalog, table.key, draft, name, action === "foreign");
+          changed();
+          catalog.design(schema.key, { schema: schema.name, name: table.name, relation: table.key, change: { addKey } }, apply, setPreview, close);
+        } catch (error) {
+          setError(error instanceof Error ? error.message : "Check the selected columns.");
+        }
+        return;
+      }
       if (!alternate && name === (column ?? table).name) return setError("Choose a different name.");
       const change = column ? (alternate ?
         { setNullable: { column: column.name, number: column.key, nullable: !column.nullable } } :
@@ -219,12 +232,18 @@ function TableDesigner({ catalog, schema, close }: {
     {rendererPolicy()?.production && <span className="production-context">Production database</span>}
     <fieldset disabled={loading}>
       {table ? <>
-        <label>Change <select id="alter-action" value={action} onChange={(event) => { changed(); setAction(event.target.value); setName(""); }}>
+        <label>Change <select id="alter-action" value={action} onChange={(event) => { changed(); setAction(event.target.value); setDraft(emptyKey); setName(""); }}>
           <option value="0">{column ? "Rename column" : "Rename table"}</option>
           <option value="1">{column ? (column.nullable ? "Set NOT NULL" : "Allow NULL") : "Add column"}</option>
+          {!column && <option value="unique">Add unique constraint</option>}
+          {!column && <option value="foreign">Add foreign key</option>}
           <option value="2">{dropLabel}</option>
         </select></label>
-        {dropping ? <p role="alert" className="drop-warning">{column ?
+        {addingKey ? <>
+          <label className="history-line">Constraint name <input id="key-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>
+          <KeyFields catalog={catalog} source={table.key} foreign={action === "foreign"} draft={draft}
+            update={(next) => { changed(); setDraft(next); }} />
+        </> : dropping ? <p role="alert" className="drop-warning">{column ?
           "Permanently deletes this column and its values in every row. Linked indexes, constraints and extended statistics block this operation." :
           "Permanently deletes the entire table, all its rows, indexes, constraints and triggers."} No CASCADE.</p> : <>
         <div className="history-line">

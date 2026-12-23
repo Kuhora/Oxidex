@@ -33,7 +33,12 @@ const messages: Record<string, string> = {
 };
 
 type ColumnTarget = { number: number; column: string };
+type KeyColumn = { name: string; number: number };
+export type KeyPlan = { name: string; columns: KeyColumn[]; reference?: {
+  schema: string; table: string; relation: number; columns: KeyColumn[]; onDelete: string; onUpdate: string;
+} };
 type AlterPlan = { schema: string; name: string; relation: number; change:
+  | { addKey: KeyPlan }
   | { dropTable: { confirmation: string } }
   | { dropColumn: ColumnTarget & { confirmation: string } }
   | { renameTable: { to: string } }
@@ -402,6 +407,12 @@ export function useCatalog() {
         if (outcome !== "succeeded") {
           if (altering) {
             const reason: Record<string, string> = {
+              OX003: "The selected columns or referenced table changed. Refresh Explorer and select them again.",
+              "42830": "Reference a primary key or a compatible unique key.",
+              "42804": "Select matching data types for each column pair.",
+              "23503": "Existing rows have no match in the referenced table. Correct them before retrying.",
+              "23505": "Existing rows contain duplicates. Choose different columns or resolve duplicates.",
+              "42710": "Constraint name already in use. Choose another name.",
               OX002: "Table identity changed. PostgreSQL rolled back the drop. Refresh Explorer.",
               OX001: "dropColumn" in plan.change ? "Drop blocked. Refresh Explorer and check column identity, inheritance, indexes, constraints and extended statistics." :
                 "Selection changed or involves inheritance. Refresh Explorer and choose a standalone table.",
@@ -434,14 +445,15 @@ export function useCatalog() {
         pendingDesign.current = "";
       }
       const dropped = altering && "dropTable" in plan.change;
-      const notice = dropped ? "Table dropped." : altering && "dropColumn" in plan.change ? "Column dropped." : altering ? "Table changed." : "Table created.";
+      const addingKey = altering && "addKey" in plan.change;
+      const notice = addingKey ? "Constraint added." : dropped ? "Table dropped." : altering && "dropColumn" in plan.change ? "Column dropped." : altering ? "Table changed." : "Table created.";
       setDesignNotice(notice);
       const rename = altering && "renameTable" in plan.change ? plan.change.renameTable.to : undefined;
-      const address: CatalogAddress = altering && !rename && !dropped ? { kind: "columns", scope: plan.relation } : { kind: "relations", scope };
+      const address: CatalogAddress = altering && !rename && !dropped ? { kind: addingKey ? "keys" : "columns", scope: plan.relation } : { kind: "relations", scope };
       const key = catalogKey(address);
       pages.current = { ...pages.current };
       delete pages.current[key];
-      if (altering) {
+      if (altering && !addingKey) {
         delete pages.current[catalogKey({ kind: "keys", scope: plan.relation })];
         delete pages.current[catalogKey({ kind: "columns", scope: plan.relation })];
       }

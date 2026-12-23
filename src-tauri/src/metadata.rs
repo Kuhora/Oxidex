@@ -45,7 +45,7 @@ WHERE a.attrelid = $1::bigint::oid AND a.attnum > $2::bigint AND NOT a.attisdrop
   AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
 ORDER BY a.attnum LIMIT $3::bigint"#;
 const KEYS: &str = r#"
-SELECT k.oid::bigint, k.conname::text, k.contype = 'p',
+SELECT k.oid::bigint, k.conname::text, k.contype::text,
        pg_catalog.left(pg_catalog.pg_get_constraintdef(k.oid), 512),
        pg_catalog.length(pg_catalog.pg_get_constraintdef(k.oid)) > 512,
        ns.nspname::text, ref.relname::text
@@ -54,13 +54,13 @@ JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_class AS ref ON ref.oid = k.confrelid
 LEFT JOIN pg_catalog.pg_namespace AS ns ON ns.oid = ref.relnamespace
-WHERE k.conrelid = $1::bigint::oid AND k.oid > $2::bigint::oid AND k.contype IN ('p', 'f')
+WHERE k.conrelid = $1::bigint::oid AND k.oid > $2::bigint::oid AND k.contype IN ('p', 'f', 'u')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(temp|toast)'
   AND c.relkind IN ('r', 'p', 'f') AND c.relpersistence <> 't'
   AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
   AND NOT EXISTS (SELECT FROM pg_catalog.unnest(k.conkey) AS a(num)
                   WHERE NOT pg_catalog.has_column_privilege(c.oid, a.num, 'SELECT'))
-  AND (k.contype = 'p' OR (
+  AND (k.contype <> 'f' OR (
        pg_catalog.has_schema_privilege(ref.relnamespace, 'USAGE')
        AND NOT EXISTS (SELECT FROM pg_catalog.unnest(k.confkey) AS a(num)
                        WHERE NOT pg_catalog.has_column_privilege(ref.oid, a.num, 'SELECT'))

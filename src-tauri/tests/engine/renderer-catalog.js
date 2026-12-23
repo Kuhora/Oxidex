@@ -495,6 +495,74 @@ COMMIT`, '"transaction":"idle"');
       stage = "alter-add";
       const original = await show("table", designed, alterSchema);
       await wait(() => item("column", "note", original));
+      stage = "key-parent";
+      await query('CREATE TABLE IF NOT EXISTS "Sales Ω".accounts (id integer, region bigint, PRIMARY KEY (id, region))', '"succeeded"');
+      async function addKey(kind, name, local, remote, table) {
+        stage = "key-" + name;
+        await settled();
+        await click("Alter table", original);
+        const dialog = await wait(() => root.querySelector(".designer[open]"));
+        set("alter-action", kind);
+        await wait(() => document.getElementById("key-name"));
+        set("key-name", name);
+        async function choose(label, text) {
+          const select = await wait(() => dialog.querySelector(`select[aria-label="${label}"]`));
+          const option = await wait(() => [...select.options].find((o) => o.textContent.split(" · ")[0] === text));
+          select.value = option.value;
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        if (remote) {
+          await choose("Column 1", local[0]);
+          await choose("Schema", table === "accounts" ? "Sales Ω" : "warehouse");
+          await choose("Table", table);
+          await settled();
+          if (dialog.querySelector('select[aria-label="Column 1"]').value === "0") throw new Error();
+          const actions = [...dialog.querySelectorAll("label select")].slice(-2);
+          for (const [i, action] of ["RESTRICT", "CASCADE"].entries()) {
+            actions[i].value = action;
+            actions[i].dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+        for (const [i, column] of local.entries()) {
+          if (i) await click(remote ? "Add pair" : "Add column", dialog);
+          await choose("Column " + (i + 1), column);
+          if (remote) await choose("Reference " + (i + 1), remote[i]);
+        }
+        await click("Preview DDL", dialog);
+        await wait(() => dialog.querySelector("pre")?.textContent.includes(remote ? "ON DELETE RESTRICT ON UPDATE CASCADE" : "UNIQUE"));
+        if (name === "order_account") {
+          stage = "key-replacement";
+          await query('ALTER TABLE "Sales Ω".accounts RENAME TO old_accounts', '"succeeded"');
+          await query('CREATE TABLE "Sales Ω".accounts (id integer, region bigint, PRIMARY KEY (id, region))', '"succeeded"');
+          await click("Confirm change", dialog);
+          await wait(() => !busy() && problem().includes("referenced table changed"));
+          await query('DROP TABLE "Sales Ω".accounts RESTRICT', '"succeeded"');
+          await query('ALTER TABLE "Sales Ω".old_accounts RENAME TO accounts', '"succeeded"');
+          await click("Preview DDL", dialog);
+          await wait(() => dialog.querySelector("pre") && !busy());
+          stage = "key-retry";
+        }
+        await click("Confirm change", dialog);
+        await wait(() => !busy() && (!dialog.isConnected || problem()));
+        if (problem()) {
+          stage += "-" + (problem().match(/[A-Z0-9]{5}$/)?.[0] ?? "rejected");
+          throw new Error();
+        }
+        const keys = await show("keys", "Keys", original);
+        await show(kind, name, keys);
+      }
+      await addKey("unique", "order_unique", ["alpha", 'z"key']);
+      await addKey("foreign", "order_account", ['z"key', "alpha"], ["id", "region"], "accounts");
+      await addKey("foreign", "order_parent", ["alpha"], ["id"], "Orders");
+      stage = "key-catalog";
+      await query(`SELECT count(*) = 3 FROM pg_constraint WHERE conrelid = 'warehouse."${designed}"'::regclass AND (
+        (conname = 'order_unique' AND contype = 'u' AND conkey = ARRAY[2,1]::smallint[]) OR
+        (contype = 'f' AND confdeltype = 'r' AND confupdtype = 'c' AND (
+          (conname = 'order_account' AND confrelid = '"Sales Ω".accounts'::regclass AND conkey = ARRAY[1,2]::smallint[] AND confkey = ARRAY[1,2]::smallint[]) OR
+          (conname = 'order_parent' AND confrelid = 'warehouse."Orders"'::regclass AND conkey = ARRAY[2]::smallint[]))))`, '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
+      await query(`INSERT INTO warehouse."${designed}" VALUES (1, 9999, NULL)`, '"23503"');
+      stage = "alter-add";
       await alter(original, "Alter table", true, "flag", 'ADD COLUMN "flag" boolean');
       stage = "alter-null";
       await alter(await show("column", "flag", original), "Alter column", true, "", "SET NOT NULL");
