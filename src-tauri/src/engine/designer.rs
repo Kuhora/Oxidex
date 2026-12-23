@@ -37,6 +37,11 @@ struct Alter {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Change {
+    AddKey {
+        name: String,
+        columns: Vec<KeyColumn>,
+        reference: Option<Reference>,
+    },
     DropTable {
         confirmation: String,
     },
@@ -63,6 +68,99 @@ enum Change {
         column: String,
         nullable: bool,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyColumn {
+    number: i16,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Reference {
+    schema: String,
+    table: String,
+    relation: u32,
+    columns: Vec<KeyColumn>,
+    on_delete: String,
+    on_update: String,
+}
+
+fn key_columns(columns: &[KeyColumn]) -> Result<(String, String), PublicError> {
+    if !(1..=32).contains(&columns.len()) {
+        return Err(InvalidInput);
+    }
+    let mut names = Vec::new();
+    let mut numbers = Vec::new();
+    for column in columns {
+        let name = identifier(&column.name)?;
+        let number = column.number.to_string();
+        if column.number <= 0 || numbers.contains(&number) || names.contains(&name) {
+            return Err(InvalidInput);
+        }
+        names.push(name);
+        numbers.push(number);
+    }
+    Ok((
+        names.join(", "),
+        format!("ARRAY[{}]::smallint[]", numbers.join(", ")),
+    ))
+}
+
+fn referential_action(action: &str) -> Result<&str, PublicError> {
+    match action {
+        "NO ACTION" | "RESTRICT" | "CASCADE" | "SET NULL" | "SET DEFAULT" => Ok(action),
+        _ => Err(InvalidInput),
+    }
+}
+
+fn add_key(
+    oid: u32,
+    name: &str,
+    columns: &[KeyColumn],
+    reference: Option<Reference>,
+) -> Result<(String, String), PublicError> {
+    let constraint = identifier(name)?;
+    let (local, numbers) = key_columns(columns)?;
+    let (definition, check) = if let Some(target) = reference {
+        if target.relation == 0 || target.columns.len() != columns.len() {
+            return Err(InvalidInput);
+        }
+        let (remote, referenced_numbers) = key_columns(&target.columns)?;
+        let definition = format!(
+            "FOREIGN KEY ({local})\n    REFERENCES {}.{} ({remote})\n    ON DELETE {} ON UPDATE {}",
+            identifier(&target.schema)?,
+            identifier(&target.table)?,
+            referential_action(&target.on_delete)?,
+            referential_action(&target.on_update)?
+        );
+        (
+            definition,
+            format!(
+                "contype = 'f' AND confrelid = {} AND confkey = {referenced_numbers}",
+                target.relation
+            ),
+        )
+    } else {
+        (format!("UNIQUE ({local})"), "contype = 'u'".to_owned())
+    };
+    // Verify the identities PostgreSQL actually bound while DDL locks are still held.
+    let postcondition = format!(
+        "IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_constraint
+    WHERE conrelid = {oid} AND conname = {} AND conkey = {numbers}
+      AND {check}
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OX003', MESSAGE = 'Constraint target changed';
+  END IF",
+        literal(name)
+    );
+    Ok((
+        format!("ADD CONSTRAINT {constraint} {definition}"),
+        postcondition,
+    ))
 }
 
 fn column_type(kind: &str) -> Result<&'static str, PublicError> {
@@ -104,7 +202,17 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
             input.is_empty()
         }
     };
+    let mut after = String::new();
     let action = match plan.change {
+        Change::AddKey {
+            name,
+            columns,
+            reference,
+        } => {
+            let (clause, check) = add_key(oid, &name, &columns, reference)?;
+            after = format!(";\n  {check}");
+            clause
+        }
         Change::DropTable { confirmation } if confirmed(&confirmation, &plan.name) => {
             format!("DROP TABLE {table} RESTRICT")
         }
@@ -157,7 +265,7 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
   END IF"
         )
     } else {
-        format!("ALTER TABLE ONLY {table} {action}")
+        format!("ALTER TABLE ONLY {table} {action}{after}")
     };
     // Lock and compare catalog identities before altering a possibly stale selection.
     let body = format!("BEGIN
@@ -234,6 +342,35 @@ fn create(table: Table) -> Result<String, PublicError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn keys_bind_ordered_identities_and_reject_invalid_actions() {
+        let cols = json!([{"number":2,"name":"a\"b"},{"number":1,"name":"c"}]);
+        let mut key = json!({"name":"test","columns":cols});
+        let render = |key: &serde_json::Value| {
+            let plan = json!({"schema":"s","name":"t","relation":7,"change":{"addKey":key}});
+            let bytes = plan.to_string();
+            oxidex_desktop::ipc::check_native_config(bytes.as_bytes())?;
+            ddl(bytes.as_bytes(), false)
+        };
+        assert!(render(&key).unwrap().contains("UNIQUE (\"a\"\"b\", \"c\")"));
+        key["reference"] = json!({"schema":"other","table":"q","relation":9,"columns":cols,"onDelete":"CASCADE","onUpdate":"RESTRICT"});
+        let sql = render(&key).unwrap();
+        assert!(sql.contains("confrelid = 9 AND confkey = ARRAY[2, 1]"));
+        assert!(sql.contains("ON DELETE CASCADE ON UPDATE RESTRICT"));
+        key["reference"]["onUpdate"] = json!("CASCADE; SELECT 1");
+        assert!(render(&key).is_err());
+        key["reference"]["onUpdate"] = json!("NO ACTION");
+        key["reference"]["columns"] = json!([cols[0]]);
+        assert!(render(&key).is_err());
+        for invalid in [
+            json!([]),
+            json!([cols[0], cols[0]]),
+            json!([{"number":0,"name":"c"}]),
+        ] {
+            assert!(render(&json!({"name":"x","columns":invalid})).is_err());
+        }
+    }
 
     #[test]
     fn drop_requires_exact_name_only_on_apply() {
