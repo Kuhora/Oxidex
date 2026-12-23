@@ -1,4 +1,5 @@
 //! A fixed mailbox on the mapped, single-document controller.
+use super::csv_transfer::{self, Transfer};
 use crate::{
     ipc::{MAX_REQUEST, PublicError},
     protocol::{SessionOp, SessionReply},
@@ -190,7 +191,9 @@ fn renderer_session(request: &[u8]) -> std::result::Result<(u64, SessionOp<'_>),
         return Err(PublicError::InvalidInput);
     };
     match operation {
-        Open { .. } | OpenCatalog { .. } => Err(PublicError::Unauthorized),
+        Open { .. } | OpenCatalog { .. } | CsvStart { .. } | CsvInput { .. } | CsvPoll { .. } => {
+            Err(PublicError::Unauthorized)
+        }
         State { session }
         | Transaction { session, .. }
         | Close { session }
@@ -224,11 +227,19 @@ fn dispatch(
     app: &AppHandle,
     sessions: &mut BTreeSet<u64>,
     catalog: &mut Option<u64>,
+    transfer: &mut Transfer,
     request: &[u8],
     tracking: &mut super::query_history::Tracking,
 ) -> SessionReply {
     use SessionOp::*;
     use SessionReply::Error;
+    if matches!(
+        request.first(),
+        Some(&csv_transfer::START | &csv_transfer::POLL)
+    ) {
+        let grant = app.state::<RendererGrant>();
+        return transfer.request(app, DOCUMENT, *catalog, grant.policy & 1 != 0, request);
+    }
     if request == [1] || request == [metadata::OPEN] {
         let metadata_open = request == [metadata::OPEN];
         if metadata_open && catalog.is_some() {
@@ -271,6 +282,7 @@ fn dispatch(
     }
     if matches!(request.first(), Some(10..=14 | 19)) {
         return match metadata_execution(request, *catalog) {
+            Ok((session, _)) if transfer.owns(session) => Error(PublicError::Busy),
             Ok((session, payload)) => app
                 .state::<Engine>()
                 .session(
@@ -294,6 +306,13 @@ fn dispatch(
             && matches!(operation, Browse { .. } | EditRecord { .. } | Design { .. }))
     {
         return Error(PublicError::Unauthorized);
+    }
+    if transfer.owns(session) {
+        if matches!(operation, Close { .. }) {
+            transfer.cancel(session);
+        } else {
+            return Error(PublicError::Busy);
+        }
     }
     let grant = app.state::<RendererGrant>();
     let scope = grant.history.as_ref();
@@ -404,6 +423,7 @@ fn serve(window: &WebviewWindow) -> Result<()> {
     let app = window.app_handle();
     let mut sessions = BTreeSet::new();
     let mut catalog = None;
+    let mut transfer = Transfer::default();
     let mut tracking = super::query_history::Tracking::default();
     let grant = app.state::<RendererGrant>();
     let _revoke_history = super::query_history::RevokeOnDrop(grant.history.as_ref());
@@ -460,8 +480,15 @@ fn serve(window: &WebviewWindow) -> Result<()> {
                 frame.push(app.state::<RendererGrant>().policy);
                 frame
             }
-            Ok(data) => dispatch(app, &mut sessions, &mut catalog, &data, &mut tracking)
-                .encode(sequence.into()),
+            Ok(data) => dispatch(
+                app,
+                &mut sessions,
+                &mut catalog,
+                &mut transfer,
+                &data,
+                &mut tracking,
+            )
+            .encode(sequence.into()),
         };
         #[cfg(feature = "profile-review")]
         if let Some(probe) = app.try_state::<super::SavedProbe>() {
@@ -534,6 +561,26 @@ mod tests {
             renderer_session(&raw_open),
             Err(PublicError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn renderer_cannot_send_raw_csv_data_or_read_export_chunks() {
+        for operation in [
+            SessionOp::CsvInput {
+                session: 7,
+                query: 1,
+                data: b"csv",
+            },
+            SessionOp::CsvPoll {
+                session: 7,
+                query: 1,
+            },
+        ] {
+            assert!(matches!(
+                renderer_session(&operation.encode(0, 0)),
+                Err(PublicError::Unauthorized)
+            ));
+        }
     }
 
     #[test]

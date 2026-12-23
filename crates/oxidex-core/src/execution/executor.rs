@@ -27,11 +27,22 @@ pub(super) type Step = Result<(), Failure>;
 
 #[path = "browse.rs"]
 mod browse;
+#[path = "transfer.rs"]
+mod transfer;
+pub use transfer::{CSV_CHUNK_BYTES, CsvData, CsvIssue};
 
 enum Work {
     Sql(Sql),
-    TablePage { relation: u32, page: u32 },
+    TablePage {
+        relation: u32,
+        page: u32,
+    },
     EditRecord(RecordEdit),
+    Csv {
+        relation: u32,
+        data: CsvData,
+        issue: oneshot::Sender<CsvIssue>,
+    },
 }
 
 struct Finish {
@@ -383,12 +394,13 @@ async fn fence(guard: &ExecutionGuard) -> Option<TransactionState> {
 
 async fn run(guard: &ExecutionGuard, work: Work, output: &mut Output, finish: &mut Finish) -> bool {
     let report = &mut finish.report;
+    let requires_idle = matches!(work, Work::TablePage { .. } | Work::Csv { .. });
     let result = if guard.encoding_changed() {
         Err(Failure::Protocol)
     } else {
-        match &work {
+        match work {
             Work::Sql(Sql::Statement { sql, parameters }) => {
-                match statement(guard, sql, parameters, None, output, report).await {
+                match statement(guard, &sql, &parameters, None, output, report).await {
                     Ok(count) => {
                         // The driver's RowStream already consumed ReadyForQuery.
                         // Shutdown can interrupt delivery without changing that evidence.
@@ -406,20 +418,25 @@ async fn run(guard: &ExecutionGuard, work: Work, output: &mut Output, finish: &m
                     guard,
                     report,
                     Submission::Execute,
-                    script(guard.client(), sql, output),
+                    script(guard.client(), &sql, output),
                 )
                 .await
             }
             Work::TablePage { relation, page } => {
-                match browse::read(guard, *relation, *page, output, report).await {
+                match browse::read(guard, relation, page, output, report).await {
                     Ok(count) => output.complete(count).await,
                     Err(error) => Err(error),
                 }
             }
-            Work::EditRecord(edit) => match browse::update(guard, edit, output, report).await {
+            Work::EditRecord(edit) => match browse::update(guard, &edit, output, report).await {
                 Ok(count) => output.complete(count).await,
                 Err(error) => Err(error),
             },
+            Work::Csv {
+                relation,
+                data,
+                issue,
+            } => transfer::run(guard, report, relation, data, issue).await,
         }
     };
     let mut sync = true;
@@ -499,7 +516,7 @@ async fn run(guard: &ExecutionGuard, work: Work, output: &mut Output, finish: &m
         finish.outcome = confirmed;
     }
     report.delivery == CancelDelivery::NotAttempted
-        && (!matches!(work, Work::TablePage { .. }) || report.transaction == TransactionState::Idle)
+        && (!requires_idle || report.transaction == TransactionState::Idle)
         && !matches!(finish.outcome, ExecutionOutcome::Unknown(_))
 }
 

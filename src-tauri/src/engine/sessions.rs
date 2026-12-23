@@ -1,14 +1,14 @@
 use oxidex_core::{
     ProfileId, SessionId, SessionManager, SessionState,
     execution::{
-        ExecutionEvent, ExecutionEventKind, ExecutionOptions, ExecutionReport, ExecutionRequest,
-        ExecutionStream, RecordEdit, RequestId, SessionDisposition, Sql, TextInterpretation,
-        TransactionState,
+        CsvData, CsvIssue, ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionOptions,
+        ExecutionOutcome, ExecutionReport, ExecutionRequest, ExecutionStream, RecordEdit,
+        RequestId, SessionDisposition, Sql, TextInterpretation, TransactionState,
     },
 };
 use oxidex_desktop::{
     ipc::{self, PublicError},
-    protocol::{SessionOp, SessionReply, TransactionAction},
+    protocol::{CsvResult, SessionOp, SessionReply, TransactionAction},
 };
 use std::{
     collections::BTreeMap,
@@ -19,7 +19,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 const SESSION_LIMIT: usize = 20;
 const QUERY_LIMIT: usize = 4;
@@ -275,8 +275,28 @@ struct EditInput {
     value: serde_json::Value,
 }
 
+enum CsvChannel {
+    Import(mpsc::Sender<Vec<u8>>),
+    Export(mpsc::Receiver<Vec<u8>>),
+}
+
+struct CsvQuery {
+    channel: CsvChannel,
+    issue: oneshot::Receiver<CsvIssue>,
+}
+
+impl CsvChannel {
+    fn chunk(&mut self) -> Option<SessionReply> {
+        match self {
+            Self::Export(receiver) => receiver.try_recv().ok().map(SessionReply::CsvChunk),
+            Self::Import(_) => None,
+        }
+    }
+}
+
 struct Query {
     stream: ExecutionStream,
+    csv: Option<CsvQuery>,
     terminal: Option<(ExecutionEvent, ExecutionReport)>,
     fragment: Option<Fragment>,
     event: u64,
@@ -645,6 +665,7 @@ impl Registry {
             }
             SessionOp::Execute { session, .. }
             | SessionOp::Browse { session, .. }
+            | SessionOp::CsvStart { session, .. }
             | SessionOp::Design { session, .. }
             | SessionOp::EditRecord { session, .. }
             | SessionOp::Transaction { session, .. } => {
@@ -672,7 +693,24 @@ impl Registry {
                 let current = self.manager.transaction_state(entry.id);
                 use TransactionState::{FailedTransaction, Idle, InTransaction};
                 let preview = entry.preview.take();
+                let mut csv = None;
                 let stream = match op {
+                    SessionOp::CsvStart {
+                        relation, import, ..
+                    } if entry.catalog && current == Idle && (!import || entry.catalog_writes) => {
+                        let (sender, receiver) = mpsc::channel(1);
+                        let (issue, diagnostics) = oneshot::channel();
+                        let (channel, data) = if import {
+                            (CsvChannel::Import(sender), CsvData::Import(receiver))
+                        } else {
+                            (CsvChannel::Export(receiver), CsvData::Export(sender))
+                        };
+                        csv = Some(CsvQuery {
+                            channel,
+                            issue: diagnostics,
+                        });
+                        self.manager.transfer_csv(entry.id, relation, data, issue)?
+                    }
                     SessionOp::Design { apply, request, .. } if entry.catalog_writes => {
                         if current != Idle {
                             return Err(PublicError::InvalidInput);
@@ -749,6 +787,7 @@ impl Registry {
                 let id = stream.query_id().get();
                 entry.query = Some(Query {
                     stream,
+                    csv,
                     terminal: None,
                     omitted: false,
                     fragment: None,
@@ -757,6 +796,69 @@ impl Registry {
                     abandoned: false,
                 });
                 Ok(SessionReply::Started(id))
+            }
+            SessionOp::CsvInput { session, query, .. } | SessionOp::CsvPoll { session, query } => {
+                let entry = self
+                    .sessions
+                    .get_mut(&session)
+                    .filter(|entry| entry.document == document && entry.catalog)
+                    .ok_or(PublicError::Unauthorized)?;
+                let active = entry
+                    .query
+                    .as_mut()
+                    .filter(|active| active.stream.query_id().get() == query)
+                    .ok_or(PublicError::Unauthorized)?;
+                let csv = active.csv.as_mut().ok_or(PublicError::Unauthorized)?;
+                if let SessionOp::CsvInput { data, .. } = op {
+                    let CsvChannel::Import(sender) = &csv.channel else {
+                        return Err(PublicError::Unauthorized);
+                    };
+                    return if sender.try_send(data.to_vec()).is_ok() {
+                        Ok(SessionReply::CsvAccepted)
+                    } else {
+                        Ok(SessionReply::Pending)
+                    };
+                }
+                if let Some(chunk) = csv.channel.chunk() {
+                    return Ok(chunk);
+                }
+                let Some((event, report)) = active.stream.try_terminal() else {
+                    return Ok(SessionReply::Pending);
+                };
+                // Completion and data are separate. A final chunk can arrive between the two reads.
+                if let Some(chunk) = csv.channel.chunk() {
+                    return Ok(chunk);
+                }
+                let result = match event.kind {
+                    ExecutionEventKind::Terminal(ExecutionOutcome::Succeeded) => {
+                        CsvResult::Complete
+                    }
+                    ExecutionEventKind::Terminal(ExecutionOutcome::Unknown(_)) => {
+                        CsvResult::Unknown
+                    }
+                    ExecutionEventKind::Terminal(ExecutionOutcome::Failed(
+                        ExecutionError::Unsupported,
+                    )) => CsvResult::Unsupported,
+                    ExecutionEventKind::Terminal(_) => match csv.issue.try_recv() {
+                        Ok(CsvIssue {
+                            record,
+                            line,
+                            column,
+                        }) => CsvResult::Input {
+                            record,
+                            line,
+                            column,
+                        },
+                        Err(_) => CsvResult::Rejected,
+                    },
+                    _ => return Err(PublicError::Protocol),
+                };
+                if report.session == SessionDisposition::Retired {
+                    Self::close(&self.manager, entry);
+                } else {
+                    entry.query = None;
+                }
+                Ok(SessionReply::CsvFinished(result))
             }
             SessionOp::Poll { session, query }
             | SessionOp::Report { session, query }
@@ -770,7 +872,9 @@ impl Registry {
                 let active = entry
                     .query
                     .as_mut()
-                    .filter(|active| active.stream.query_id().get() == query)
+                    .filter(|active| {
+                        active.csv.is_none() && active.stream.query_id().get() == query
+                    })
                     .ok_or(PublicError::Unauthorized)?;
                 match op {
                     SessionOp::Poll { .. } => active.poll().await,

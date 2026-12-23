@@ -8,6 +8,8 @@ use tauri::{
     webview::NewWindowResponse,
 };
 
+#[path = "csv_transfer.rs"]
+mod csv_transfer;
 #[path = "mapped_assets.rs"]
 mod mapped_assets;
 #[path = "profile_prompt.rs"]

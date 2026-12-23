@@ -148,7 +148,7 @@ if ($nativeFixture) {
           'desktop::postgres_17_native_dialog_codec_without_ca',
           'desktop::postgres_17_native_saved_profile_tls',
           'desktop::native_shutdown_before_controller')
-    } elseif ($Engine) { @('postgres_17_engine_sessions') } elseif ($Reopen) {
+    } elseif ($Engine) { @('postgres_17_engine_sessions', 'csv::postgres_17_csv_transfer') } elseif ($Reopen) {
         @('desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_window_close') * 5
     } elseif ($ParentLoss) {
         @('desktop::postgres_17_desktop_parent_loss', 'desktop::postgres_17_desktop_renderer')
@@ -255,7 +255,7 @@ try {
             $OutputEncoding = $catalogEncoding
         }
     }
-    if ($testNames -contains 'desktop::postgres_17_desktop_read_only') {
+    if ($testNames -contains 'desktop::postgres_17_desktop_read_only' -or $testNames -contains 'csv::postgres_17_csv_transfer') {
         Get-Content -Raw .\src-tauri\tests\engine\read-only-fixture.sql |
             docker exec -i $fixture psql -Xq -v ON_ERROR_STOP=1 -U oxidex_probe -d oxidex_probe
         if ($LASTEXITCODE -ne 0) { throw 'Could not provision a restricted login in the disposable fixture.' }

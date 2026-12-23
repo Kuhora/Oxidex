@@ -7,7 +7,7 @@ mod executor;
 mod logging;
 mod numeric;
 mod output;
-pub use executor::ExecutionStream;
+pub use executor::{CSV_CHUNK_BYTES, CsvData, CsvIssue, ExecutionStream};
 pub use logging::DriverLogFilter;
 
 pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;

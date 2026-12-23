@@ -59,7 +59,7 @@ async fn lookup(
     .await
 }
 
-async fn locked_table(
+pub(super) async fn locked_table(
     guard: &ExecutionGuard,
     report: &mut ExecutionReport,
     relation: u32,

@@ -15,7 +15,7 @@ pub const CONTROL: u8 = 9;
 pub const RESPONSE: u8 = 10;
 pub const DATABASE: u8 = 11;
 pub const DATABASE_REPLY: u8 = 12;
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 pub const MAX_PREVIEW: usize = 16 * 1024;
 pub const MAX_EVENT: usize = MAX_REQUEST - 9;
 pub const MAX_ENCODED_EVENT: usize = 16 * 1024 * 1024;
@@ -182,6 +182,20 @@ pub enum SessionOp<'a> {
         relation: u32,
         page: u32,
     },
+    CsvStart {
+        session: u64,
+        relation: u32,
+        import: bool,
+    },
+    CsvInput {
+        session: u64,
+        query: u64,
+        data: &'a [u8],
+    },
+    CsvPoll {
+        session: u64,
+        query: u64,
+    },
     Design {
         session: u64,
         apply: bool,
@@ -250,7 +264,20 @@ impl<'a> SessionOp<'a> {
             }
             Self::Browse {
                 session, relation, ..
+            }
+            | Self::CsvStart {
+                session, relation, ..
             } if session != 0 && relation != 0 => Ok(()),
+            Self::CsvInput {
+                session,
+                query,
+                data,
+            } if session != 0
+                && query != 0
+                && data.len() <= oxidex_core::execution::CSV_CHUNK_BYTES =>
+            {
+                Ok(())
+            }
             Self::Design {
                 session, request, ..
             } if session != 0 && !request.is_empty() && request.len() <= 32768 => {
@@ -267,6 +294,7 @@ impl<'a> SessionOp<'a> {
                 crate::ipc::check_native_config(request)
             }
             Self::Poll { session, query }
+            | Self::CsvPoll { session, query }
             | Self::Report { session, query }
             | Self::Cancel { session, query }
             | Self::Abandon { session, query }
@@ -283,6 +311,9 @@ impl<'a> SessionOp<'a> {
             Self::Open { .. } => 1,
             Self::OpenCatalog { .. } => 9,
             Self::Browse { .. } => 15,
+            Self::CsvStart { .. } => 21,
+            Self::CsvInput { .. } => 22,
+            Self::CsvPoll { .. } => 23,
             Self::EditRecord { .. } => 17,
             Self::Design { .. } => 18,
             Self::State { .. } => 2,
@@ -306,6 +337,20 @@ impl<'a> SessionOp<'a> {
                 apply,
                 request,
             } => (session, u64::from(apply), request),
+            Self::CsvStart {
+                session,
+                relation,
+                import,
+            } => (
+                session,
+                (u64::from(relation) << 1) | u64::from(import),
+                &[][..],
+            ),
+            Self::CsvInput {
+                session,
+                query,
+                data,
+            } => (session, query, data),
             Self::Execute { session, request } => (session, 0, request),
             Self::EditRecord {
                 session,
@@ -324,6 +369,7 @@ impl<'a> SessionOp<'a> {
             Self::State { session } | Self::Close { session } => (session, 0, &[][..]),
             Self::Transaction { session, action } => (session, u64::from(action as u8), &[][..]),
             Self::Poll { session, query }
+            | Self::CsvPoll { session, query }
             | Self::Report { session, query }
             | Self::Cancel { session, query }
             | Self::Abandon { session, query } => (session, query, &[][..]),
@@ -371,6 +417,24 @@ impl<'a> SessionOp<'a> {
                     request: &bytes[33..],
                 }
             }
+            21 if bytes.len() == 33 && (1..=u64::from(u32::MAX)).contains(&(query >> 1)) => {
+                Self::CsvStart {
+                    session: target,
+                    relation: (query >> 1) as u32,
+                    import: query & 1 != 0,
+                }
+            }
+            22 if bytes.len() <= 33 + oxidex_core::execution::CSV_CHUNK_BYTES && query != 0 => {
+                Self::CsvInput {
+                    session: target,
+                    query,
+                    data: &bytes[33..],
+                }
+            }
+            23 if bytes.len() == 33 && query != 0 => Self::CsvPoll {
+                session: target,
+                query,
+            },
             2 if bytes.len() == 33 && query == 0 => Self::State { session: target },
             16 if bytes.len() == 33 => Self::Transaction {
                 session: target,
@@ -409,6 +473,19 @@ impl<'a> SessionOp<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CsvResult {
+    Complete,
+    Rejected,
+    Unsupported,
+    Unknown,
+    Cancelled,
+    Interrupted,
+    FileError,
+    Input { record: u64, line: u64, column: u16 },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionReply {
     Opening(u64),
@@ -419,6 +496,9 @@ pub enum SessionReply {
     Preview(Vec<u8>),
     Started(u64),
     Pending,
+    CsvAccepted,
+    CsvChunk(Vec<u8>),
+    CsvFinished(CsvResult),
     Event(Vec<u8>),
     Omitted,
     End,
@@ -470,6 +550,15 @@ impl SessionReply {
                 frame.extend(query.to_be_bytes());
             }
             Self::Pending => frame.push(4),
+            Self::CsvAccepted => frame.push(16),
+            Self::CsvChunk(data) => {
+                frame.push(17);
+                frame.extend(data);
+            }
+            Self::CsvFinished(result) => {
+                frame.push(18);
+                frame.extend(serde_json::to_vec(&result).expect("fixed CSV status"));
+            }
             Self::Omitted => frame.push(6),
             Self::End => frame.push(7),
             Self::Event(data) => {
@@ -528,7 +617,18 @@ pub fn session_response(
     }
     let len = n - 9;
     let tag = prefix[8];
-    if len > 64 && !matches!((tag, operation), (8 | 11, 4) | (10, 5) | (15, 18)) {
+    if tag == 18 && len > 96 {
+        return Err(INVALID.into());
+    }
+    if len > 64
+        && !matches!(
+            (tag, operation),
+            (8 | 11, 4) | (10, 5) | (15, 18) | (17 | 18, 23)
+        )
+    {
+        return Err(INVALID.into());
+    }
+    if tag == 17 && !(1..=oxidex_core::execution::CSV_CHUNK_BYTES).contains(&len) {
         return Err(INVALID.into());
     }
     let mut body = vec![0; len];
@@ -547,10 +647,15 @@ pub fn session_response(
         }),
         (5, [], 7) => SessionReply::Closing,
         (15, data, 18) if (1..=MAX_PREVIEW).contains(&data.len()) => SessionReply::Preview(body),
-        (3, bytes, 3 | 15..=18) if bytes.len() == 8 && word(bytes) != 0 => {
+        (3, bytes, 3 | 15..=18 | 21) if bytes.len() == 8 && word(bytes) != 0 => {
             SessionReply::Started(word(bytes))
         }
-        (4, [], 4 | 5) => SessionReply::Pending,
+        (4, [], 4 | 5 | 22 | 23) => SessionReply::Pending,
+        (16, [], 22) => SessionReply::CsvAccepted,
+        (17, _, 23) => SessionReply::CsvChunk(body),
+        (18, _, 23) => {
+            SessionReply::CsvFinished(serde_json::from_slice(&body).map_err(|_| INVALID)?)
+        }
         (6, [], 4) => SessionReply::Omitted,
         (7, [], 4) => SessionReply::End,
         (8, data, 4) if !data.is_empty() => SessionReply::Event(body),

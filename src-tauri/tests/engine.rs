@@ -1,6 +1,8 @@
 //! Real child processes and disposable Windows, pipe and database fixtures.
 #![cfg(windows)]
 
+#[path = "engine/csv.rs"]
+mod csv;
 #[path = "engine/desktop.rs"]
 mod desktop;
 

@@ -12,6 +12,7 @@ const opcodes = { schemas: 11, relations: 12, columns: 13, keys: 14, indexes: 19
 const messages: Record<string, string> = {
   designBusy: "Finish the Explorer transaction or reconnect before creating a table.",
   alterUnknown: "Table change outcome unknown. Reconnect and check the database before retrying.",
+  importUnknown: "CSV import outcome unknown. Disconnect and check the table before retrying.",
   designUnknown: "Table creation outcome unknown. Reconnect and check the database before retrying.",
   busy: "Metadata is temporarily unavailable. Try again when an operation finishes.",
   limitExceeded: "Metadata is temporarily unavailable. The connection or request limit was reached.",
@@ -181,6 +182,8 @@ export function useCatalog() {
   const recordCommandActive = useRef(false);
   const [designNotice, setDesignNotice] = useState("");
   const pendingDesign = useRef("");
+  const [transferNotice, setTransferNotice] = useState("");
+  const pendingImport = useRef(false);
   const [unknownNotice, setUnknownNotice] = useState("");
   const outcomeUnknown = Boolean(unknownNotice);
   const recordsGeneration = useRef(0);
@@ -203,6 +206,7 @@ export function useCatalog() {
   useEffect(() => {
     const loss = () => {
       if (pendingDesign.current) setUnknownNotice(pendingDesign.current);
+      if (pendingImport.current) setUnknownNotice(messages.importUnknown);
       if (recordCommandActive.current) setUnknownNotice(messages.editUnknown);
       invalidate();
       setProblem(messages.unauthorized);
@@ -291,6 +295,7 @@ export function useCatalog() {
       await closeSession(id);
       setUnknownNotice("");
       setDesignNotice("");
+      setTransferNotice("");
       session.current = undefined;
       setConnected(false);
     });
@@ -299,6 +304,94 @@ export function useCatalog() {
   function load(address: CatalogAddress) {
     const id = session.current;
     if (id && database) run(catalogKey(address), (epoch) => fetchPage(address, id, epoch));
+  }
+
+  function transferCsv(table: Table, importing: boolean) {
+    const id = session.current;
+    if (!id || !database || active.current || outcomeUnknown
+      || (importing && rendererPolicy()?.readOnly !== false)
+      || recordsTransaction === "inTransaction" || recordsTransaction === "failedTransaction") return;
+    run("csv", async (epoch) => {
+      pendingImport.current = importing;
+      setTransferNotice(importing ? "Importing CSV…" : "Exporting CSV…");
+      try {
+        const mode = (BigInt(table.relation) << 1n) | BigInt(importing);
+        const started = requireReply(await exchange(21, id, mode));
+        if (started.tag !== 16 || started.body.length) throw new Error("catalogProtocol");
+        while (epoch === generation.current) {
+          const reply = await exchange(22, id).then(requireReply).catch((error: unknown) => {
+            if (error instanceof Error && error.message === "busy") return undefined;
+            throw error;
+          });
+          if (!reply) {
+            await tick();
+            continue;
+          }
+          if (epoch !== generation.current) return;
+          if (reply.tag === 4 && !reply.body.length) {
+            await tick();
+            continue;
+          }
+          if (reply.tag !== 18 || !reply.body.length || reply.body.length > 96) throw new Error("catalogProtocol");
+          let status: unknown;
+          try {
+            status = JSON.parse(new TextDecoder().decode(reply.body));
+          } catch {
+            throw new Error("catalogProtocol");
+          }
+          pendingImport.current = false;
+          if (status === "complete") {
+            setTransferNotice(importing ? "CSV imported." : "CSV exported.");
+            if (importing && records?.relation === table.relation) {
+              recordsGeneration.current++;
+              setRecords(undefined);
+            }
+          } else {
+            setTransferNotice("");
+            if (status === "cancelled") return;
+            if (status === "unknown" && importing) {
+              invalidate();
+              setUnknownNotice(messages.importUnknown);
+            } else if (status === "interrupted" || status === "unknown") {
+              await closeSession(id);
+              session.current = undefined;
+              setConnected(false);
+              invalidate();
+              setProblem("CSV transfer interrupted. Connect the Explorer to try again.");
+            } else if (status === "fileError") {
+              setProblem("Could not use the CSV file. For export, choose a new file name in a writable folder.");
+            } else if (status === "unsupported") {
+              setProblem("CSV transfer does not support this table, column type, or record size.");
+            } else if (status === "rejected") {
+              setProblem(importing ? "PostgreSQL rejected the CSV import. Check permissions and table constraints."
+                : "PostgreSQL rejected the CSV export. Check table permissions.");
+            } else if (typeof status === "object" && status && "input" in status && importing) {
+              const input = status.input;
+              if (typeof input !== "object" || !input || !("record" in input) || !("line" in input) || !("column" in input)
+                || typeof input.record !== "number" || typeof input.line !== "number" || typeof input.column !== "number"
+                || !Number.isSafeInteger(input.record) || !Number.isSafeInteger(input.line) || !Number.isSafeInteger(input.column)
+                || input.record < 1 || input.line < 1 || input.column < 1) throw new Error("catalogProtocol");
+              setProblem(`Invalid CSV data on line ${input.line}, column ${input.column} (record ${input.record}). No rows were imported.`);
+            } else {
+              pendingImport.current = importing;
+              throw new Error("catalogProtocol");
+            }
+          }
+          return;
+        }
+      } catch (error) {
+        setTransferNotice("");
+        if (pendingImport.current && (error instanceof TransportLost
+          || (error instanceof Error && error.message === "catalogProtocol"))) {
+          invalidate();
+          setUnknownNotice(messages.importUnknown);
+          return;
+        }
+        throw error;
+      } finally {
+        pendingImport.current = false;
+      }
+    });
   }
 
   function closeRecords() {
@@ -504,6 +597,6 @@ export function useCatalog() {
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
   return { database, connected, loading, loadOptions, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
-    cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
+    cache, candidates, refresh, disconnect, load, records, browse, closeRecords, transferCsv, transferNotice,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }

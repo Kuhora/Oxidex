@@ -61,6 +61,15 @@ function Relation({ item, schema, catalog, alter }: { alter: (trigger: HTMLButto
       onClick={(event) => alter(event.currentTarget)}>Alter table</button>}
     {item.browseable && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading)}
       onClick={() => catalog.browse({ schema, name: item.name, relation: item.key })}>Browse records</button>}
+    {item.browseable && <>
+      <button className="catalog-more" type="button" disabled={Boolean(catalog.loading) || catalog.outcomeUnknown
+        || catalog.recordsTransaction === "inTransaction" || catalog.recordsTransaction === "failedTransaction"}
+        onClick={() => catalog.transferCsv({ schema, name: item.name, relation: item.key }, false)}>Export CSV</button>
+      {rendererPolicy()?.readOnly === false && <button className="catalog-more" type="button"
+        disabled={Boolean(catalog.loading) || catalog.outcomeUnknown || catalog.recordsTransaction === "inTransaction"
+          || catalog.recordsTransaction === "failedTransaction"}
+        onClick={() => catalog.transferCsv({ schema, name: item.name, relation: item.key }, true)}>Import CSV</button>}
+    </>}
     <Page address={columns} catalog={catalog}>{(items) => items.map((column) => column.kind === "column" && <Branch key={column.key}
       marker="column" suffix={column.type} label={<><Columns3 size={13} aria-hidden="true" /><span className="catalog-name" title={column.name}>{column.name}</span></>}>
       {item.browseable && <button className="catalog-more" type="button" disabled={Boolean(catalog.loading) || rendererPolicy()?.readOnly !== false}
@@ -336,6 +345,7 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
       {!ready || lost ? <p className="catalog-message">{lost ? "Database transport lost" : "Database access from this window is disabled"}</p> :
         !catalog.connected && <button className="action run" type="button" disabled={Boolean(catalog.loading)} onClick={catalog.refresh}>Load database</button>}
       {catalog.designNotice && !catalog.outcomeUnknown && <p role="status" className="catalog-message">{catalog.designNotice}</p>}
+      {catalog.transferNotice && !catalog.outcomeUnknown && <p role="status" className="catalog-message">{catalog.transferNotice}</p>}
       {catalog.problem && <p className="catalog-message catalog-problem" role="status">{catalog.problem}</p>}
       {catalog.loading && !catalog.database && <p className="catalog-message" role="status">{catalog.loading === "disconnect" ? "Closing metadata session…" : "Loading database…"}</p>}
       {catalog.database && <Page address={roots} catalog={catalog}>{(items) => items.map((schema) => {

@@ -144,7 +144,13 @@ void (async () => {
     const orders = await show("table", "Orders", sales);
     const namedColumn = await show("column", "cód Ref", orders);
     if (!namedColumn.textContent.includes("numeric(20,4)") || !namedColumn.textContent.includes("7.1250")) throw new Error("typed default missing");
-    await wait(() => item("view", "Monthly ∑", sales));
+    const view = tree(await wait(() => item("view", "Monthly ∑", sales)));
+    stage = "csv-actions";
+    if (!button("Import CSV", orders) || !button("Export CSV", orders)
+      || button("Import CSV", view) || button("Export CSV", view)) {
+      throw new Error("CSV actions must be offered on ordinary tables");
+    }
+    stage = "table-keys";
     const keys = await show("keys", "Keys", orders);
     await show("primary", "sales_pk", keys);
     const foreign = await show("foreign", "sales_fk", keys);
