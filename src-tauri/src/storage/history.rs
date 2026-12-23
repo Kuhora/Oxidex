@@ -406,6 +406,42 @@ mod tests {
     }
 
     #[test]
+    fn profile_display_changes_preserve_history_and_identity_changes_are_rejected() {
+        let (mut db, profile, _) = setup();
+        let generation = configure(&mut db, profile, true, 7);
+        apply(
+            &mut db,
+            profile,
+            insert(generation, Uuid::new_v4(), "SELECT 1"),
+        )
+        .unwrap();
+        let Response::Profile(mut record) =
+            records::execute(&mut db, Request::Get(profile)).unwrap()
+        else {
+            panic!()
+        };
+        record.profile.label = "Renamed".into();
+        let Response::Profile(record) = records::execute(&mut db, Request::Update(record)).unwrap()
+        else {
+            panic!()
+        };
+        for field in 0..4 {
+            let mut edited = record.clone();
+            match field {
+                0 => edited.profile.host = "another.example".into(),
+                1 => edited.profile.port += 1,
+                2 => edited.profile.database = "another".into(),
+                _ => edited.profile.username = "another".into(),
+            }
+            assert!(matches!(
+                records::execute(&mut db, Request::Update(edited)),
+                Err(Error::Conflict)
+            ));
+        }
+        assert_eq!(list_page(&mut db, profile, "", None)[0].sql, "SELECT 1");
+    }
+
+    #[test]
     fn deleting_one_entry_keeps_terminal_updates_for_survivors() {
         let (mut db, profile, _) = setup();
         let generation = configure(&mut db, profile, true, 1);

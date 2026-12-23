@@ -60,6 +60,20 @@ pub(super) fn valid_id(id: Uuid) -> bool {
 }
 
 impl Profile {
+    pub(crate) fn same_history_identity(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.database == other.database
+            && self.username == other.username
+    }
+
+    pub(crate) fn same_credential_binding(&self, other: &Self) -> bool {
+        self.same_history_identity(other)
+            && self.ca_sha256 == other.ca_sha256
+            && self.read_only == other.read_only
+            && self.production == other.production
+    }
+
     pub(crate) fn valid(&self) -> bool {
         [
             (self.label.as_ref(), 128),
@@ -232,9 +246,21 @@ pub(super) fn execute(conn: &mut Connection, request: Request) -> Result<Respons
             })
         }
         Request::Update(mut r) => {
-            if tx
-                .prepare("SELECT 1 FROM credentials WHERE profile=?1")?
-                .exists([r.id.as_bytes()])?
+            let original = profiles(&tx)?
+                .into_iter()
+                .find(|record| record.id == r.id && record.revision == r.revision)
+                .ok_or(Error::Conflict)?;
+            if !original.profile.same_history_identity(&r.profile)
+                && tx
+                    .prepare("SELECT 1 FROM history WHERE profile=?1")?
+                    .exists([r.id.as_bytes()])?
+            {
+                return Err(Error::Conflict);
+            }
+            if !original.profile.same_credential_binding(&r.profile)
+                && tx
+                    .prepare("SELECT 1 FROM credentials WHERE profile=?1")?
+                    .exists([r.id.as_bytes()])?
             {
                 return Err(Error::Conflict);
             }

@@ -211,7 +211,7 @@ fn browse(store: &Storage) -> Selection {
                 ui::Action::Delete => {
                     if ui::confirm(
                         p,
-                        "Remove this profile and forget its saved password? This cannot be undone.",
+                        "Remove this profile, delete all its saved SQL history, and forget its saved password? This cannot be undone.",
                     ) {
                         credential(Action::Delete)?;
                         break;
@@ -231,13 +231,22 @@ fn browse(store: &Storage) -> Selection {
                     let Some((updated, _)) = edit(Some(p))? else {
                         continue;
                     };
+                    if !p.same_history_identity(&updated) {
+                        if ui::confirm(
+                            &updated,
+                            "Save this connection as a new profile? The original profile, SQL history and saved password will be kept.",
+                        ) {
+                            selected = record(store.native(Request::Create(updated))?)?;
+                        }
+                        continue;
+                    }
                     if !ui::confirm(
                         &updated,
                         "Save the edited connection settings on this device?",
                     ) {
                         continue;
                     }
-                    if status == Status::Saved {
+                    if status == Status::Saved && !p.same_credential_binding(&updated) {
                         if !ui::confirm(
                             p,
                             "Before editing, revoke and forget the password for these original settings?",
