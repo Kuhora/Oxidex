@@ -148,7 +148,13 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
         _ => return Err(InvalidInput),
     };
     let statement = if drop_table {
-        action
+        // DROP resolves the schema name again. Roll back a redirected drop before commit.
+        format!(
+            "{action};
+  IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = {oid}) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OX002', MESSAGE = 'Table identity changed';
+  END IF"
+        )
     } else {
         format!("ALTER TABLE ONLY {table} {action}")
     };

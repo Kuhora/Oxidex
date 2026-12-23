@@ -402,6 +402,7 @@ export function useCatalog() {
         if (outcome !== "succeeded") {
           if (altering) {
             const reason: Record<string, string> = {
+              OX002: "Table identity changed. PostgreSQL rolled back the drop. Refresh Explorer.",
               OX001: "dropColumn" in plan.change ? "Drop blocked. Refresh Explorer and check column identity, inheritance, indexes and constraints." :
                 "Selection changed or involves inheritance. Refresh Explorer and choose a standalone table.",
               "2BP01": "Other objects depend on this selection. Review dependencies before dropping it.",

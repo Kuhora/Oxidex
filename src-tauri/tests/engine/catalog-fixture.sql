@@ -89,3 +89,14 @@ END
 $$;
 CREATE EVENT TRIGGER interrupt_creation ON ddl_command_end
     WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION public.interrupt_creation();
+
+-- Pause inside DROP, after the designer has locked and checked the original OID.
+CREATE FUNCTION public.pause_schema_swap() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF position('DROP TABLE "catalog_empty"."swap_' in current_query()) > 0 THEN
+        PERFORM pg_advisory_xact_lock(7301);
+    END IF;
+END
+$$;
+CREATE EVENT TRIGGER pause_schema_swap ON ddl_command_start
+    WHEN TAG IN ('DROP TABLE') EXECUTE FUNCTION public.pause_schema_swap();

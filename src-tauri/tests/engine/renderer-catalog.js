@@ -326,6 +326,19 @@ void (async () => {
       } else {
         set(confirm.id, name);
         await click(label, dialog);
+        if (stage === "drop-schema-swap") {
+          stage = "drop-schema-wait";
+          await query(`DO $wait$
+BEGIN
+  WHILE NOT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 7301 AND NOT granted) LOOP
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+END $wait$;
+ALTER SCHEMA catalog_empty RENAME TO swap_original;
+ALTER SCHEMA catalog_hidden RENAME TO catalog_empty;
+COMMIT`, '"transaction":"idle"');
+          stage = "drop-schema-result";
+        }
         await wait(() => !busy() && (!dialog.isConnected || problem()));
         if (failure) {
           if (!problem().includes(failure)) throw new Error();
@@ -496,6 +509,22 @@ void (async () => {
       set("db-mode", "script");
       await query(`ALTER TABLE warehouse."${renamed}" RENAME COLUMN "new""flag" TO changed`, '"succeeded"');
       await alter(changedColumn, "Alter column", false, "stale", "RENAME COLUMN", "Selection changed");
+      stage = "drop-schema-setup";
+      const race = "swap_" + Date.now();
+      await query(`CREATE TABLE catalog_empty.${race} (original int);
+CREATE TABLE catalog_hidden.${race} (replacement int)`, '"succeeded"');
+      await query(`BEGIN;
+SELECT pg_advisory_xact_lock(7301)`, '"inTransaction"');
+      stage = "drop-schema-load";
+      const raceBranch = await show("table", race, await show("schema", "catalog_empty"));
+      stage = "drop-schema-swap";
+      await drop(raceBranch, race, false, "Table identity changed");
+      set("db-mode", "statement");
+      await query(`SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'swap_original.${race}'::regclass AND attname = 'original')
+        AND EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'catalog_empty.${race}'::regclass AND attname = 'replacement')`, '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
+      set("db-mode", "script");
+      await query("ALTER SCHEMA catalog_empty RENAME TO catalog_hidden; ALTER SCHEMA swap_original RENAME TO catalog_empty", '"succeeded"');
       stage = "drop-key";
       await drop(await show("column", "alpha", updated), "alpha", true, "Drop blocked");
       stage = "drop-cancel";
