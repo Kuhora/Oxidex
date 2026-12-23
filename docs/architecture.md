@@ -687,7 +687,9 @@ The generated statements always specify RESTRICT. An additional pg_depend check 
 
 Alter table uses the existing catalog pages and protected design operation for named UNIQUE constraints and foreign keys with 1–32 ordered columns. A reference contains a schema, a table name and OID, ordered column names and attribute numbers, and separate ON DELETE and ON UPDATE actions. Both default to NO ACTION. Rust only accepts NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. The selected actions govern future changes to referenced rows.
 
-The source table retains its exclusive lock and ordinary-table check. PostgreSQL validates privileges, compatibility, uniqueness and existing rows. Before commit the block verifies the constraint on the selected source OID, including its ordered column numbers and, for foreign keys, the target OID and ordered target numbers. A mismatch raises OX003, rolling back the statement. Successful changes reload Keys. The metadata query applies the same column privilege filter to primary and unique constraints and also checks the referenced side for foreign keys.
+The source table retains its exclusive lock and ordinary-table check. PostgreSQL validates privileges, compatibility, uniqueness and existing rows. Before commit the block verifies the constraint on the selected source OID, including its ordered column numbers and, for foreign keys, the target OID and ordered target numbers. A mismatch raises OX003, rolling back the statement. Successful changes reload Keys. For primary and unique constraints the metadata query checks SELECT on all backing index attributes, including INCLUDE columns. Foreign keys check both ordered key lists.
+
+The selector reads pages through the same Explorer session and admission controls. It borrows loaded tree options initially. Subsequent pages stay in the dialog with selected entries pinned, so browsing a large target cannot evict the source from the tree. Changing targets releases obsolete reference pages. Closing the dialog discards the picker state.
 
 ## Local storage and delivery
 

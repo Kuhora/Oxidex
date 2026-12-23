@@ -51,3 +51,11 @@ The first native test exposed a preflight rejection of nested column lists. The 
 The fixture checks ordered composite UNIQUE, single and composite foreign keys, a cross-schema reference, retained source selection, Keys visibility and catalog action codes for RESTRICT on delete and CASCADE on update. A violating insert returned 23503. Replacing the referenced table between preview and confirmation caused rollback. A separate editor could drop the replacement with RESTRICT. Restoring the original and previewing again allowed creation.
 
 No constraint editing or removal is included. Actual cascading row changes, SET NULL and SET DEFAULT execution, key-specific interruption and manual accessibility remain unverified. Independent review of 7.4 is pending.
+
+## 7.4 review follow-up
+
+Review `git diff 4b5ad5b..de3cff2`. Commit `4764ad9` checks all index attributes before returning PK and UNIQUE definitions. The WebView2 fixture verifies a covering constraint appears for the owner and stays hidden for a reader who can see the primary key but lacks SELECT on the included column.
+
+Before `de3cff2`, loading page 15 of a 520-table schema removed the source branch in WebView2. The corrected selector crossed 17 pages with the form and selections intact. The test selected relation_520, returned to the first page, verified the selection and continued the foreign key flow. Both PostgreSQL TLS profiles passed and released all client backends. Types, lint, build, Rustfmt and workspace Clippy passed.
+
+Separate disposable PostgreSQL 17.12 TLS checks exercised DELETE and UPDATE with each of the five actions at SQL level. These did not exercise all five through the UI. Independent review remains pending.
