@@ -39,3 +39,11 @@ The PostgreSQL 17 TLS fixture exercises the protected CSV channel, role enforcem
 Windows validation passed with PostgreSQL 17.12 and TLS. The engine fixture verified a read-only export, rejection of read-only import, atomic rollback with a multiline CSV error position, reimport of a file spanning multiple frames, and Unknown after loss of the connection during COMMIT. All eight PostgreSQL core checks passed. Both WebView2 Explorer profiles passed. An initial Explorer fixture timed out after opening an extra view for the CSV controls check. Checking the controls without opening that view restored the fixture's normal navigation sequence, and the rerun passed. The manual file picker check is pending.
 
 The independent Codex Terminal review of commit f46b2d3 identified the isolation, pre-commit interruption, and session-retirement issues described above. The follow-up PostgreSQL 17 fixture sets the writer's default isolation to REPEATABLE READ and the reader's to SERIALIZABLE. An import trigger and an export row policy independently verify READ COMMITTED. A host test verifies the distinction between loss before EOF, loss with a possible commit, and confirmed success with a retired session.
+
+## Local closeout
+
+The independent Codex Terminal review of a60ca29 identified a reconnect notice displayed before session cleanup was confirmed. Commit f58f36f gates refresh and the reconnect notice on confirmed cleanup. Frontend type checking, lint, production build, and all 12 frontend tests passed.
+
+The local Windows x64 v0.2.0 installer was rebuilt from f58f36f. The developer reported that installation succeeded. The package remains local. SHA-256: 04DAEE5A5D5C59F19E402B0D0C43E24C50E814C2DD03BF13711B063368057890.
+
+The native export dialog opened successfully, and PostgreSQL rejected a duplicate key when the source table was selected for import. The complete native file-picker round trip remains pending. The automated PostgreSQL TLS round trip passed.
