@@ -72,6 +72,7 @@ mod tests {
     fn designer_quotes_and_validates() {
         let column = json!({"name":"x","kind":"integer","primary":true,"nullable":false});
         let mut plan = json!({"schema":"a\"b","name":"t\";--","columns":[column]});
+        assert!(oxidex_desktop::ipc::check_native_config(plan.to_string().as_bytes()).is_ok());
         let render = |value: &serde_json::Value| ddl(value.to_string().as_bytes());
         assert_eq!(
             render(&plan).unwrap(),

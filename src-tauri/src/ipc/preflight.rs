@@ -84,6 +84,7 @@ impl<'a> Scan<'a> {
                     self.take(b'[');
                     // Reject positional forms of named structs, including escaped aliases.
                     let limit = match key {
+                        b"columns" if depth == 1 => 64,
                         b"parameters" => PARAMETERS,
                         b"dimensions" => 6,
                         b"elements" => ELEMENTS,
