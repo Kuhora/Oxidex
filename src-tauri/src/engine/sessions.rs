@@ -1,5 +1,6 @@
 use oxidex_core::{
     ProfileId, SessionId, SessionManager, SessionState,
+    driver::SessionDriver,
     execution::{
         CsvData, CsvIssue, ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionOptions,
         ExecutionOutcome, ExecutionReport, ExecutionRequest, ExecutionStream, RecordEdit,
@@ -465,7 +466,7 @@ impl Registry {
         }
     }
 
-    fn close(manager: &Arc<SessionManager>, session: &mut Session) {
+    fn close(manager: &Arc<impl SessionDriver>, session: &mut Session) {
         if matches!(
             session.transition,
             Transition::Closing { .. } | Transition::Closed | Transition::CloseFailed { .. }
@@ -529,7 +530,8 @@ impl Registry {
             }
             session.document == self.document
                 || (!matches!(session.transition, Transition::Closed)
-                    && self.manager.state(session.id) != SessionState::Closed)
+                    && SessionDriver::state(self.manager.as_ref(), session.id)
+                        != SessionState::Closed)
         });
     }
 
@@ -559,7 +561,7 @@ impl Registry {
                         Err(_) => closes.await,
                     }
                 },
-                manager.shutdown(),
+                SessionDriver::shutdown(manager.as_ref()),
             );
             individual && global.is_ok()
         })
@@ -610,15 +612,16 @@ impl Registry {
                     .values()
                     .find(|s| s.profile == profile)
                     .map_or_else(ProfileId::new, |s| s.core_profile);
-                let id = self.manager.create_session(core_profile)?;
+                let id = SessionDriver::create_session(self.manager.as_ref(), core_profile)?;
                 let manager = self.manager.clone();
                 let (send, receive) = oneshot::channel();
                 let cleanup_failed = self.cleanup_failed.clone();
                 tokio::spawn(async move {
-                    let result = match manager.connect(id, config).await {
+                    let result = match SessionDriver::connect(manager.as_ref(), id, config).await {
                         Ok(()) => OpeningOutcome::Connected,
                         Err(error) => {
-                            let cleanup_confirmed = manager.close(id).await.is_ok();
+                            let cleanup_confirmed =
+                                SessionDriver::close(manager.as_ref(), id).await.is_ok();
                             if !cleanup_confirmed {
                                 cleanup_failed.store(true, Ordering::Release);
                             }
@@ -657,7 +660,7 @@ impl Registry {
                     .ok_or(PublicError::Unauthorized)?;
                 let state =
                     if entry.query.is_none() && matches!(entry.transition, Transition::Ready) {
-                        self.manager.transaction_state(entry.id)
+                        SessionDriver::transaction_state(self.manager.as_ref(), entry.id)
                     } else {
                         TransactionState::Unknown
                     };
@@ -678,7 +681,8 @@ impl Registry {
                             || (matches!(
                                 entry.transition,
                                 Transition::CloseFailed { query: true, .. }
-                            ) && self.manager.state(entry.id) != SessionState::Closed)
+                            ) && SessionDriver::state(self.manager.as_ref(), entry.id)
+                                != SessionState::Closed)
                     })
                     .count()
                     >= QUERY_LIMIT;
@@ -690,7 +694,7 @@ impl Registry {
                 if full || entry.query.is_some() || !matches!(entry.transition, Transition::Ready) {
                     return Err(PublicError::Busy);
                 }
-                let current = self.manager.transaction_state(entry.id);
+                let current = SessionDriver::transaction_state(self.manager.as_ref(), entry.id);
                 use TransactionState::{FailedTransaction, Idle, InTransaction};
                 let preview = entry.preview.take();
                 let mut csv = None;
@@ -730,9 +734,12 @@ impl Registry {
                             options: ExecutionOptions::default(),
                         })?
                     }
-                    SessionOp::Execute { request, .. } if !entry.catalog || current == Idle => self
-                        .manager
-                        .execute(ipc::native_execution(request, session, entry.id)?)?,
+                    SessionOp::Execute { request, .. } if !entry.catalog || current == Idle => {
+                        SessionDriver::execute(
+                            self.manager.as_ref(),
+                            ipc::native_execution(request, session, entry.id)?,
+                        )?
+                    }
                     SessionOp::Browse { relation, page, .. }
                         if entry.catalog && current == Idle =>
                     {
@@ -775,12 +782,15 @@ impl Registry {
                             (Rollback, InTransaction | FailedTransaction) => "ROLLBACK",
                             _ => return Err(PublicError::InvalidInput),
                         };
-                        self.manager.execute(ExecutionRequest {
-                            request_id: RequestId(std::num::NonZeroU64::MIN),
-                            session_id: entry.id,
-                            sql: Sql::Script(sql.into()),
-                            options: ExecutionOptions::default(),
-                        })?
+                        SessionDriver::execute(
+                            self.manager.as_ref(),
+                            ExecutionRequest {
+                                request_id: RequestId(std::num::NonZeroU64::MIN),
+                                session_id: entry.id,
+                                sql: Sql::Script(sql.into()),
+                                options: ExecutionOptions::default(),
+                            },
+                        )?
                     }
                     _ => return Err(PublicError::Unauthorized),
                 };
@@ -894,13 +904,21 @@ impl Registry {
                         }
                         Ok(report)
                     }
-                    SessionOp::Cancel { .. } => Ok(SessionReply::Cancellation(
-                        self.manager.cancel(entry.id, active.stream.query_id()),
-                    )),
+                    SessionOp::Cancel { .. } => {
+                        Ok(SessionReply::Cancellation(SessionDriver::cancel(
+                            self.manager.as_ref(),
+                            entry.id,
+                            active.stream.query_id(),
+                        )))
+                    }
                     SessionOp::Abandon { .. } => {
                         active.abandoned = true;
                         active.fragment.take();
-                        self.manager.cancel(entry.id, active.stream.query_id());
+                        SessionDriver::cancel(
+                            self.manager.as_ref(),
+                            entry.id,
+                            active.stream.query_id(),
+                        );
                         Ok(SessionReply::Abandoned)
                     }
                     _ => unreachable!(),
@@ -926,7 +944,7 @@ impl Registry {
                     }
                     Transition::CloseFailed { .. } => return Err(PublicError::CleanupUnconfirmed),
                     Transition::Ready => {
-                        let state = self.manager.state(entry.id);
+                        let state = SessionDriver::state(self.manager.as_ref(), entry.id);
                         if state == SessionState::Closed && entry.query.is_none() {
                             self.sessions.remove(&session);
                         }
@@ -940,7 +958,10 @@ impl Registry {
                 match result.try_recv() {
                     Ok(OpeningOutcome::Connected) => {
                         entry.transition = Transition::Ready;
-                        Ok(SessionReply::State(self.manager.state(entry.id)))
+                        Ok(SessionReply::State(SessionDriver::state(
+                            self.manager.as_ref(),
+                            entry.id,
+                        )))
                     }
                     Ok(OpeningOutcome::Rejected {
                         error,

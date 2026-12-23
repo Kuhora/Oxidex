@@ -4,6 +4,7 @@
 
 mod config;
 mod connection;
+pub mod driver;
 mod error;
 pub mod execution;
 mod session;
