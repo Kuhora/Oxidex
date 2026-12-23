@@ -309,6 +309,31 @@ void (async () => {
       await wait(() => form.querySelector("pre")?.textContent.includes('PRIMARY KEY ("z""key", "alpha")'));
       return form;
     }
+    async function drop(branch, name, column, failure) {
+      await settled();
+      await click(column ? "Alter column" : "Alter table", branch);
+      const dialog = await wait(() => root.querySelector(".designer[open]"));
+      set("alter-action", "2");
+      await click("Preview DDL", dialog);
+      const confirm = await wait(() => document.getElementById("drop-confirm"));
+      const sql = dialog.querySelector("pre").textContent;
+      const label = column ? "Drop column" : "Drop table";
+      if (!sql.includes(column ? "DROP COLUMN" : "DROP TABLE") || !sql.includes(" RESTRICT;") || sql.includes("CASCADE")) throw new Error();
+      set(confirm.id, name + " ");
+      if (!button(label, dialog).disabled) throw new Error();
+      if (failure === "cancel") {
+        await click("Cancel", dialog);
+      } else {
+        set(confirm.id, name);
+        await click(label, dialog);
+        await wait(() => !busy() && (!dialog.isConnected || problem()));
+        if (failure) {
+          if (!problem().includes(failure)) throw new Error();
+          await click("Cancel", dialog);
+        } else if (problem()) throw new Error();
+      }
+      await wait(() => !dialog.isConnected);
+    }
     const cancelled = await design(designed);
     await click("Cancel", cancelled);
     await wait(() => !cancelled.isConnected && document.activeElement === button("Create table", warehouse));
@@ -335,6 +360,8 @@ void (async () => {
     await wait(() => !root.querySelector(".designer"));
 
     if (restricted) {
+      stage = "drop-denied";
+      await drop(sameName, "Orders", false, "denied");
       stage = "privileges";
       if (item("schema", "catalog_hidden") || item("table", "no_reader_access", warehouse) || item("column", "private_note", sameName)) {
         throw new Error("unauthorized metadata visible");
@@ -469,9 +496,24 @@ void (async () => {
       set("db-mode", "script");
       await query(`ALTER TABLE warehouse."${renamed}" RENAME COLUMN "new""flag" TO changed`, '"succeeded"');
       await alter(changedColumn, "Alter column", false, "stale", "RENAME COLUMN", "Selection changed");
+      stage = "drop-key";
+      await drop(await show("column", "alpha", updated), "alpha", true, "Drop blocked");
+      stage = "drop-cancel";
+      const note = await show("column", "note", updated);
+      await drop(note, "note", true, "cancel");
+      stage = "drop-column";
+      await drop(note, "note", true);
+      await wait(() => !item("column", "note", updated) && item("column", "changed", updated));
+      stage = "drop-dependent";
+      await drop(await show("table", "Orders", alterSchema), "Orders", false, "Other objects depend");
+      stage = "drop-table";
+      await drop(updated, renamed, false);
+      await wait(() => !item("table", renamed, alterSchema) && item("table", "Orders", alterSchema));
       set("db-mode", "statement");
       await click("Disconnect Explorer", root);
       await wait(() => button("Load database", root) && !busy());
+      await query(`SELECT to_regclass('warehouse."${renamed}"') IS NULL AND to_regclass('warehouse."Orders"') IS NOT NULL`, '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
       stage = "designer-loss";
       await query("SELECT setval('public.creation_attempts', 1, false)", '"succeeded"');
       await loadDatabase();

@@ -153,7 +153,11 @@ function TableDesigner({ catalog, schema, close }: {
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { table, column } = schema;
-  const [alternate, setAlternate] = useState(false);
+  const [action, setAction] = useState("0");
+  const alternate = action === "1";
+  const dropping = action === "2";
+  const dropLabel = column ? "Drop column" : "Drop table";
+  const [confirmation, setConfirmation] = useState("");
   const [kind, setKind] = useState("integer");
   const [nullable, setNullable] = useState(true);
   const types = ["integer", "bigint", "text", "boolean"];
@@ -172,6 +176,7 @@ function TableDesigner({ catalog, schema, close }: {
     if (preview && !loading) dialog.current?.querySelector("pre")?.focus();
   }, [preview, loading]);
   function changed() {
+    setConfirmation("");
     setPreview("");
     setError("");
   }
@@ -180,6 +185,13 @@ function TableDesigner({ catalog, schema, close }: {
     setColumns(columns.map((column, i) => i === index ? { ...column, ...change } : column));
   }
   function submit(apply: boolean) {
+    if (table && dropping) {
+      if (apply && (!preview || confirmation !== (column ?? table).name)) return;
+      const change = column ? { dropColumn: { column: column.name, number: column.key, confirmation } } : { dropTable: { confirmation } };
+      changed();
+      catalog.design(schema.key, { schema: schema.name, name: table.name, relation: table.key, change }, apply, setPreview, close);
+      return;
+    }
     const names = table ? (column && alternate ? [] : [name]) : [name, ...columns.map((column) => column.name)];
     const invalid = names.findIndex((value) => !value.trim() || new TextEncoder().encode(value).length > 63 ||
       [...value].some((char) => char.charCodeAt(0) < 32 || (char.charCodeAt(0) >= 127 && char.charCodeAt(0) <= 159)));
@@ -207,10 +219,14 @@ function TableDesigner({ catalog, schema, close }: {
     {rendererPolicy()?.production && <span className="production-context">Production database</span>}
     <fieldset disabled={loading}>
       {table ? <>
-        <label>Change <select id="alter-action" value={Number(alternate)} onChange={(event) => { changed(); setAlternate(event.target.value === "1"); setName(""); }}>
+        <label>Change <select id="alter-action" value={action} onChange={(event) => { changed(); setAction(event.target.value); setName(""); }}>
           <option value="0">{column ? "Rename column" : "Rename table"}</option>
           <option value="1">{column ? (column.nullable ? "Set NOT NULL" : "Allow NULL") : "Add column"}</option>
+          <option value="2">{dropLabel}</option>
         </select></label>
+        {dropping ? <p role="alert" className="drop-warning">{column ?
+          "Permanently deletes this column and its values in every row. Linked indexes and constraints block this operation." :
+          "Permanently deletes the entire table, all its rows, indexes, constraints and triggers."} No CASCADE.</p> : <>
         <div className="history-line">
           {!(column && alternate) && <label>{alternate ? "Column name" : "New name"} <input id="alter-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>}
           {!column && alternate && <>
@@ -221,6 +237,7 @@ function TableDesigner({ catalog, schema, close }: {
           </>}
         </div>
         <p>Requires an exclusive table lock. {alternate ? "Existing rows must satisfy the new constraint." : "Queries using the old name may break."}</p>
+        </>}
       </> : <>
       <label>Table name <input id="design-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>
       <p>Primary key columns follow the order below.</p>
@@ -236,10 +253,13 @@ function TableDesigner({ catalog, schema, close }: {
       <button className="action" disabled={columns.length >= 64} onClick={() => { changed(); setColumns([...columns, blank]); }}>Add column</button>
       </>}
       {preview && <pre tabIndex={-1} dir="ltr" aria-label="DDL preview">{preview}</pre>}
+      {preview && dropping && table && <label className="history-line">Type <code>{(column ?? table).name}</code> to confirm
+        <input id="drop-confirm" autoComplete="off" spellCheck={false} value={confirmation} onChange={(event) => setConfirmation(event.target.value)} />
+      </label>}
       <p role="status">{loading ? "Working…" : error || catalog.problem}</p>
       <div className="history-line">
         <button className="action" onClick={close}>Cancel</button>
-        {preview ? <button key="apply" className="action run" onClick={() => submit(true)}>{table ? "Confirm change" : "Confirm creation"}</button> :
+        {preview ? <button key="apply" className={dropping ? "action drop-warning" : "action run"} disabled={dropping && confirmation !== (column ?? table)?.name} onClick={() => submit(true)}>{dropping ? dropLabel : table ? "Confirm change" : "Confirm creation"}</button> :
           <button key="preview" className="action run" onClick={() => submit(false)}>Preview DDL</button>}
       </div>
     </fieldset>

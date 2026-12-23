@@ -34,6 +34,8 @@ const messages: Record<string, string> = {
 
 type ColumnTarget = { number: number; column: string };
 type AlterPlan = { schema: string; name: string; relation: number; change:
+  | { dropTable: { confirmation: string } }
+  | { dropColumn: ColumnTarget & { confirmation: string } }
   | { renameTable: { to: string } }
   | { addColumn: { name: string; kind: string; nullable: boolean } }
   | { renameColumn: ColumnTarget & { to: string } }
@@ -400,7 +402,9 @@ export function useCatalog() {
         if (outcome !== "succeeded") {
           if (altering) {
             const reason: Record<string, string> = {
-              OX001: "Selection changed or involves inheritance. Refresh Explorer and choose a standalone table.",
+              OX001: "dropColumn" in plan.change ? "Drop blocked. Refresh Explorer and check column identity, inheritance, indexes and constraints." :
+                "Selection changed or involves inheritance. Refresh Explorer and choose a standalone table.",
+              "2BP01": "Other objects depend on this selection. Review dependencies before dropping it.",
               "42P01": "Table unavailable. Refresh Explorer.",
               "42703": "Column unavailable. Refresh Explorer.",
               "42701": "Column name already in use. Choose another name.",
@@ -428,10 +432,11 @@ export function useCatalog() {
       } finally {
         pendingDesign.current = "";
       }
-      const notice = altering ? "Table changed." : "Table created.";
+      const dropped = altering && "dropTable" in plan.change;
+      const notice = dropped ? "Table dropped." : altering && "dropColumn" in plan.change ? "Column dropped." : altering ? "Table changed." : "Table created.";
       setDesignNotice(notice);
       const rename = altering && "renameTable" in plan.change ? plan.change.renameTable.to : undefined;
-      const address: CatalogAddress = altering && !rename ? { kind: "columns", scope: plan.relation } : { kind: "relations", scope };
+      const address: CatalogAddress = altering && !rename && !dropped ? { kind: "columns", scope: plan.relation } : { kind: "relations", scope };
       const key = catalogKey(address);
       pages.current = { ...pages.current };
       delete pages.current[key];
@@ -442,7 +447,7 @@ export function useCatalog() {
       setCache(pages.current);
       try {
         await fetchPage(address, id, epoch);
-        if (address.kind === "relations" && !pages.current[key]?.items.some((item) => item.name === (rename ?? plan.name))) {
+        if (!dropped && address.kind === "relations" && !pages.current[key]?.items.some((item) => item.name === (rename ?? plan.name))) {
           setDesignNotice(notice + " Load more objects or refresh to locate it.");
         }
       } catch {
