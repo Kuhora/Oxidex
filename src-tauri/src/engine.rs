@@ -1,4 +1,6 @@
 //! The only process that owns the database registry.
+#[path = "engine/designer.rs"]
+mod designer;
 #[path = "engine/sessions.rs"]
 mod sessions;
 

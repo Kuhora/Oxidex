@@ -181,6 +181,11 @@ pub enum SessionOp<'a> {
         relation: u32,
         page: u32,
     },
+    Design {
+        session: u64,
+        apply: bool,
+        request: &'a [u8],
+    },
     EditRecord {
         session: u64,
         relation: u32,
@@ -245,6 +250,11 @@ impl<'a> SessionOp<'a> {
             Self::Browse {
                 session, relation, ..
             } if session != 0 && relation != 0 => Ok(()),
+            Self::Design {
+                session, request, ..
+            } if session != 0 && !request.is_empty() && request.len() <= 32768 => {
+                crate::ipc::check_native_config(request)
+            }
             Self::EditRecord {
                 session,
                 relation,
@@ -273,6 +283,7 @@ impl<'a> SessionOp<'a> {
             Self::OpenCatalog { .. } => 9,
             Self::Browse { .. } => 15,
             Self::EditRecord { .. } => 17,
+            Self::Design { .. } => 18,
             Self::State { .. } => 2,
             Self::Transaction { .. } => 16,
             Self::Execute { .. } => 3,
@@ -289,6 +300,11 @@ impl<'a> SessionOp<'a> {
             Self::Open { profile, config } | Self::OpenCatalog { profile, config } => {
                 (profile, 0, config)
             }
+            Self::Design {
+                session,
+                apply,
+                request,
+            } => (session, u64::from(apply), request),
             Self::Execute { session, request } => (session, 0, request),
             Self::EditRecord {
                 session,
@@ -339,6 +355,11 @@ impl<'a> SessionOp<'a> {
                 session: target,
                 relation: (query >> 32) as u32,
                 page: query as u32,
+            },
+            18 if (34..=33 + 32768).contains(&bytes.len()) && query <= 1 => Self::Design {
+                session: target,
+                apply: query == 1,
+                request: &bytes[33..],
             },
             17 if (34..=33 + 32768).contains(&bytes.len())
                 && (1..=u64::from(u32::MAX)).contains(&query) =>
@@ -394,6 +415,7 @@ pub enum SessionReply {
     Transaction(TransactionState),
     Closing,
     Error(PublicError),
+    Preview(Vec<u8>),
     Started(u64),
     Pending,
     Event(Vec<u8>),
@@ -414,6 +436,10 @@ impl SessionReply {
     pub fn encode(self, serial: u64) -> Vec<u8> {
         let mut frame = serial.to_be_bytes().to_vec();
         match self {
+            Self::Preview(bytes) => {
+                frame.push(15);
+                frame.extend(bytes);
+            }
             Self::Opening(id) => {
                 frame.push(1);
                 frame.extend(id.to_be_bytes());
@@ -501,7 +527,7 @@ pub fn session_response(
     }
     let len = n - 9;
     let tag = prefix[8];
-    if len > 64 && !matches!((tag, operation), (8 | 11, 4) | (10, 5)) {
+    if len > 64 && !matches!((tag, operation), (8 | 11, 4) | (10, 5) | (15, 18)) {
         return Err(INVALID.into());
     }
     let mut body = vec![0; len];
@@ -519,7 +545,8 @@ pub fn session_response(
             _ => return Err(INVALID.into()),
         }),
         (5, [], 7) => SessionReply::Closing,
-        (3, bytes, 3 | 15..=17) if bytes.len() == 8 && word(bytes) != 0 => {
+        (15, data, 18) if (1..=16384).contains(&data.len()) => SessionReply::Preview(body),
+        (3, bytes, 3 | 15..=18) if bytes.len() == 8 && word(bytes) != 0 => {
             SessionReply::Started(word(bytes))
         }
         (4, [], 4 | 5) => SessionReply::Pending,

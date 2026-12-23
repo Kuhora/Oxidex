@@ -61,6 +61,7 @@ mod tests {
                 Session {
                     document: 1,
                     catalog: false,
+                    preview: None,
                     catalog_writes: false,
                     profile: 1,
                     core_profile,
@@ -126,6 +127,7 @@ mod tests {
             Session {
                 document: 1,
                 catalog: false,
+                preview: None,
                 catalog_writes: false,
                 profile: 1,
                 core_profile,
@@ -166,6 +168,7 @@ mod tests {
                 Session {
                     document: if serial == 4 { 2 } else { 1 },
                     catalog: false,
+                    preview: None,
                     catalog_writes: false,
                     profile: 1,
                     core_profile,
@@ -183,6 +186,7 @@ mod tests {
             Session {
                 document: 2,
                 catalog: false,
+                preview: None,
                 catalog_writes: false,
                 profile: 1,
                 core_profile,
@@ -224,6 +228,7 @@ mod tests {
             Session {
                 document: 1,
                 catalog: false,
+                preview: None,
                 catalog_writes: false,
                 profile: 1,
                 core_profile,
@@ -253,6 +258,7 @@ mod tests {
 struct Session {
     document: u64,
     catalog: bool,
+    preview: Option<String>,
     catalog_writes: bool,
     profile: u64,
     core_profile: ProfileId,
@@ -609,6 +615,7 @@ impl Registry {
                     Session {
                         document,
                         catalog,
+                        preview: None,
                         catalog_writes,
                         profile,
                         core_profile,
@@ -638,6 +645,7 @@ impl Registry {
             }
             SessionOp::Execute { session, .. }
             | SessionOp::Browse { session, .. }
+            | SessionOp::Design { session, .. }
             | SessionOp::EditRecord { session, .. }
             | SessionOp::Transaction { session, .. } => {
                 let full = self
@@ -663,7 +671,27 @@ impl Registry {
                 }
                 let current = self.manager.transaction_state(entry.id);
                 use TransactionState::{FailedTransaction, Idle, InTransaction};
+                let preview = entry.preview.take();
                 let stream = match op {
+                    SessionOp::Design { apply, request, .. } if entry.catalog_writes => {
+                        if current != Idle {
+                            return Err(PublicError::InvalidInput);
+                        }
+                        let sql = super::designer::ddl(request)?;
+                        if !apply {
+                            entry.preview = Some(sql.clone());
+                            return Ok(SessionReply::Preview(sql.into_bytes()));
+                        }
+                        if preview.as_ref() != Some(&sql) {
+                            return Err(PublicError::InvalidInput);
+                        }
+                        self.manager.execute(ExecutionRequest {
+                            request_id: RequestId(std::num::NonZeroU64::MIN),
+                            session_id: entry.id,
+                            sql: Sql::Script(sql),
+                            options: ExecutionOptions::default(),
+                        })?
+                    }
                     SessionOp::Execute { request, .. } if !entry.catalog || current == Idle => self
                         .manager
                         .execute(ipc::native_execution(request, session, entry.id)?)?,
