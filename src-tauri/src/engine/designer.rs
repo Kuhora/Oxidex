@@ -37,6 +37,16 @@ struct Alter {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Change {
+    CreateIndex {
+        name: String,
+        unique: bool,
+        columns: Vec<IndexColumn>,
+    },
+    DropIndex {
+        index: u32,
+        name: String,
+        confirmation: String,
+    },
     AddKey {
         name: String,
         columns: Vec<KeyColumn>,
@@ -177,6 +187,72 @@ fn literal(value: &str) -> String {
     format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndexColumn {
+    name: String,
+    number: i16,
+    descending: bool,
+}
+
+fn create_index(
+    table: &str,
+    oid: u32,
+    name: &str,
+    unique: bool,
+    columns: Vec<IndexColumn>,
+) -> Result<String, PublicError> {
+    if !(1..=32).contains(&columns.len()) {
+        return Err(InvalidInput);
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut numbers = Vec::new();
+    let mut terms = Vec::new();
+    for column in columns {
+        let number = column.number.to_string();
+        if column.number <= 0 || numbers.contains(&number) || !names.insert(column.name.clone()) {
+            return Err(InvalidInput);
+        }
+        numbers.push(number);
+        let order = if column.descending { "DESC" } else { "ASC" };
+        terms.push(format!("{} {order}", identifier(&column.name)?));
+    }
+    let prefix = if unique { "UNIQUE " } else { "" };
+    let label = literal(name);
+    Ok(format!(
+        "CREATE {prefix}INDEX {} ON ONLY {table} USING btree ({});\n  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
+    WHERE i.indrelid = {oid} AND x.relname = {label} AND i.indisunique = {unique}
+      AND i.indkey::text = '{}'
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OX004', MESSAGE = 'Index target changed';
+  END IF",
+        identifier(name)?,
+        terms.join(", "),
+        numbers.join(" ")
+    ))
+}
+
+fn drop_index(schema: &str, oid: u32, index: u32, name: &str) -> Result<String, PublicError> {
+    let eligible = include_str!("../index_removable.sql").trim();
+    Ok(format!(
+        "IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
+    WHERE i.indrelid = {oid} AND x.oid = {index} AND x.relname = {}
+      AND {eligible}
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OX005', MESSAGE = 'Index unavailable or protected';
+  END IF;
+  DROP INDEX {}.{} RESTRICT;
+  IF EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = {index}) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OX004', MESSAGE = 'Index target changed';
+  END IF",
+        literal(name),
+        identifier(schema)?,
+        identifier(name)?
+    ))
+}
+
 fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
     let oid = plan.relation;
     if oid == 0 {
@@ -194,6 +270,10 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
         );
         identifier(column)
     };
+    let index_change = matches!(
+        plan.change,
+        Change::CreateIndex { .. } | Change::DropIndex { .. }
+    );
     let drop_table = matches!(plan.change, Change::DropTable { .. });
     let confirmed = |input: &str, expected: &str| {
         if apply {
@@ -204,6 +284,24 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
     };
     let mut after = String::new();
     let action = match plan.change {
+        Change::CreateIndex {
+            name,
+            unique,
+            columns,
+        } => {
+            guard = format!(
+                "\n      AND NOT EXISTS (SELECT FROM pg_catalog.pg_class x WHERE x.relnamespace = c.relnamespace AND x.relname = {})",
+                literal(&name)
+            );
+            create_index(&table, oid, &name, unique, columns)?
+        }
+        Change::DropIndex {
+            index,
+            name,
+            confirmation,
+        } if index != 0 && confirmed(&confirmation, &name) => {
+            drop_index(&plan.schema, oid, index, &name)?
+        }
         Change::AddKey {
             name,
             columns,
@@ -256,7 +354,9 @@ fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
         ),
         _ => return Err(InvalidInput),
     };
-    let statement = if drop_table {
+    let statement = if index_change {
+        action
+    } else if drop_table {
         // DROP resolves the schema name again. Roll back a redirected drop before commit.
         format!(
             "{action};
@@ -342,6 +442,41 @@ fn create(table: Table) -> Result<String, PublicError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn designer_index_order_and_drop_identity() {
+        let render = |change: serde_json::Value, apply| {
+            let plan = json!({"schema":"s","name":"t","relation":19,"change":change});
+            let bytes = plan.to_string();
+            oxidex_desktop::ipc::check_native_config(bytes.as_bytes())?;
+            ddl(bytes.as_bytes(), apply)
+        };
+        let col = json!({"number":3,"name":"b","descending":true});
+        let add = |columns| json!({"createIndex":{"name":"i\"x","unique":true,"columns":columns}});
+        let sql = render(
+            add(json!([col,{"number":1,"name":"a","descending":false}])),
+            false,
+        )
+        .unwrap();
+        assert!(sql.contains(
+            "CREATE UNIQUE INDEX \"i\"\"x\" ON ONLY \"s\".\"t\" USING btree (\"b\" DESC, \"a\" ASC)"
+        ));
+        assert!(sql.contains("i.indkey::text = '3 1'"));
+        for columns in [
+            json!([]),
+            json!([col, col]),
+            json!([{"number":0,"name":"b","descending":true}]),
+            json!([{"number":1,"name":"b","descending":"DESC"}]),
+        ] {
+            assert!(render(add(columns), false).is_err());
+        }
+        let remove = |confirmation| json!({"dropIndex":{"index":42,"name":"idx","confirmation":confirmation}});
+        assert!(render(remove("IDX"), true).is_err());
+        let preview = render(remove(""), false).unwrap();
+        assert_eq!(preview, render(remove("idx"), true).unwrap());
+        assert!(preview.contains("DROP INDEX \"s\".\"idx\" RESTRICT"));
+        assert!(preview.contains("WHERE oid = 42"));
+    }
 
     #[test]
     fn keys_bind_ordered_identities_and_reject_invalid_actions() {

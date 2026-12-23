@@ -269,7 +269,7 @@ fn dispatch(
         }
         return reply;
     }
-    if matches!(request.first(), Some(10..=14)) {
+    if matches!(request.first(), Some(10..=14 | 19)) {
         return match metadata_execution(request, *catalog) {
             Ok((session, payload)) => app
                 .state::<Engine>()

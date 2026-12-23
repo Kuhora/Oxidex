@@ -69,6 +69,28 @@ WHERE k.conrelid = $1::bigint::oid AND k.oid > $2::bigint::oid AND k.contype IN 
   ))
 ORDER BY k.oid LIMIT $3::bigint"#;
 
+const INDEXES: &str = concat!(
+    "SELECT x.oid::bigint, x.relname::text, i.indisunique,
+       pg_catalog.left(pg_catalog.pg_get_indexdef(x.oid), 512),
+       pg_catalog.length(pg_catalog.pg_get_indexdef(x.oid)) > 512,
+       (",
+    include_str!("index_removable.sql"),
+    ")
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
+JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE i.indrelid = $1::bigint::oid AND x.oid > $2::bigint::oid
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(temp|toast)'
+  AND c.relkind = 'r' AND c.relpersistence <> 't'
+  AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')
+  AND i.indexprs IS NULL AND i.indpred IS NULL
+  AND x.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree')
+  AND NOT EXISTS (SELECT FROM pg_catalog.unnest(i.indkey) AS a(num)
+                  WHERE NOT pg_catalog.has_column_privilege(c.oid, a.num, 'SELECT'))
+ORDER BY x.oid LIMIT $3::bigint"
+);
+
 pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, PublicError> {
     let scope = (cursor >> 32) as u32;
     let after = cursor as u32;
@@ -80,6 +102,7 @@ pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, 
         13 if scope != 0 && after <= i16::MAX as u32 => {
             (COLUMNS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)])
         }
+        19 if scope != 0 => (INDEXES, vec![bind(scope), bind(after), bind(PAGE_LIMIT)]),
         14 if scope != 0 => (KEYS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)]),
         _ => return Err(PublicError::InvalidInput),
     };
@@ -102,6 +125,8 @@ mod tests {
         assert!(request(12, 1, 0).is_err());
         assert!(request(13, 1, (7 << 32) | u64::from(u32::MAX)).is_err());
         assert!(request(15, 1, 0).is_err());
+        assert!(request(19, 1, 0).is_err());
+        assert!(request(19, 1, 7 << 32).is_ok());
         let bytes = request(14, 43, (72 << 32) | 200).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["execute"]["sql"]["statement"]["text"], KEYS);
