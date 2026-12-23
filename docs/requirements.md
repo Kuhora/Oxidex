@@ -52,7 +52,7 @@ Validate these values before treating them as release defaults. Establish global
 - Keep the interface responsive during query execution, cancellation, and result consumption.
 - Support Windows first. Add Linux and macOS in future releases.
 - Keep core workflows local and connect directly to database servers. Oxidex requires no account, intermediary server, or paid service.
-- Collect no telemetry and never persist query results automatically. Explicit export is a future product capability.
+- Collect no telemetry and never persist query results automatically. File export requires explicit user action.
 - Keep sensitive SQL text, query parameters, and result values out of logs by default. Persistent SQL history is outside v0.1 and may be enabled only through explicit configuration in a future release.
 
 ## Security
