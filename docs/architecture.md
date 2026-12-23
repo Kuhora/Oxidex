@@ -663,6 +663,14 @@ Each page displays up to 32 rows. The engine fetches one extra row to detect a n
 
 References: [React state](https://react.dev/learn/managing-state), [TypeScript strict mode](https://www.typescriptlang.org/tsconfig/strict.html), [Vite](https://vite.dev/guide/), [Tailwind CSS](https://tailwindcss.com/docs/installation/using-vite), [shadcn/ui](https://ui.shadcn.com/docs), [Lucide](https://lucide.dev/guide/), [Monaco Editor](https://microsoft.github.io/monaco-editor/), [TanStack Table](https://tanstack.com/table/latest), [TanStack Virtual](https://tanstack.com/virtual/latest), [Zustand](https://zustand.docs.pmnd.rs/).
 
+### Visual table creation
+
+The Explorer offers Create table on an expanded schema. The initial designer accepts 1–64 columns of integer, bigint, text or boolean, optional NOT NULL and one optional primary key in column order. Identifiers are case-sensitive, quoted and limited to 63 UTF-8 bytes. Empty, whitespace-only and control-containing names are rejected. The target is the qualified schema name at execution time.
+
+Mailbox operation 18 carries a structured definition and a preview/apply flag. The host confines it to the owned catalog session. The engine checks the active document, writable profile, readiness and idle transaction state for both phases. It renders the SQL, stores one preview per session and consumes it on the next execution request. Apply regenerates the SQL and requires an exact match. The renderer discards the confirmation on edits and shows the production marker when applicable. Confirmation is an operator interaction. PostgreSQL enforces CREATE privileges.
+
+The engine submits SET TRANSACTION READ WRITE and CREATE TABLE together in one simple-query message. PostgreSQL's implicit transaction rolls back on error and leaves the read-only default intact. Editor transactions are separate. Only confirmed success reloads the schema's first relations page. Larger schemas may require Load more. A refresh error preserves the creation notice. Unconfirmed submission invalidates the tree and requires explicit recovery without replay.
+
 ## Local storage and delivery
 
 The Windows x64 v0.1.0 distribution uses a per-user NSIS installer. Tauri embeds the production assets in `oxidex.exe`, and the bundle installs `oxidex-engine.exe` beside it. The host resolves the engine relative to its own executable. Startup retains Windows Credential UI, the exclusive WebView2 profile and alternative A. The installer uses the Microsoft WebView2 bootstrapper when the Evergreen Runtime is missing. The [Sprint 04 validation record](sprint-04-task-4.6-review.md) documents the package and its remaining validation gates.
