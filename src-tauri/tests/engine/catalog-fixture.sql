@@ -48,3 +48,25 @@ GRANT USAGE ON SCHEMA "Sales Ω", warehouse, catalog_empty TO oxidex_catalog_rea
 GRANT SELECT ON "Sales Ω"."Orders", "Sales Ω"."Monthly ∑" TO oxidex_catalog_reader;
 GRANT SELECT ON "Sales Ω".editable_records TO oxidex_catalog_reader;
 GRANT SELECT (id) ON warehouse."Orders" TO oxidex_catalog_reader;
+
+CREATE TABLE public.loss_probe (id integer PRIMARY KEY, note text);
+INSERT INTO public.loss_probe VALUES (1, 'original');
+CREATE SEQUENCE public.update_attempts;
+CREATE SEQUENCE public.commit_attempts;
+CREATE FUNCTION public.interrupt_record() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_NAME = 'during_update' THEN
+        PERFORM nextval('public.update_attempts');
+        IF NEW.note <> 'interrupt update' THEN RETURN NEW; END IF;
+    ELSE
+        PERFORM nextval('public.commit_attempts');
+    END IF;
+    PERFORM pg_terminate_backend(pg_backend_pid());
+    PERFORM pg_sleep(2);
+    RAISE EXCEPTION 'expected backend termination';
+END
+$$;
+CREATE TRIGGER during_update AFTER UPDATE ON public.loss_probe
+    FOR EACH ROW EXECUTE FUNCTION public.interrupt_record();
+CREATE CONSTRAINT TRIGGER during_commit AFTER UPDATE ON public.loss_probe
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.interrupt_record();

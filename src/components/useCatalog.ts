@@ -159,6 +159,7 @@ export function useCatalog() {
   const [recordsNotice, setRecordsNotice] = useState("");
   const [editPending, setEditPending] = useState(false);
   const recordCommandActive = useRef(false);
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
   const recordsGeneration = useRef(0);
   const pages = useRef<CatalogCache>({});
   const session = useRef<bigint | undefined>(undefined);
@@ -177,7 +178,11 @@ export function useCatalog() {
   }
 
   useEffect(() => {
-    const loss = () => { invalidate(); setProblem(recordCommandActive.current ? messages.editUnknown : messages.unauthorized); };
+    const loss = () => {
+      if (recordCommandActive.current) setOutcomeUnknown(true);
+      invalidate();
+      setProblem(messages.unauthorized);
+    };
     window.addEventListener("oxidex-renderer-lost", loss);
     return () => { window.removeEventListener("oxidex-renderer-lost", loss); generation.current++; };
   }, []);
@@ -214,7 +219,7 @@ export function useCatalog() {
   }
 
   function refresh() {
-    if (active.current || !rendererReady()) return;
+    if (outcomeUnknown || active.current || !rendererReady()) return;
     invalidate();
     run(catalogKey(roots), async (epoch) => {
       let id = session.current;
@@ -247,6 +252,7 @@ export function useCatalog() {
     invalidate();
     run("disconnect", async () => {
       await closeSession(id);
+      setOutcomeUnknown(false);
       session.current = undefined;
       setConnected(false);
     });
@@ -259,6 +265,10 @@ export function useCatalog() {
 
   function closeRecords() {
     if (recordsTransaction === "inTransaction" || recordsTransaction === "failedTransaction" || active.current) return;
+    if (outcomeUnknown) {
+      invalidate();
+      return;
+    }
     recordsGeneration.current++;
     setRecords(undefined);
   }
@@ -335,6 +345,7 @@ export function useCatalog() {
         if (epoch !== generation.current) return;
         const code = error instanceof Error ? error.message : "";
         if (accepted || error instanceof TransportLost || ["unavailable", "shutdown", "transport", "timeout", "protocol"].includes(code)) {
+          setOutcomeUnknown(true);
           setRecordsTransaction("unknown");
           setRecordsNotice(messages.editUnknown);
         } else {
@@ -347,6 +358,7 @@ export function useCatalog() {
   }
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, problem, cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
+  return { database, connected, loading, problem: outcomeUnknown ? messages.editUnknown : problem, outcomeUnknown,
+    cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }

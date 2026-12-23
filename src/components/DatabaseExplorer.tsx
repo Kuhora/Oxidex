@@ -150,7 +150,7 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
     <div className="pane-heading"><FolderTree size={15} aria-hidden="true" /><h2>Database Explorer</h2>
       <div className="catalog-actions ml-auto">
         {catalog.connected && <>
-          <button type="button" className="icon" aria-label="Refresh metadata" title="Refresh metadata" disabled={Boolean(catalog.loading) || lost} onClick={catalog.refresh}>
+          <button type="button" className="icon" aria-label="Refresh metadata" title="Refresh metadata" disabled={Boolean(catalog.loading) || lost || catalog.outcomeUnknown} onClick={catalog.refresh}>
             <RefreshCw size={14} aria-hidden="true" />
           </button>
           <button type="button" className="icon" aria-label="Disconnect Explorer" title="Disconnect Explorer" disabled={Boolean(catalog.loading) || lost} onClick={catalog.disconnect}>

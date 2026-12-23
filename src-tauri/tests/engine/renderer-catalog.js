@@ -348,6 +348,44 @@ void (async () => {
       await click("Disconnect Explorer", root);
       await wait(() => !root.querySelector("[data-catalog-database]") && button("Load database", root));
       await sample("disconnected");
+      for (const command of ["update", "commit"]) {
+        stage = "loss-" + command;
+        await loadDatabase();
+        const branch = await show("schema", "public");
+        const dialog = await records(await show("table", "loss_probe", branch));
+        const store = Atomics.store;
+        let updates = 0;
+        let commits = 0;
+        Atomics.store = function (cells, index, sequence) {
+          if (index === 0 && cells.buffer.byteLength === 262184) {
+            const frame = new DataView(cells.buffer);
+            if (frame.getUint8(40) === 17) updates++;
+            if (frame.getUint8(40) === 16 && frame.getBigUint64(65) === 2n) commits++;
+          }
+          return store.apply(this, arguments);
+        };
+        try {
+          const unknown = "transaction outcome unknown";
+          await changeNote(dialog, 0, "interrupt " + command, command === "commit" ? "Update pending" : unknown);
+          if (command === "commit") await click("Commit", dialog);
+          await wait(() => dialog.textContent.includes(unknown) && !busy());
+          if (["Begin", "Commit", "Rollback", "Edit cell"].some(label => !button(label, dialog).disabled)) {
+            throw new Error("unsafe controls");
+          }
+          await closeRecords(dialog);
+          await wait(() => problem().includes(unknown) && !root.querySelector("[data-catalog-database]"));
+          if (!button("Refresh metadata", root).disabled) throw new Error("stale session");
+          await query("SELECT note = 'original' AND u.is_called AND u.last_value = " + (command === "commit" ? 2 : 1) +
+            " AND c.is_called = " + (command === "commit") + " AND c.last_value = 1 FROM public.loss_probe, public.update_attempts u, public.commit_attempts c",
+            '"succeeded"');
+          await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
+          await click("Disconnect Explorer", root);
+          await wait(() => button("Load database", root) && !busy());
+          if (updates !== 1 || commits !== Number(command === "commit")) throw new Error("unexpected submissions");
+        } finally {
+          Atomics.store = store;
+        }
+      }
     }
     location.hash = "catalog-passed";
   } catch (error) {
