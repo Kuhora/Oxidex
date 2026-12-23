@@ -10,6 +10,8 @@ import type { ResultSet } from "../result-model";
 const tick = () => new Promise<void>((resolve) => window.setTimeout(resolve, 50));
 const opcodes = { schemas: 11, relations: 12, columns: 13, keys: 14 };
 const messages: Record<string, string> = {
+  designBusy: "Finish the Explorer transaction or reconnect before creating a table.",
+  designUnknown: "Table creation outcome unknown. Reconnect and check the database before retrying.",
   busy: "Metadata is temporarily unavailable. Try again when an operation finishes.",
   limitExceeded: "Metadata is temporarily unavailable. The connection or request limit was reached.",
   catalogEncoding: "A catalog label could not be decoded.",
@@ -29,6 +31,7 @@ const messages: Record<string, string> = {
   invalidInput: "The record or transaction state has changed. Check the Explorer session before retrying.",
 };
 
+export type TablePlan = { schema: string; name: string; columns: { name: string; kind: string; primary: boolean; nullable: boolean }[] };
 type Table = { schema: string; name: string; relation: number };
 type Version = { token: string; columns: number[] };
 type Records = Table & { index: number; set?: ResultSet; ordered?: boolean; next?: boolean; columns?: Column[]; versions?: (Version | undefined)[] };
@@ -159,7 +162,10 @@ export function useCatalog() {
   const [recordsNotice, setRecordsNotice] = useState("");
   const [editPending, setEditPending] = useState(false);
   const recordCommandActive = useRef(false);
-  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const [creationNotice, setCreationNotice] = useState("");
+  const creating = useRef(false);
+  const [unknownNotice, setUnknownNotice] = useState("");
+  const outcomeUnknown = Boolean(unknownNotice);
   const recordsGeneration = useRef(0);
   const pages = useRef<CatalogCache>({});
   const session = useRef<bigint | undefined>(undefined);
@@ -179,7 +185,8 @@ export function useCatalog() {
 
   useEffect(() => {
     const loss = () => {
-      if (recordCommandActive.current) setOutcomeUnknown(true);
+      if (creating.current) setUnknownNotice(messages.designUnknown);
+      if (recordCommandActive.current) setUnknownNotice(messages.editUnknown);
       invalidate();
       setProblem(messages.unauthorized);
     };
@@ -197,7 +204,7 @@ export function useCatalog() {
       if (epoch !== generation.current) return;
       const code = error instanceof Error ? error.message : "unavailable";
       if (["unauthorized", "catalogRetired", "catalogProtocol", "cleanupUnconfirmed"].includes(code)) invalidate();
-      setProblem(messages[code] ?? "The catalog request failed. Try loading the objects again.");
+      setProblem(label === "design" && code === "invalidInput" ? "Check names, key columns and the Explorer transaction, then preview again." : messages[code] ?? "The catalog request failed. Try loading the objects again.");
     }).finally(() => {
       setLoading(undefined);
       active.current = false;
@@ -220,6 +227,7 @@ export function useCatalog() {
 
   function refresh() {
     if (outcomeUnknown || active.current || !rendererReady()) return;
+    setCreationNotice("");
     invalidate();
     run(catalogKey(roots), async (epoch) => {
       let id = session.current;
@@ -252,7 +260,8 @@ export function useCatalog() {
     invalidate();
     run("disconnect", async () => {
       await closeSession(id);
-      setOutcomeUnknown(false);
+      setUnknownNotice("");
+      setCreationNotice("");
       session.current = undefined;
       setConnected(false);
     });
@@ -345,7 +354,7 @@ export function useCatalog() {
         if (epoch !== generation.current) return;
         const code = error instanceof Error ? error.message : "";
         if (accepted || error instanceof TransportLost || ["unavailable", "shutdown", "transport", "timeout", "protocol"].includes(code)) {
-          setOutcomeUnknown(true);
+          setUnknownNotice(messages.editUnknown);
           setRecordsTransaction("unknown");
           setRecordsNotice(messages.editUnknown);
         } else {
@@ -357,8 +366,66 @@ export function useCatalog() {
     });
   }
 
+  function design(scope: number, plan: TablePlan, apply: boolean, preview: (sql: string) => void, close: () => void) {
+    const id = session.current;
+    if (!id || !database || outcomeUnknown || rendererPolicy()?.readOnly !== false) return;
+    run("design", async (epoch) => {
+      setCreationNotice("");
+      if (await observeTransaction(id) !== "idle") throw new Error("designBusy");
+      if (epoch !== generation.current) return;
+      if (!apply) {
+        const frame = requireReply(await exchange(18, id, 0n, plan));
+        if (frame.tag !== 15 || !frame.body.length) throw new Error("catalogProtocol");
+        preview(new TextDecoder("utf-8", { fatal: true }).decode(frame.body));
+        return;
+      }
+      creating.current = true;
+      let accepted = false;
+      try {
+        const frame = requireReply(await exchange(18, id, 1n, plan));
+        accepted = true;
+        const reply = await collectRecords(id, identity(frame, 3), () => epoch !== generation.current);
+        if (!reply) return;
+        const { outcome, report } = reply.status;
+        if (typeof outcome === "object" && "unknown" in outcome) throw new Error("designUnknown");
+        if (outcome !== "succeeded") {
+          setProblem(report.sqlstate === "42501" || report.sqlstate === "25006" ?
+            "PostgreSQL denied table creation. Check CREATE privileges and write access." :
+            report.sqlstate === "42P07" || report.sqlstate === "42710" ?
+              "Name already in use. Choose another table name." :
+              "Table creation failed. Check the schema and column definitions." + (report.sqlstate ? " SQLSTATE " + report.sqlstate : ""));
+          return;
+        }
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (!accepted && !(error instanceof TransportLost) && !["unavailable", "shutdown", "transport", "timeout", "protocol"].includes(code)) throw error;
+        setUnknownNotice(messages.designUnknown);
+        invalidate();
+        return;
+      } finally {
+        creating.current = false;
+      }
+      setCreationNotice("Table created.");
+      const address: CatalogAddress = { kind: "relations", scope };
+      const key = catalogKey(address);
+      pages.current = { ...pages.current };
+      delete pages.current[key];
+      setCache(pages.current);
+      try {
+        await fetchPage(address, id, epoch);
+        if (!pages.current[key]?.items.some((item) => item.name === plan.name)) {
+          setCreationNotice("Table created. Load more objects or refresh to locate it.");
+        }
+      } catch {
+        setCreationNotice("Table created. Explorer refresh failed. Reload the schema.");
+      } finally {
+        close();
+      }
+    });
+  }
+
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, problem: outcomeUnknown ? messages.editUnknown : problem, outcomeUnknown,
+  return { database, connected, loading, design, creationNotice, problem: unknownNotice || problem, outcomeUnknown,
     cache, candidates, refresh, disconnect, load, records, browse, closeRecords,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }
