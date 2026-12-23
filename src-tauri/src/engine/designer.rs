@@ -37,6 +37,14 @@ struct Alter {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Change {
+    DropTable {
+        confirmation: String,
+    },
+    DropColumn {
+        number: i16,
+        column: String,
+        confirmation: String,
+    },
     RenameTable {
         to: String,
     },
@@ -71,7 +79,7 @@ fn literal(value: &str) -> String {
     format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-fn alter(plan: Alter) -> Result<String, PublicError> {
+fn alter(plan: Alter, apply: bool) -> Result<String, PublicError> {
     let oid = plan.relation;
     if oid == 0 {
         return Err(InvalidInput);
@@ -88,7 +96,30 @@ fn alter(plan: Alter) -> Result<String, PublicError> {
         );
         identifier(column)
     };
+    let drop_table = matches!(plan.change, Change::DropTable { .. });
+    let confirmed = |input: &str, expected: &str| {
+        if apply {
+            input == expected
+        } else {
+            input.is_empty()
+        }
+    };
     let action = match plan.change {
+        Change::DropTable { confirmation } if confirmed(&confirmation, &plan.name) => {
+            format!("DROP TABLE {table} RESTRICT")
+        }
+        Change::DropColumn {
+            number,
+            column,
+            confirmation,
+        } if confirmed(&confirmation, &column) => {
+            let name = target(number, &column)?;
+            // RESTRICT alone still removes local indexes and constraints.
+            guard.push_str(&format!("\n      AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
+        WHERE d.refclassid = 'pg_catalog.pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid = {number}
+          AND d.classid IN ('pg_catalog.pg_class'::regclass, 'pg_catalog.pg_constraint'::regclass))"));
+            format!("DROP COLUMN {name} RESTRICT")
+        }
         Change::RenameTable { to } if to != plan.name => format!("RENAME TO {}", identifier(&to)?),
         Change::AddColumn {
             name,
@@ -116,6 +147,11 @@ fn alter(plan: Alter) -> Result<String, PublicError> {
         ),
         _ => return Err(InvalidInput),
     };
+    let statement = if drop_table {
+        action
+    } else {
+        format!("ALTER TABLE ONLY {table} {action}")
+    };
     // Lock and compare catalog identities before altering a possibly stale selection.
     let body = format!("BEGIN
   LOCK TABLE ONLY {table} IN ACCESS EXCLUSIVE MODE;
@@ -127,7 +163,7 @@ fn alter(plan: Alter) -> Result<String, PublicError> {
   ) THEN
     RAISE EXCEPTION USING ERRCODE = 'OX001', MESSAGE = 'Refresh Explorer';
   END IF;
-  ALTER TABLE ONLY {table} {action};
+  {statement};
 END;", literal(&table));
     let mut tag = String::from("ox");
     while body.contains(&format!("${tag}$")) {
@@ -138,10 +174,13 @@ END;", literal(&table));
     ))
 }
 
-pub(super) fn ddl(request: &[u8]) -> Result<String, PublicError> {
+pub(super) fn ddl(request: &[u8], apply: bool) -> Result<String, PublicError> {
     let sql = match serde_json::from_slice::<Table>(request) {
         Ok(table) => create(table)?,
-        Err(_) => alter(serde_json::from_slice(request).map_err(|_| InvalidInput)?)?,
+        Err(_) => alter(
+            serde_json::from_slice(request).map_err(|_| InvalidInput)?,
+            apply,
+        )?,
     };
     if sql.len() > oxidex_desktop::protocol::MAX_PREVIEW {
         return Err(PublicError::LimitExceeded);
@@ -190,9 +229,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn drop_requires_exact_name_only_on_apply() {
+        for (change, name, expected) in [
+            (
+                json!({"dropTable":{"confirmation":""}}),
+                "Orders",
+                "DROP TABLE \"public\".\"Orders\" RESTRICT",
+            ),
+            (
+                json!({"dropColumn":{"confirmation":"","column":"Note","number":1}}),
+                "Note",
+                "DROP COLUMN \"Note\" RESTRICT",
+            ),
+        ] {
+            let mut plan = json!({"schema":"public","name":"Orders","relation":1,"change":change});
+            let render = |p: &serde_json::Value, apply| ddl(p.to_string().as_bytes(), apply);
+            let preview = render(&plan, false).unwrap();
+            assert!(preview.contains(expected));
+            assert!(render(&plan, true).is_err());
+            let key = if name == "Orders" {
+                "dropTable"
+            } else {
+                "dropColumn"
+            };
+            plan["change"][key]["confirmation"] = json!(name.to_lowercase());
+            assert!(render(&plan, true).is_err());
+            plan["change"][key]["confirmation"] = json!(name);
+            assert_eq!(render(&plan, true).unwrap(), preview);
+        }
+    }
+
+    #[test]
     fn designer_alter_guards_and_quotes() {
         let mut plan = json!({"schema":"a","name":"x$ox$","relation":17,"change":{"renameColumn":{"column":"c'\\","number":2,"to":"\";END;--"}}});
-        let sql = ddl(plan.to_string().as_bytes()).unwrap();
+        let sql = ddl(plan.to_string().as_bytes(), false).unwrap();
         assert!(sql.contains("DO $oxx$"));
         assert!(sql.contains("c.oid = 17"));
         assert!(sql.contains("attnum = 2"));
@@ -205,7 +275,7 @@ mod tests {
             json!({"sql":"ALTER TABLE"}),
         ] {
             plan["change"] = change;
-            assert!(ddl(plan.to_string().as_bytes()).is_err());
+            assert!(ddl(plan.to_string().as_bytes(), false).is_err());
         }
     }
 
@@ -214,7 +284,7 @@ mod tests {
         let column = json!({"name":"x","kind":"integer","primary":true,"nullable":false});
         let mut plan = json!({"schema":"a\"b","name":"t\";--","columns":[column]});
         assert!(oxidex_desktop::ipc::check_native_config(plan.to_string().as_bytes()).is_ok());
-        let render = |value: &serde_json::Value| ddl(value.to_string().as_bytes());
+        let render = |value: &serde_json::Value| ddl(value.to_string().as_bytes(), false);
         assert_eq!(
             render(&plan).unwrap(),
             "SET TRANSACTION READ WRITE;\nCREATE TABLE \"a\"\"b\".\"t\"\";--\" (\n  \"x\" integer NOT NULL,\n  PRIMARY KEY (\"x\")\n);"

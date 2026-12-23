@@ -677,7 +677,7 @@ impl Registry {
                         if current != Idle {
                             return Err(PublicError::InvalidInput);
                         }
-                        let sql = super::designer::ddl(request)?;
+                        let sql = super::designer::ddl(request, apply)?;
                         if !apply {
                             entry.preview = Some(sql.clone());
                             return Ok(SessionReply::Preview(sql.into_bytes()));
