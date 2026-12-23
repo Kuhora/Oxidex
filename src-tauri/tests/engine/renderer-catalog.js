@@ -348,6 +348,8 @@ void (async () => {
       await click("Disconnect Explorer", root);
       await wait(() => !root.querySelector("[data-catalog-database]") && button("Load database", root));
       await sample("disconnected");
+      // Measurement runs share one disposable server across independent WebView2 processes.
+      await query("SELECT setval('public.update_attempts', 1, false), setval('public.commit_attempts', 1, false)", '"succeeded"');
       for (const command of ["update", "commit"]) {
         stage = "loss-" + command;
         await loadDatabase();
