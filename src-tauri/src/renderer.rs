@@ -301,7 +301,17 @@ fn dispatch(
     let reply = app
         .state::<Engine>()
         .session(DOCUMENT, operation)
-        .unwrap_or_else(Error);
+        .unwrap_or_else(|error| {
+            // Supervisor contention rejects Poll before admission. Keep observing the same query.
+            if error == PublicError::Busy
+                && matches!(operation, Poll { .. })
+                && *catalog == Some(session)
+            {
+                SessionReply::Pending
+            } else {
+                Error(error)
+            }
+        });
     if let Some(scope) = scope {
         tracking.observe(app, scope, session, operation, &reply, capture);
     }
