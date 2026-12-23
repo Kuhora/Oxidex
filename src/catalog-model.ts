@@ -1,11 +1,12 @@
 import type { Field, Label } from "./ipc/results";
 
-export type CatalogKind = "schemas" | "relations" | "columns" | "keys";
+export type CatalogKind = "schemas" | "relations" | "columns" | "keys" | "indexes";
 export type CatalogAddress = { kind: CatalogKind; scope: number };
 export type CatalogItem =
   | { key: number; name: string; kind: "schema" }
   | { key: number; name: string; kind: "table" | "view"; browseable: boolean }
   | { key: number; name: string; kind: "column"; type: string; nullable: boolean; value: string | null; shortened: boolean }
+  | { key: number; name: string; kind: "index"; unique: boolean; definition: string; shortened: boolean; removable: boolean }
   | { key: number; name: string; kind: "primary" | "foreign" | "unique"; definition: string; shortened: boolean; target: string[] | null };
 export type CatalogPage = { items: CatalogItem[]; next?: number };
 export type CatalogCache = Record<string, CatalogPage>;
@@ -49,7 +50,7 @@ function number(value: Field) {
 }
 
 function item(kind: CatalogKind, row: Field[]): CatalogItem {
-  const width = { schemas: 2, relations: 4, columns: 6, keys: 7 }[kind];
+  const width = { schemas: 2, relations: 4, columns: 6, keys: 7, indexes: 6 }[kind];
   if (row.length !== width) throw new Error("catalogProtocol");
   const key = number(row[0]);
   const name = catalogText(row[1], 63);
@@ -64,6 +65,8 @@ function item(kind: CatalogKind, row: Field[]): CatalogItem {
     return { key, name, kind: "column", type: catalogText(row[2], 256), nullable: boolean(row[3]),
       value: row[4] === null ? null : catalogText(row[4]), shortened: boolean(row[5]) };
   }
+  if (kind === "indexes") return { key, name, kind: "index", unique: boolean(row[2]), definition: catalogText(row[3]),
+    shortened: boolean(row[4]), removable: boolean(row[5]) };
   const code = catalogText(row[2], 1);
   if (code !== "p" && code !== "f" && code !== "u") throw new Error("catalogProtocol");
   const target = code !== "f" ? null : [catalogText(row[5], 63), catalogText(row[6], 63)];
@@ -101,7 +104,7 @@ export function retainCatalogPage(cache: CatalogCache, address: CatalogAddress, 
   const root = catalogKey(roots);
   if (address.kind === "relations") {
     retained[root] = { ...cache[root], items: cache[root].items.filter((schema) => schema.key === address.scope) };
-  } else if (address.kind === "columns" || address.kind === "keys") {
+  } else if (address.kind === "columns" || address.kind === "keys" || address.kind === "indexes") {
     for (const schema of cache[root].items) {
       const relations = catalogKey({ kind: "relations", scope: schema.key });
       const relation = cache[relations]?.items.find((item) => item.key === address.scope);

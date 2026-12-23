@@ -2,7 +2,7 @@ import { catalogKey, roots, type CatalogAddress, type CatalogItem, type CatalogP
 import type { KeyPlan, useCatalog } from "./useCatalog";
 
 type Catalog = ReturnType<typeof useCatalog>;
-type Pair = { local: number; remote: number };
+type Pair = { local: number; remote: number; descending?: boolean };
 type Draft = { pages: Record<string, CatalogPage & { after: number }>; schema: number; table: number; pairs: Pair[]; onDelete: string; onUpdate: string };
 const blank = { local: 0, remote: 0 };
 export const emptyKey: Draft = { pages: {}, schema: 0, table: 0, pairs: [blank], onDelete: "NO ACTION", onUpdate: "NO ACTION" };
@@ -14,7 +14,7 @@ function items(catalog: Catalog, draft: Draft, kind: CatalogAddress["kind"], sco
 }
 
 export function keyPlan(catalog: Catalog, source: number, draft: Draft, name: string, foreign: boolean): KeyPlan {
-  function columns(table: number, side: keyof Pair) {
+  function columns(table: number, side: "local" | "remote") {
     const available = items(catalog, draft, "columns", table);
     const seen = new Set<number>();
     return draft.pairs.map((pair) => {
@@ -37,8 +37,8 @@ export function keyPlan(catalog: Catalog, source: number, draft: Draft, name: st
   return plan;
 }
 
-export function KeyFields({ catalog, source, foreign, draft, update }: {
-  catalog: Catalog; source: number; foreign: boolean; draft: Draft; update: (draft: Draft) => void;
+export function KeyFields({ catalog, source, foreign, indexMode, draft, update }: {
+  catalog: Catalog; source: number; foreign: boolean; indexMode: boolean; draft: Draft; update: (draft: Draft) => void;
 }) {
   const relations: CatalogAddress = { kind: "relations", scope: draft.schema };
   // Keep one page per picker plus selected entries, independent of Explorer eviction.
@@ -88,7 +88,7 @@ export function KeyFields({ catalog, source, foreign, draft, update }: {
     if (address.scope && !pages[key] && !catalog.cache[key]) load(address, 0, next);
     else update(next);
   }
-  function pairSelect(index: number, side: keyof Pair) {
+  function pairSelect(index: number, side: "local" | "remote") {
     const label = (side === "local" ? "Column " : "Reference ") + (index + 1);
     return select(label, draft.pairs[index][side], items(catalog, draft, "columns", side === "local" ? source : draft.table),
       (id) => update({ ...draft, pairs: draft.pairs.map((pair, i) => i === index ? { ...pair, [side]: id } : pair) }));
@@ -106,6 +106,11 @@ export function KeyFields({ catalog, source, foreign, draft, update }: {
     </div>}
     {draft.pairs.map((_, index) => <div className="history-line key-pair" key={index}>
       {pairSelect(index, "local")}
+      {indexMode && <select aria-label={"Order " + (index + 1)} value={draft.pairs[index].descending ? "DESC" : "ASC"}
+        onChange={(event) => update({ ...draft, pairs: draft.pairs.map((pair, i) =>
+          i === index ? { ...pair, descending: event.target.value === "DESC" } : pair) })}>
+        <option>ASC</option><option>DESC</option>
+      </select>}
       {foreign && <><span aria-hidden="true">→</span>{pairSelect(index, "remote")}</>}
       <button className="action" disabled={draft.pairs.length === 1} onClick={() =>
         update({ ...draft, pairs: draft.pairs.filter((_, i) => i !== index) })}>Remove</button>
@@ -124,6 +129,6 @@ export function KeyFields({ catalog, source, foreign, draft, update }: {
     </div>}
     {foreign && (draft.onDelete === "CASCADE" || draft.onUpdate === "CASCADE") &&
       <p className="production-context">CASCADE propagates the selected operation to matching rows in this table.</p>}
-    <p>Requires an exclusive table lock. PostgreSQL checks existing rows.</p>
+    <p>Requires an exclusive table lock. {indexMode ? "Building an index may block reads and writes." : "PostgreSQL checks existing rows."}</p>
   </>;
 }

@@ -49,9 +49,10 @@ function Page({ address, catalog, children }: {
   </>;
 }
 
-type Selection = { key: number; name: string; trigger: HTMLButtonElement; table?: { key: number; name: string }; column?: Extract<CatalogItem, { kind: "column" }> };
-function Relation({ item, schema, catalog, alter }: { alter: (trigger: HTMLButtonElement, column?: Selection["column"]) => void; item: Extract<CatalogItem, { kind: "table" | "view" }>; schema: string; catalog: Catalog }) {
+type Selection = { key: number; name: string; trigger: HTMLButtonElement; table?: { key: number; name: string }; index?: Extract<CatalogItem, { kind: "index" }>; column?: Extract<CatalogItem, { kind: "column" }> };
+function Relation({ item, schema, catalog, alter }: { alter: (trigger: HTMLButtonElement, column?: Selection["column"], index?: Selection["index"]) => void; item: Extract<CatalogItem, { kind: "table" | "view" }>; schema: string; catalog: Catalog }) {
   const columns: CatalogAddress = { kind: "columns", scope: item.key };
+  const indexes: CatalogAddress = { kind: "indexes", scope: item.key };
   const keys: CatalogAddress = { kind: "keys", scope: item.key };
   const Icon = item.kind === "table" ? Table2 : Eye;
   return <Branch marker={item.kind} label={<><Icon size={14} aria-hidden="true" /><span className="catalog-name" title={item.name}>{item.name}</span></>}
@@ -74,6 +75,18 @@ function Relation({ item, schema, catalog, alter }: { alter: (trigger: HTMLButto
           label={<><KeyRound size={13} aria-hidden="true" /><span className="catalog-name" title={key.name}>{key.name}</span></>}>
           <p className="catalog-message"><code>{key.definition}{key.shortened && "…"}</code></p>
           {key.target && <p className="catalog-message">References <code>{key.target.map(quoteIdentifier).join(".")}</code></p>}
+        </Branch>)}</Page>
+    </Branch>}
+    {item.browseable && <Branch marker="indexes" label={<><Columns3 size={13} aria-hidden="true" /><span>Indexes</span></>}
+      load={() => { if (!catalog.cache[catalogKey(indexes)]) catalog.load(indexes); }}>
+      <p className="catalog-message">B-tree indexes on columns only</p>
+      <Page address={indexes} catalog={catalog}>{(items) => items.map((index) => index.kind === "index" &&
+        <Branch key={index.key} marker="index" suffix={index.unique ? "Unique" : "B-tree"}
+          label={<span className="catalog-name" title={index.name}>{index.name}</span>}>
+          <p className="catalog-message"><code>{index.definition}{index.shortened && "…"}</code></p>
+          {index.removable ? <button type="button" className="catalog-more" disabled={Boolean(catalog.loading) || rendererPolicy()?.readOnly !== false}
+            onClick={(event) => alter(event.currentTarget, undefined, index)}>Drop index</button> :
+            <p className="catalog-message">Protected index</p>}
         </Branch>)}</Page>
     </Branch>}
   </Branch>;
@@ -153,13 +166,15 @@ function TableDesigner({ catalog, schema, close }: {
   catalog: Catalog; schema: Selection; close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const { table, column } = schema;
+  const { table, column, index } = schema;
+  const [unique, setUnique] = useState(false);
   const [action, setAction] = useState("0");
   const alternate = action === "1";
   const [draft, setDraft] = useState(emptyKey);
-  const addingKey = action === "unique" || action === "foreign";
-  const dropping = action === "2";
-  const dropLabel = column ? "Drop column" : "Drop table";
+  const indexMode = action === "index";
+  const addingKey = indexMode || action === "unique" || action === "foreign";
+  const dropping = Boolean(index) || action === "2";
+  const dropLabel = index ? "Drop index" : column ? "Drop column" : "Drop table";
   const [confirmation, setConfirmation] = useState("");
   const [kind, setKind] = useState("integer");
   const [nullable, setNullable] = useState(true);
@@ -189,8 +204,9 @@ function TableDesigner({ catalog, schema, close }: {
   }
   function submit(apply: boolean) {
     if (table && dropping) {
-      if (apply && (!preview || confirmation !== (column ?? table).name)) return;
-      const change = column ? { dropColumn: { column: column.name, number: column.key, confirmation } } : { dropTable: { confirmation } };
+      if (apply && (!preview || confirmation !== (index ?? column ?? table).name)) return;
+      const change = index ? { dropIndex: { index: index.key, name: index.name, confirmation } } :
+        column ? { dropColumn: { column: column.name, number: column.key, confirmation } } : { dropTable: { confirmation } };
       changed();
       catalog.design(schema.key, { schema: schema.name, name: table.name, relation: table.key, change }, apply, setPreview, close);
       return;
@@ -198,19 +214,21 @@ function TableDesigner({ catalog, schema, close }: {
     const names = table ? (column && alternate ? [] : [name]) : [name, ...columns.map((column) => column.name)];
     const invalid = names.findIndex((value) => !value.trim() || new TextEncoder().encode(value).length > 63 ||
       [...value].some((char) => char.charCodeAt(0) < 32 || (char.charCodeAt(0) >= 127 && char.charCodeAt(0) <= 159)));
-    if (invalid >= 0) return setError((addingKey ? "Constraint" : invalid ? "Column " + invalid : "Name") + " needs a nonblank name of at most 63 UTF-8 bytes without control characters.");
+    if (invalid >= 0) return setError((indexMode ? "Index" : addingKey ? "Constraint" : invalid ? "Column " + invalid : "Name") + " needs a nonblank name of at most 63 UTF-8 bytes without control characters.");
     if (table) {
       if (addingKey) {
         try {
           const addKey = keyPlan(catalog, table.key, draft, name, action === "foreign");
+          const change = indexMode ? { createIndex: { name, unique, columns: addKey.columns.map((field, i) =>
+            ({ ...field, descending: Boolean(draft.pairs[i].descending) })) } } : { addKey };
           changed();
-          catalog.design(schema.key, { schema: schema.name, name: table.name, relation: table.key, change: { addKey } }, apply, setPreview, close);
+          catalog.design(schema.key, { schema: schema.name, name: table.name, relation: table.key, change }, apply, setPreview, close);
         } catch (error) {
           setError(error instanceof Error ? error.message : "Check the selected columns.");
         }
         return;
       }
-      if (!alternate && name === (column ?? table).name) return setError("Choose a different name.");
+      if (!alternate && name === (index ?? column ?? table).name) return setError("Choose a different name.");
       const change = column ? (alternate ?
         { setNullable: { column: column.name, number: column.key, nullable: !column.nullable } } :
         { renameColumn: { column: column.name, number: column.key, to: name } }) :
@@ -228,20 +246,23 @@ function TableDesigner({ catalog, schema, close }: {
   return <dialog ref={dialog} className="sql-warning designer" aria-labelledby="designer-title"
     onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}
     onCancel={(event) => { event.preventDefault(); if (!loading) close(); }}>
-    <h2 id="designer-title">{table ? "Alter " + [schema.name, table.name, ...(column ? [column.name] : [])].map(quoteIdentifier).join(".") : "Create table in " + quoteIdentifier(schema.name)}</h2>
+    <h2 id="designer-title">{index ? "Drop index " + [schema.name, index.name].map(quoteIdentifier).join(".") : table ? "Alter " + [schema.name, table.name, ...(column ? [column.name] : [])].map(quoteIdentifier).join(".") : "Create table in " + quoteIdentifier(schema.name)}</h2>
     {rendererPolicy()?.production && <span className="production-context">Production database</span>}
     <fieldset disabled={loading}>
-      {table ? <>
-        <label>Change <select id="alter-action" value={action} onChange={(event) => { changed(); setAction(event.target.value); setDraft(emptyKey); setName(""); }}>
+      {index ? <p role="alert" className="drop-warning">Permanently removes this index from {quoteIdentifier(table?.name ?? "")}. {index.unique && "Uniqueness will no longer be enforced by this index."} Requires an exclusive table lock.</p> : table ? <>
+        <label>Change <select id="alter-action" value={action} onChange={(event) => { changed(); setAction(event.target.value); setUnique(false); setDraft(emptyKey); setName(""); }}>
           <option value="0">{column ? "Rename column" : "Rename table"}</option>
           <option value="1">{column ? (column.nullable ? "Set NOT NULL" : "Allow NULL") : "Add column"}</option>
           {!column && <option value="unique">Add unique constraint</option>}
           {!column && <option value="foreign">Add foreign key</option>}
+          {!column && <option value="index">Create index</option>}
           <option value="2">{dropLabel}</option>
         </select></label>
         {addingKey ? <>
-          <label className="history-line">Constraint name <input id="key-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>
-          <KeyFields catalog={catalog} source={table.key} foreign={action === "foreign"} draft={draft}
+          <label className="history-line">{indexMode ? "Index name" : "Constraint name"} <input id="key-name" value={name} onChange={(event) => { changed(); setName(event.target.value); }} /></label>
+          {indexMode && <label><input type="checkbox" id="index-unique" checked={unique}
+            onChange={(event) => { changed(); setUnique(event.target.checked); }} /> Unique</label>}
+          <KeyFields indexMode={indexMode} catalog={catalog} source={table.key} foreign={action === "foreign"} draft={draft}
             update={(next) => { changed(); setDraft(next); }} />
         </> : dropping ? <p role="alert" className="drop-warning">{column ?
           "Permanently deletes this column and its values in every row. Linked indexes, constraints and extended statistics block this operation." :
@@ -272,13 +293,13 @@ function TableDesigner({ catalog, schema, close }: {
       <button className="action" disabled={columns.length >= 64} onClick={() => { changed(); setColumns([...columns, blank]); }}>Add column</button>
       </>}
       {preview && <pre tabIndex={-1} dir="ltr" aria-label="DDL preview">{preview}</pre>}
-      {preview && dropping && table && <label className="history-line">Type <code>{(column ?? table).name}</code> to confirm
+      {preview && dropping && table && <label className="history-line">Type <code>{(index ?? column ?? table).name}</code> to confirm
         <input id="drop-confirm" autoComplete="off" spellCheck={false} value={confirmation} onChange={(event) => setConfirmation(event.target.value)} />
       </label>}
       <p role="status">{loading ? "Working…" : error || catalog.problem}</p>
       <div className="history-line">
         <button className="action" onClick={close}>Cancel</button>
-        {preview ? <button key="apply" className={dropping ? "action drop-warning" : "action run"} disabled={dropping && confirmation !== (column ?? table)?.name} onClick={() => submit(true)}>{dropping ? dropLabel : table ? "Confirm change" : "Confirm creation"}</button> :
+        {preview ? <button key="apply" className={dropping ? "action drop-warning" : "action run"} disabled={dropping && confirmation !== (index ?? column ?? table)?.name} onClick={() => submit(true)}>{dropping ? dropLabel : table ? "Confirm change" : "Confirm creation"}</button> :
           <button key="preview" className="action run" onClick={() => submit(false)}>Preview DDL</button>}
       </div>
     </fieldset>
@@ -325,7 +346,7 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
             onClick={(event) => setDesign({ key: schema.key, name: schema.name, trigger: event.currentTarget })}>Create table</button>
           <Page address={address} catalog={catalog}>{(relations) => relations.map((relation) => (relation.kind === "table" || relation.kind === "view") &&
             <Relation key={relation.key} item={relation} schema={schema.name} catalog={catalog}
-              alter={(trigger, column) => setDesign({ key: schema.key, name: schema.name, table: relation, column, trigger })} />)}</Page>
+              alter={(trigger, column, index) => setDesign({ index, key: schema.key, name: schema.name, table: relation, column, trigger })} />)}</Page>
         </Branch>;
       })}</Page>}
     </div>

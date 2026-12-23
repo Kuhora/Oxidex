@@ -8,7 +8,7 @@ import { emptyResults, receiveResult } from "../result-model";
 import type { ResultSet } from "../result-model";
 
 const tick = () => new Promise<void>((resolve) => window.setTimeout(resolve, 50));
-const opcodes = { schemas: 11, relations: 12, columns: 13, keys: 14 };
+const opcodes = { schemas: 11, relations: 12, columns: 13, keys: 14, indexes: 19 };
 const messages: Record<string, string> = {
   designBusy: "Finish the Explorer transaction or reconnect before creating a table.",
   alterUnknown: "Table change outcome unknown. Reconnect and check the database before retrying.",
@@ -38,6 +38,8 @@ export type KeyPlan = { name: string; columns: KeyColumn[]; reference?: {
   schema: string; table: string; relation: number; columns: KeyColumn[]; onDelete: string; onUpdate: string;
 } };
 type AlterPlan = { schema: string; name: string; relation: number; change:
+  | { createIndex: { name: string; unique: boolean; columns: (KeyColumn & { descending: boolean })[] } }
+  | { dropIndex: { name: string; index: number; confirmation: string } }
   | { addKey: KeyPlan }
   | { dropTable: { confirmation: string } }
   | { dropColumn: ColumnTarget & { confirmation: string } }
@@ -419,6 +421,8 @@ export function useCatalog() {
         if (outcome !== "succeeded") {
           if (altering) {
             const reason: Record<string, string> = {
+              OX004: "Index target changed. PostgreSQL rolled back the operation. Refresh Explorer.",
+              OX005: "Index unavailable or protected. Refresh Explorer and check dependencies.",
               OX003: "The selected columns or referenced table changed. Refresh Explorer and select them again.",
               "42830": "Reference a primary key or a compatible unique key.",
               "42804": "Select matching data types for each column pair.",
@@ -426,7 +430,8 @@ export function useCatalog() {
               "23505": "Existing rows contain duplicates. Choose different columns or resolve duplicates.",
               "42710": "Constraint name already in use. Choose another name.",
               OX002: "Table identity changed. PostgreSQL rolled back the drop. Refresh Explorer.",
-              OX001: "dropColumn" in plan.change ? "Drop blocked. Refresh Explorer and check column identity, inheritance, indexes, constraints and extended statistics." :
+              OX001: "createIndex" in plan.change ? "Check for a name conflict or a changed table. Refresh Explorer." :
+                "dropColumn" in plan.change ? "Drop blocked. Refresh Explorer and check column identity, inheritance, indexes, constraints and extended statistics." :
                 "Selection changed or involves inheritance. Refresh Explorer and choose a standalone table.",
               "2BP01": "Other objects depend on this selection. Review dependencies before dropping it.",
               "42P01": "Table unavailable. Refresh Explorer.",
@@ -458,20 +463,25 @@ export function useCatalog() {
       }
       const dropped = altering && "dropTable" in plan.change;
       const addingKey = altering && "addKey" in plan.change;
-      const notice = addingKey ? "Constraint added." : dropped ? "Table dropped." : altering && "dropColumn" in plan.change ? "Column dropped." : altering ? "Table changed." : "Table created.";
+      const indexChange = altering && ("createIndex" in plan.change || "dropIndex" in plan.change);
+      const notice = indexChange ? ("createIndex" in plan.change ? "Index created." : "Index dropped.") : addingKey ? "Constraint added." : dropped ? "Table dropped." : altering && "dropColumn" in plan.change ? "Column dropped." : altering ? "Table changed." : "Table created.";
       setDesignNotice(notice);
       const rename = altering && "renameTable" in plan.change ? plan.change.renameTable.to : undefined;
-      const address: CatalogAddress = altering && !rename && !dropped ? { kind: addingKey ? "keys" : "columns", scope: plan.relation } : { kind: "relations", scope };
+      const address: CatalogAddress = altering && !rename && !dropped ? { kind: indexChange ? "indexes" : addingKey ? "keys" : "columns", scope: plan.relation } : { kind: "relations", scope };
       const key = catalogKey(address);
       pages.current = { ...pages.current };
       delete pages.current[key];
-      if (altering && !addingKey) {
+      if (altering) delete pages.current[catalogKey({ kind: "indexes", scope: plan.relation })];
+      if (altering && !addingKey && !indexChange) {
         delete pages.current[catalogKey({ kind: "keys", scope: plan.relation })];
         delete pages.current[catalogKey({ kind: "columns", scope: plan.relation })];
       }
       setCache(pages.current);
       try {
         await fetchPage(address, id, epoch);
+        if (altering && "createIndex" in plan.change && pages.current[key]?.next) {
+          setDesignNotice("Index created. Load more indexes if it is not on the first page.");
+        }
         if (!dropped && address.kind === "relations" && !pages.current[key]?.items.some((item) => item.name === (rename ?? plan.name))) {
           setDesignNotice(notice + " Load more objects or refresh to locate it.");
         }

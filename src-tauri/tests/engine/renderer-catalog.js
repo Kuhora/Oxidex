@@ -5,7 +5,7 @@ void (async () => {
   const text = (id) => document.getElementById(id)?.textContent ?? "";
   const button = (name, scope = document) => [...scope.querySelectorAll("button")].find((node) => (node.getAttribute("aria-label") ?? node.textContent) === name);
   const item = (kind, name, scope = root) => [...scope.querySelectorAll(`summary[data-catalog-kind="${kind}"]`)].find((node) =>
-    node.querySelector(".catalog-name")?.textContent === name || (kind === "keys" && name === "Keys"));
+    node.querySelector(".catalog-name")?.textContent === name || (kind === "keys" && name === "Keys") || (kind === "indexes" && name === "Indexes"));
   const tree = (summary) => summary.closest("details");
   const problem = () => root.querySelector(".catalog-problem")?.textContent ?? "";
   const busy = () => root.querySelector(".catalog-tree").getAttribute("aria-busy") === "true";
@@ -102,7 +102,7 @@ void (async () => {
     await wait(() => button("Load database", root));
     if (window.fixtureCatalogCycles) {
       const refs = [];
-      const nodes = () => root.querySelectorAll('[data-catalog-kind]:not([data-catalog-kind="keys"])').length;
+      const nodes = () => root.querySelectorAll('[data-catalog-kind]:not([data-catalog-kind="keys"]):not([data-catalog-kind="indexes"])').length;
       for (let cycle = 1; cycle <= 10; cycle++) {
         stage = "cycle-" + cycle;
         await loadDatabase();
@@ -386,6 +386,10 @@ COMMIT`, '"transaction":"idle"');
     await wait(() => !root.querySelector(".designer"));
 
     if (restricted) {
+      stage = "index-visibility";
+      const restrictedIndexes = await show("indexes", "Indexes", sameName);
+      await wait(() => item("index", "Orders_pkey", restrictedIndexes) && !busy());
+      if (item("index", "orders_cover", restrictedIndexes) || restrictedIndexes.textContent.includes("private_note")) throw new Error();
       stage = "drop-denied";
       await drop(sameName, "Orders", false, "denied");
       stage = "privileges";
@@ -440,7 +444,7 @@ COMMIT`, '"transaction":"idle"');
       for (let edge = 32; edge <= 512; edge += 32) {
         await wait(() => item("table", `relation_${String(edge).padStart(3, "0")}`, pressure));
         if (edge === 416) {
-          const retained = root.querySelectorAll('[data-catalog-kind]:not([data-catalog-kind="keys"])').length;
+          const retained = root.querySelectorAll('[data-catalog-kind]:not([data-catalog-kind="keys"]):not([data-catalog-kind="indexes"])').length;
           if (retained < 450 || retained > 512) throw new Error("unexpected catalog retention");
           await sample(`retained-${retained}`);
         }
@@ -601,6 +605,85 @@ COMMIT`, '"transaction":"idle"');
           (conname = 'order_parent' AND confrelid = 'warehouse."Orders"'::regclass AND conkey = ARRAY[2]::smallint[]))))`, '"succeeded"');
       await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
       await query(`INSERT INTO warehouse."${designed}" VALUES (1, 9999, NULL)`, '"23503"');
+      stage = "index-protected";
+      const indexes = await show("indexes", "Indexes", original);
+      for (const label of [designed + "_pkey", "order_unique"]) {
+        const protectedIndex = await show("index", label, indexes);
+        if (button("Drop index", protectedIndex) || !protectedIndex.textContent.includes("Protected index")) throw new Error();
+      }
+      async function createIndex(name, unique) {
+        stage = "index-create-" + name;
+        await settled();
+        await click("Alter table", original);
+        const dialog = await wait(() => root.querySelector(".designer[open]"));
+        set("alter-action", "index");
+        await wait(() => document.getElementById("index-unique"));
+        set("key-name", name);
+        const select = (label, value) => {
+          const field = dialog.querySelector(`select[aria-label="${label}"]`);
+          field.value = value;
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        };
+        select("Column 1", "3");
+        if (unique) {
+          document.getElementById("index-unique").click();
+          await click("Add column", dialog);
+          await wait(() => dialog.querySelector('[aria-label="Column 2"]'));
+          select("Column 2", "2");
+          await click("Preview DDL", dialog);
+          await wait(() => button("Confirm change", dialog) && !busy());
+          select("Order 1", "DESC");
+          await wait(() => !button("Confirm change", dialog));
+        }
+        await click("Preview DDL", dialog);
+        await wait(() => dialog.querySelector("pre")?.textContent.includes(unique ? '"note" DESC, "alpha" ASC' : '"note" ASC'));
+        await click("Confirm change", dialog);
+        await wait(() => !busy() && (!dialog.isConnected || problem()));
+        if (problem()) {
+          stage += "-" + (problem().match(/[A-Z0-9]{5}$/)?.[0] ?? "rejected");
+          throw new Error();
+        }
+        return show("index", name, indexes);
+      }
+      async function removeIndex(name, cancel = false) {
+        stage = "index-drop-" + name;
+        const branch = await show("index", name, indexes);
+        await click("Drop index", branch);
+        const dialog = await wait(() => root.querySelector(".designer[open]"));
+        await click("Preview DDL", dialog);
+        await wait(() => document.getElementById("drop-confirm"));
+        set("drop-confirm", name + " ");
+        if (!button("Drop index", dialog).disabled) throw new Error();
+        set("drop-confirm", name);
+        if (name === "order_note") {
+          stage = "index-replacement";
+          await query("ALTER INDEX warehouse.order_note RENAME TO original_note", '"succeeded"');
+          await query(`CREATE INDEX order_note ON warehouse."${designed}" (note)`, '"succeeded"');
+          await click("Drop index", dialog);
+          await wait(() => !busy() && problem().includes("Index unavailable or protected"));
+          await query("SELECT to_regclass('warehouse.original_note') IS NOT NULL AND to_regclass('warehouse.order_note') IS NOT NULL", '"succeeded"');
+          await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
+          await query("DROP INDEX warehouse.order_note RESTRICT", '"succeeded"');
+          await query("ALTER INDEX warehouse.original_note RENAME TO order_note", '"succeeded"');
+          await click("Preview DDL", dialog);
+          await wait(() => document.getElementById("drop-confirm"));
+          set("drop-confirm", name);
+        }
+        await click(cancel ? "Cancel" : "Drop index", dialog);
+        await wait(() => !dialog.isConnected && !busy());
+        if (Boolean(item("index", name, indexes)) !== cancel) throw new Error();
+      }
+      await createIndex("order_note", false);
+      await createIndex("order_note_region", true);
+      stage = "index-catalog";
+      await query(`SELECT indisunique AND indkey::text = '3 2' AND indoption::text = '3 0'
+        FROM pg_index WHERE indexrelid = 'warehouse.order_note_region'::regclass AND indrelid = 'warehouse."${designed}"'::regclass`, '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
+      await removeIndex("order_note_region", true);
+      await removeIndex("order_note_region");
+      await removeIndex("order_note");
+      await query("SELECT to_regclass('warehouse.order_note') IS NULL AND to_regclass('warehouse.order_note_region') IS NULL", '"succeeded"');
+      await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
       stage = "alter-add";
       await alter(original, "Alter table", true, "flag", 'ADD COLUMN "flag" boolean');
       stage = "alter-null";
