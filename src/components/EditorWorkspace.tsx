@@ -6,6 +6,7 @@ import { emptyResults, receiveResult } from "../result-model";
 import { cautionedSql } from "../sql-workspace";
 import type { CatalogCandidate } from "../catalog-model";
 import { QueryEditor, QueryToolbar } from "./QueryControls";
+import type { TransactionCommand } from "./QueryControls";
 import { ResultsPanel } from "./ResultsPanel";
 import { Splitter } from "./Splitter";
 import { exceedsHistoryLimit } from "../history-transport";
@@ -15,6 +16,8 @@ export type WorkspaceHandle = { closeTab: () => Promise<boolean>; restoreSql: (s
 const transactionText: Record<TransactionState, string> = {
   idle: "Transaction idle", inTransaction: "In transaction", failedTransaction: "Transaction aborted", unknown: "Transaction unknown",
 };
+const transactionStates: readonly TransactionState[] = ["unknown", "idle", "inTransaction", "failedTransaction"];
+const transactionCodes: Record<TransactionCommand, bigint> = { Begin: 1n, Commit: 2n, Rollback: 3n };
 
 export function EditorWorkspace({ ref, panel, selected, ready, production, catalog, reportClosable, resultsSize, resultsMax, resizeResults }: {
   ref: Ref<WorkspaceHandle>;
@@ -78,13 +81,18 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     });
   }
   async function refresh(id: bigint) {
+    setTransaction("unknown");
     const result = requireReply(await exchange(2, id));
     const name = states[result.body[0]];
     if (result.tag !== 2 || result.body.length !== 1 || !name) throw new Error("protocol");
     setState(name);
     if (name === "Closed") {
       setSession(undefined);
-      setTransaction("unknown");
+    } else if (name === "Connected") {
+      const reply = requireReply(await exchange(16, id));
+      const observed = transactionStates[reply.body[0]];
+      if (reply.tag !== 14 || reply.body.length !== 1 || !observed) throw new Error("protocol");
+      setTransaction(observed);
     }
     return name;
   }
@@ -100,7 +108,6 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
         status = await refresh(id);
       }
       if (status !== "Connected") throw new Error("unavailable");
-      setTransaction("idle");
       return id;
     } catch (error) {
       if (!(error instanceof TransportLost)) await close(id);
@@ -119,23 +126,22 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
       throw new Error("protocol");
     }
     setTerminal(report);
-    setTransaction(event.kind.terminal.report.transaction);
   }
-  async function execute(id: bigint, submission: Submission) {
+  async function execute(id: bigint, submission: Submission | TransactionCommand) {
     buffer.current = emptyResults();
     publishResults();
     setExecution((current) => current + 1);
     setTerminal(undefined);
     setUnknown(false);
-    const sqlInput = submission.mode === "script" ? { script: submission.sql } : {
-      statement: { text: submission.sql, parameters: submission.parameters },
-    };
     let accepted = false;
     try {
-      const result = requireReply(await exchange(3, id, 0n, {
-        execute: { sessionId: id.toString(), requestId: "1", sql: sqlInput,
-          options: { timeoutMs: submission.timeout, maxRows: 1000, maxBytes: 16777216, batchRows: 1 } },
-      }));
+      const result = requireReply(await (typeof submission === "string" ? exchange(16, id, transactionCodes[submission]) :
+        exchange(3, id, 0n, {
+          execute: { sessionId: id.toString(), requestId: "1",
+            sql: submission.mode === "script" ? { script: submission.sql } :
+              { statement: { text: submission.sql, parameters: submission.parameters } },
+            options: { timeoutMs: submission.timeout, maxRows: 1000, maxBytes: 16777216, batchRows: 1 } },
+        })));
       accepted = true;
       if (result.tag !== 3 || result.body.length !== 8) throw new Error("protocol");
       const query = new DataView(result.body.buffer, result.body.byteOffset, 8).getBigUint64(0);
@@ -143,6 +149,7 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
       abandon.current = false;
       setPaused(false);
       setActive(query);
+      setTransaction("unknown");
       await consume(id, query, () => pause.current, () => abandon.current, (text, bytes) => {
         buffer.current = receiveResult(buffer.current, text, bytes, query);
         publishTimer.current ??= window.setTimeout(publishResults, 80);
@@ -238,6 +245,13 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     <div className="editor-layout" id={`editor-panel-${panel}`} role="tabpanel" aria-labelledby={`tab-${panel}`}>
       <QueryToolbar ready={ready && !lost} session={Boolean(session)} busy={busy} state={state}
         runnable={runnable && Boolean(sql.trim())}
+        transaction={session && runnable ? transaction : "unknown"}
+        changeTransaction={(command) => {
+          if (session && runnable && transaction !== "unknown") {
+            setFeedback("");
+            void run(() => execute(session, command));
+          }
+        }}
         active={Boolean(active) && !lost} paused={paused} cancelling={cancelling && Boolean(active)} stateId={field("db-state")}
         open={() => run(async () => { await open(); })} check={() => { if (session) run(async () => { await refresh(session); }); }}
         close={() => { if (session) run(() => close(session)); }}

@@ -39,6 +39,18 @@ void (async () => {
     await wait(() => button(label) && !button(label).disabled);
     button(label).click();
   }
+  function controls(available, panel) {
+    return ["Begin", "Commit", "Rollback"].every((label) =>
+      button(label, panel)?.disabled === !available.includes(label));
+  }
+  async function transaction(label, state) {
+    const start = performance.now();
+    await click(label);
+    await wait(() => !text("db-terminal"));
+    await awaitTerminal(`"transaction":"${state}"`);
+    if (!text("db-terminal").includes('"outcome":"succeeded"')) throw new Error("transaction command failed");
+    return Math.round(performance.now() - start);
+  }
   function set(id, value) {
     const el = document.getElementById(id);
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
@@ -110,6 +122,7 @@ void (async () => {
     };
     await click("Check state");
     await wait(() => text("db-state") === "limitExceeded");
+    if (!controls([])) throw new Error("transaction controls enabled without a confirmed state");
     SubtleCrypto.prototype.digest = function (algorithm, data) {
       if (data.byteLength === 41 && data[8] === 2) {
         SubtleCrypto.prototype.digest = digest;
@@ -121,9 +134,11 @@ void (async () => {
     await wait(() => text("db-state") === "unauthorized");
     await click("Check state");
     await wait(() => text("db-state") === "Connected");
+    await wait(() => controls(["Begin"]));
   }
   try {
     await wait(() => document.querySelector(".production-context") && text("db-state") === "Disconnected");
+    if (!controls([])) throw new Error("disconnected transaction controls");
     stage = "editing";
     if (document.getElementById("db-timeout").valueAsNumber !== 60_000) throw new Error("unexpected query timeout default");
     const editor = document.getElementById("sql");
@@ -238,11 +253,15 @@ void (async () => {
     capture = false;
     stage = "transaction";
     set("db-mode", "script");
-    await terminal(await run("BEGIN; SELECT 1;"), '"inTransaction"');
+    await wait(() => controls(["Begin"]));
+    elapsed.push(await transaction("Begin", "inTransaction"));
+    await wait(() => controls(["Commit", "Rollback"]));
     stage = "sqlstate";
     await terminal(await run("SELECT 1/0"), '"22012"');
     if (text("db-terminal").includes("division by zero")) throw new Error("unsafe error");
-    await terminal(await run("ROLLBACK"), '"succeeded"');
+    await wait(() => controls(["Rollback"]));
+    elapsed.push(await transaction("Rollback", "idle"));
+    await wait(() => controls(["Begin"]));
     stage = "timeout";
     set("db-timeout", "250");
     await terminal(await run("SELECT pg_sleep(4)"), '"cancellation":"timeout"');
@@ -287,6 +306,7 @@ void (async () => {
     const concurrent = performance.now();
     for (const panel of panels) button("Run query", panel).click();
     await wait(() => panels.every((panel) => button("Cancel", panel)));
+    if (!panels.every((panel) => controls([], panel))) throw new Error("transaction controls enabled while executing");
     stage = "concurrent-focus";
     document.getElementById("tab-3").focus();
     document.getElementById("tab-3").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
@@ -328,9 +348,41 @@ void (async () => {
     document.getElementById("tab-0").click();
     await wait(() => !panels[0].hidden && resultCell() === "true");
     stage = "tab-transaction-commit";
-    set("db-mode", "script");
-    await run("COMMIT");
-    await awaitTerminal('"transaction":"idle"');
+    await transaction("Commit", "idle");
+    await run("CREATE TABLE IF NOT EXISTS public.oxidex_transaction_probe (session_pid integer, id integer)");
+    await awaitTerminal('"succeeded"');
+    await run("SELECT pg_backend_pid()");
+    await awaitTerminal('"succeeded"');
+    await wait(() => /^\d+$/.test(resultCell() ?? ""));
+    const pid = Number(resultCell());
+    async function insert(id) {
+      const sql = `INSERT INTO public.oxidex_transaction_probe VALUES (pg_backend_pid(), ${id})`;
+      set("sql", sql);
+      await wait(() => document.querySelector("#workspace-0 .sql-highlight").textContent === sql + "\n");
+      await click("Run query");
+      await click("Run on production");
+      await wait(() => !text("db-terminal"));
+      await awaitTerminal('"succeeded"');
+    }
+    async function observed(id, present) {
+      const sql = `SELECT EXISTS (SELECT FROM public.oxidex_transaction_probe WHERE session_pid = ${pid} AND id = ${id})`;
+      set("sql-1", sql);
+      await wait(() => panels[1].querySelector(".sql-highlight").textContent === sql + "\n" && !button("Run query", panels[1]).disabled);
+      button("Run query", panels[1]).click();
+      await wait(() => !text("db-terminal-1"));
+      await wait(() => resultCell("-1") === String(present) && text("db-terminal-1").includes('"outcome":"succeeded"'));
+    }
+    stage = "commit-visibility";
+    await transaction("Begin", "inTransaction");
+    await insert(1);
+    await observed(1, false);
+    await transaction("Commit", "idle");
+    await observed(1, true);
+    stage = "rollback-visibility";
+    await transaction("Begin", "inTransaction");
+    await insert(2);
+    await transaction("Rollback", "idle");
+    await observed(2, false);
     await wait(() => panels.slice(1).every((panel) => !button("Close session", panel).disabled));
     for (const panel of panels.slice(1, 3)) button("Close session", panel).click();
     await wait(() => [1, 2].every(i => text("db-state-" + i) === "Closed"));

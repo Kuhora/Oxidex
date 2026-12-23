@@ -192,6 +192,7 @@ fn renderer_session(request: &[u8]) -> std::result::Result<(u64, SessionOp<'_>),
     match operation {
         Open { .. } | OpenCatalog { .. } => Err(PublicError::Unauthorized),
         State { session }
+        | Transaction { session, .. }
         | Close { session }
         | Browse { session, .. }
         | Execute { session, .. }
@@ -286,7 +287,7 @@ fn dispatch(
         Err(error) => return Error(error),
     };
     if !sessions.contains(&session)
-        || (*catalog == Some(session) && matches!(operation, Execute { .. }))
+        || (*catalog == Some(session) && matches!(operation, Execute { .. } | Transaction { .. }))
         || (*catalog != Some(session) && matches!(operation, Browse { .. }))
     {
         return Error(PublicError::Unauthorized);

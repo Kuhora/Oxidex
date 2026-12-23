@@ -155,7 +155,16 @@ fn word(bytes: &[u8]) -> u64 {
 
 use crate::ipc::PublicError;
 use oxidex_core::SessionState;
-use oxidex_core::execution::{CancelOrigin, CancelStatus};
+use oxidex_core::execution::{CancelOrigin, CancelStatus, TransactionState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransactionAction {
+    Observe = 0,
+    Begin = 1,
+    Commit = 2,
+    Rollback = 3,
+}
 
 #[derive(Clone, Copy)]
 pub enum SessionOp<'a> {
@@ -174,6 +183,10 @@ pub enum SessionOp<'a> {
     },
     State {
         session: u64,
+    },
+    Transaction {
+        session: u64,
+        action: TransactionAction,
     },
     Execute {
         session: u64,
@@ -217,7 +230,13 @@ impl<'a> SessionOp<'a> {
                 }
                 crate::ipc::check_native_config(config)
             }
-            Self::State { session } | Self::Close { session } if session != 0 => Ok(()),
+            Self::State { session }
+            | Self::Close { session }
+            | Self::Transaction { session, .. }
+                if session != 0 =>
+            {
+                Ok(())
+            }
             Self::Browse {
                 session, relation, ..
             } if session != 0 && relation != 0 => Ok(()),
@@ -239,6 +258,7 @@ impl<'a> SessionOp<'a> {
             Self::OpenCatalog { .. } => 9,
             Self::Browse { .. } => 15,
             Self::State { .. } => 2,
+            Self::Transaction { .. } => 16,
             Self::Execute { .. } => 3,
             Self::Poll { .. } => 4,
             Self::Report { .. } => 5,
@@ -264,6 +284,7 @@ impl<'a> SessionOp<'a> {
                 &[][..],
             ),
             Self::State { session } | Self::Close { session } => (session, 0, &[][..]),
+            Self::Transaction { session, action } => (session, u64::from(action as u8), &[][..]),
             Self::Poll { session, query }
             | Self::Report { session, query }
             | Self::Cancel { session, query }
@@ -299,6 +320,16 @@ impl<'a> SessionOp<'a> {
                 page: query as u32,
             },
             2 if bytes.len() == 33 && query == 0 => Self::State { session: target },
+            16 if bytes.len() == 33 => Self::Transaction {
+                session: target,
+                action: match query {
+                    0 => TransactionAction::Observe,
+                    1 => TransactionAction::Begin,
+                    2 => TransactionAction::Commit,
+                    3 => TransactionAction::Rollback,
+                    _ => return Err(INVALID.into()),
+                },
+            },
             3 if bytes.len() > 33 && query == 0 => Self::Execute {
                 session: target,
                 request: &bytes[33..],
@@ -330,6 +361,7 @@ impl<'a> SessionOp<'a> {
 pub enum SessionReply {
     Opening(u64),
     State(SessionState),
+    Transaction(TransactionState),
     Closing,
     Error(PublicError),
     Started(u64),
@@ -367,6 +399,15 @@ impl SessionReply {
                 },
             ]),
             Self::Closing => frame.push(5),
+            Self::Transaction(state) => frame.extend([
+                14,
+                match state {
+                    TransactionState::Unknown => 0,
+                    TransactionState::Idle => 1,
+                    TransactionState::InTransaction => 2,
+                    TransactionState::FailedTransaction => 3,
+                },
+            ]),
             Self::Started(query) => {
                 frame.push(3);
                 frame.extend(query.to_be_bytes());
@@ -448,7 +489,7 @@ pub fn session_response(
             _ => return Err(INVALID.into()),
         }),
         (5, [], 7) => SessionReply::Closing,
-        (3, bytes, 3 | 15) if bytes.len() == 8 && word(bytes) != 0 => {
+        (3, bytes, 3 | 15 | 16) if bytes.len() == 8 && word(bytes) != 0 => {
             SessionReply::Started(word(bytes))
         }
         (4, [], 4 | 5) => SessionReply::Pending,
@@ -482,6 +523,13 @@ pub fn session_response(
             _ => return Err(INVALID.into()),
         }),
         (13, [], 8) => SessionReply::Abandoned,
+        (14, &[state], 16) => SessionReply::Transaction(match state {
+            0 => TransactionState::Unknown,
+            1 => TransactionState::Idle,
+            2 => TransactionState::InTransaction,
+            3 => TransactionState::FailedTransaction,
+            _ => return Err(INVALID.into()),
+        }),
         (9, _, _) => SessionReply::Error(serde_json::from_slice(&body).map_err(|_| INVALID)?),
         _ => return Err(INVALID.into()),
     })

@@ -1,13 +1,13 @@
 use oxidex_core::{
     ProfileId, SessionId, SessionManager, SessionState,
     execution::{
-        ExecutionEvent, ExecutionEventKind, ExecutionReport, ExecutionStream, SessionDisposition,
-        TextInterpretation,
+        ExecutionEvent, ExecutionEventKind, ExecutionOptions, ExecutionReport, ExecutionRequest,
+        ExecutionStream, RequestId, SessionDisposition, Sql, TextInterpretation, TransactionState,
     },
 };
 use oxidex_desktop::{
     ipc::{self, PublicError},
-    protocol::{SessionOp, SessionReply},
+    protocol::{SessionOp, SessionReply, TransactionAction},
 };
 use std::{
     collections::BTreeMap,
@@ -602,7 +602,26 @@ impl Registry {
                 );
                 Ok(SessionReply::Opening(serial))
             }
-            SessionOp::Execute { session, .. } | SessionOp::Browse { session, .. } => {
+            SessionOp::Transaction {
+                session,
+                action: TransactionAction::Observe,
+            } => {
+                let entry = self
+                    .sessions
+                    .get(&session)
+                    .filter(|entry| entry.document == document && !entry.catalog)
+                    .ok_or(PublicError::Unauthorized)?;
+                let state =
+                    if entry.query.is_none() && matches!(entry.transition, Transition::Ready) {
+                        self.manager.transaction_state(entry.id)
+                    } else {
+                        TransactionState::Unknown
+                    };
+                Ok(SessionReply::Transaction(state))
+            }
+            SessionOp::Execute { session, .. }
+            | SessionOp::Browse { session, .. }
+            | SessionOp::Transaction { session, .. } => {
                 let full = self
                     .sessions
                     .values()
@@ -630,6 +649,23 @@ impl Registry {
                         .execute(ipc::native_execution(request, session, entry.id)?)?,
                     SessionOp::Browse { relation, page, .. } if entry.catalog => {
                         self.manager.browse_table(entry.id, relation, page)?
+                    }
+                    SessionOp::Transaction { action, .. } if !entry.catalog => {
+                        let current = self.manager.transaction_state(entry.id);
+                        use TransactionAction::{Begin, Commit, Rollback};
+                        use TransactionState::{FailedTransaction, Idle, InTransaction};
+                        let sql = match (action, current) {
+                            (Begin, Idle) => "BEGIN",
+                            (Commit, InTransaction) => "COMMIT",
+                            (Rollback, InTransaction | FailedTransaction) => "ROLLBACK",
+                            _ => return Err(PublicError::InvalidInput),
+                        };
+                        self.manager.execute(ExecutionRequest {
+                            request_id: RequestId(std::num::NonZeroU64::MIN),
+                            session_id: entry.id,
+                            sql: Sql::Script(sql.into()),
+                            options: ExecutionOptions::default(),
+                        })?
                     }
                     _ => return Err(PublicError::Unauthorized),
                 };

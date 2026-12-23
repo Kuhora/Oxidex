@@ -3,6 +3,9 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { completeSql, highlightSql, indentation } from "../sql-workspace";
 import type { CatalogCandidate } from "../catalog-model";
+import type { TransactionState } from "../ipc/results";
+
+export type TransactionCommand = "Begin" | "Commit" | "Rollback";
 
 const stateLabels: Record<string, string> = {
   readOnlyRoleRequired: "Restricted PostgreSQL login required",
@@ -13,6 +16,8 @@ const stateLabels: Record<string, string> = {
 interface ToolbarProps {
   ready: boolean; session: boolean; busy: boolean; active: boolean; paused: boolean; cancelling: boolean;
   state: string; stateId: string; runnable: boolean;
+  transaction: TransactionState;
+  changeTransaction: (command: TransactionCommand) => void;
   open: () => void; check: () => void; close: () => void; execute: () => void;
   cancel: () => void; togglePause: () => void; abandon: () => void;
 }
@@ -37,6 +42,14 @@ export function QueryToolbar(props: ToolbarProps) {
     {(props.ready || props.state !== "Disconnected") && <span id={props.stateId} role="status" className="session-state" data-state={props.state}>
       {stateLabels[props.state] ?? props.state}
     </span>}
+    <div role="group" aria-label="Transaction controls" className="flex gap-2">
+      <button type="button" className="action" disabled={props.transaction !== "idle"}
+        onClick={() => props.changeTransaction("Begin")}>Begin</button>
+      <button type="button" className="action" disabled={props.transaction !== "inTransaction"}
+        onClick={() => props.changeTransaction("Commit")}>Commit</button>
+      <button type="button" className="action" disabled={props.transaction !== "inTransaction" && props.transaction !== "failedTransaction"}
+        onClick={() => props.changeTransaction("Rollback")}>Rollback</button>
+    </div>
   </div>;
 }
 
