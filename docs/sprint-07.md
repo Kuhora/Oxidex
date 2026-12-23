@@ -1,4 +1,6 @@
-# Sprint 07 — Create table
+# Sprint 07 — Schema designer
+
+## 7.1 — Create table
 
 See [the designer contract](architecture.md#visual-table-creation). Expand a schema, choose Create table, define the columns and review Preview DDL. Only Confirm creation submits the displayed script. Cancel returns focus to the schema action.
 
@@ -70,4 +72,12 @@ The disposable PostgreSQL 17.12 TLS WebView2 Explorer fixture passed both profil
 
 The first run after screenshot instrumentation reused the capture-enabled test executable and failed on a missing capture directory. Refreshing timestamps on the restored test sources forced a rebuild. The rebuilt fixture passed without capture hooks. The failure and successful run remain in local target logs.
 
-Manual accessibility, index-specific connection loss, lock contention, and a schema swap during DROP INDEX remain untested. Independent review and final sprint validation are pending.
+Manual accessibility, index-specific connection loss, lock contention, and a schema swap during DROP INDEX remain untested. Interruption during ALTER or DROP and loss of the acknowledgement after durable DDL also remain untested.
+
+## Local closeout
+
+Validated `a292a8f` on Windows. Frontend type checking, lint and production build passed, along with Rustfmt, workspace build, embedded desktop check and Clippy with warnings denied. The default workspace run passed 191 tests and skipped 29 marked ignored.
+
+Disposable PostgreSQL 17 TLS runs passed 20 checks (8 core, 1 engine, 2 Explorer and 9 desktop). Both WebView2 Explorer profiles left zero fixture client backends. After engine and parent loss, the last remote backend cleared after 34.6 and 35.1 seconds respectively. Cleanup does not resolve the unknown SQL outcome.
+
+Independent review approved through 7.4 (`ad7fd88`). The next checkpoint is independent review of `git diff ad7fd88..a292a8f` for 7.5. Local verification does not include remote CI or release.

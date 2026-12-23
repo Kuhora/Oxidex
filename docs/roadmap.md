@@ -15,12 +15,12 @@ Open validation carried forward includes an independent fresh Windows setup, sep
 | 04 | SQL editor and database explorer (v0.1) | Verify the Windows workflow from a temporary PostgreSQL connection through SQL execution, cancellation, tabular results, and metadata browsing. Meet the v0.1 acceptance criteria and package the release. |
 | 05 | Profiles, credentials and history | Verify profile and history management and confirm that credential persistence uses the native vault, with session-only use when it is unavailable. |
 | 06 | Visual data editor and transaction controls | Verify paginated record browsing and allowed edits, and confirm that the transaction controls make committed changes visible and discard rolled-back changes. |
-| 07 | Schema designer | Verify that representative schema changes can be designed, previewed, and applied with the expected database objects and constraints. |
+| 07 | Schema designer | Preview and apply table and column changes, UNIQUE and foreign key constraints, and independent B-tree index changes. See [local validation](sprint-07.md#local-closeout). |
 | 08 | Data import and export (v0.2) | Verify transfers for the supported formats, including nulls, data conversion, and error reporting, and package v0.2. |
 | 09 | Driver abstraction and MySQL (v0.3) | Verify the shared driver contract against PostgreSQL and MySQL, pass both integration suites, and package v0.3. |
 | 10 | MongoDB (v0.4) | Verify MongoDB connectivity, metadata browsing, and document queries against a real instance, and package v0.4. |
 | 11 | ER diagrams | Generate diagrams from representative supported schemas and verify that displayed entities and relationships match database metadata. |
-| 12 | Execution plans, indexes and performance | Verify plan inspection and supported index operations, and publish reproducible benchmark results. |
+| 12 | Execution plans, indexes and performance | Build on [Sprint 07 B-tree creation and removal](architecture.md#b-tree-indexes). Verify plan inspection and additional index operations, and publish reproducible benchmarks. |
 | 13 | Database administration (v0.5) | Verify the supported administration workflows with appropriate roles and confirm that permission denials are surfaced. Package v0.5. |
 | 14 | Audit, refinement and publication (v1.0) | Complete the security, dependency, and release reviews, resolve release-blocking findings, and publish verified installers and user documentation. |
 
