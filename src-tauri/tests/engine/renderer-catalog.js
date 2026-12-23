@@ -36,6 +36,10 @@ void (async () => {
     if (!tree(summary).open) summary.click();
     return tree(summary);
   }
+  async function expectExplorerFocus() {
+    await wait(() => document.activeElement === document.getElementById("explorer-toggle") &&
+      document.activeElement.getClientRects().length > 0);
+  }
   async function settled() {
     await wait(() => !busy());
   }
@@ -497,6 +501,7 @@ COMMIT`, '"transaction":"idle"');
       await wait(() => tree(item("column", "flag", original)).textContent.includes("Not nullable"));
       stage = "alter-rename-column";
       await alter(await show("column", "flag", original), "Alter column", false, 'new"flag', 'TO "new""flag"');
+      await expectExplorerFocus();
       stage = "alter-drop-not-null";
       await alter(await show("column", 'new"flag', original), "Alter column", true, "", "DROP NOT NULL");
       stage = "alter-rename-table";
@@ -530,11 +535,6 @@ SELECT pg_advisory_xact_lock(7301)`, '"inTransaction"');
       stage = "drop-cancel";
       const note = await show("column", "note", updated);
       await drop(note, "note", true, "cancel");
-      stage = "drop-column";
-      await drop(note, "note", true);
-      await wait(() => !item("column", "note", updated) && item("column", "changed", updated));
-      stage = "drop-dependent";
-      await drop(await show("table", "Orders", alterSchema), "Orders", false, "Other objects depend");
       stage = "drop-statistics";
       await query(`CREATE STATISTICS warehouse.note_stats ON note, changed FROM warehouse."${renamed}"`, '"succeeded"');
       await drop(note, "note", true, "extended statistics");
@@ -543,8 +543,15 @@ SELECT pg_advisory_xact_lock(7301)`, '"inTransaction"');
       await wait(() => document.querySelector("#result-table tbody td")?.textContent === "true");
       set("db-mode", "script");
       await query("DROP STATISTICS warehouse.note_stats", '"succeeded"');
+      stage = "drop-column";
+      await drop(note, "note", true);
+      await expectExplorerFocus();
+      await wait(() => !item("column", "note", updated) && item("column", "changed", updated));
+      stage = "drop-dependent";
+      await drop(await show("table", "Orders", alterSchema), "Orders", false, "Other objects depend");
       stage = "drop-table";
       await drop(updated, renamed, false);
+      await expectExplorerFocus();
       await wait(() => !item("table", renamed, alterSchema) && item("table", "Orders", alterSchema));
       set("db-mode", "statement");
       await click("Disconnect Explorer", root);

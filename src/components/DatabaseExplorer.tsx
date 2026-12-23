@@ -273,8 +273,8 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
   function closeDesign() {
     setDesign(undefined);
     requestAnimationFrame(() => {
-      if (design?.trigger.isConnected) design.trigger.focus();
-      else document.getElementById("explorer-close")?.focus();
+      if (design?.trigger.isConnected && !design.trigger.disabled) design.trigger.focus();
+      else document.getElementById("explorer-toggle")?.focus();
     });
   }
   return <aside id="explorer" aria-label="Database explorer" className="explorer" data-open={open} hidden={!open}>
