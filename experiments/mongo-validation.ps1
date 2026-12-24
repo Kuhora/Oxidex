@@ -1,3 +1,4 @@
+param([switch]$Desktop)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $image = 'mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c'
@@ -55,6 +56,7 @@ admin.createUser({user: 'fixture_read', pwd: reader, roles: [{role: 'read', db: 
 db.getSiblingDB('probe').items.insertMany(Array.from({length: 12}, (_, _id) => ({_id, value: 'fixture'})));
 db.getSiblingDB('probe').large.insertOne({value: 'x'.repeat(70000)});
 db.getSiblingDB('probe').stress.insertOne({value: 'x'.repeat(12 * 1024 * 1024)});
+db.getSiblingDB('probe').typed.insertOne({value: NumberLong('9007199254740993'), text: '<b>inert</b>'});
 db.getSiblingDB('probe').budget.insertMany(Array.from({length: 10}, () => ({value: 'x'.repeat(50000)})));
 db.getSiblingDB('invisible').items.insertOne({fixture: true});
 '@
@@ -99,6 +101,11 @@ db.getSiblingDB('invisible').items.insertOne({fixture: true});
     }
     Get-Content -LiteralPath $stdout, $stderr
     if ($probe.ExitCode -ne 0) { throw "MongoDB probe exited with code $($probe.ExitCode)." }
+    if ($Desktop) {
+        Invoke-OpenSsl x509 -in $ca -outform DER -out $der
+        $env:OX_MONGO_PROOF_PORT, $der, $readSecret | & $binary --ignored --exact desktop::mongodb_desktop --nocapture
+        if ($LASTEXITCODE -ne 0) { throw 'MongoDB WebView2 integration failed.' }
+    }
 } finally {
     Remove-Item Env:OX_MONGO_PROOF_PORT,Env:OX_MONGO_PROOF_CA,Env:OX_MONGO_PROOF_CA_DER,Env:OX_MONGO_PROOF_ROOT,Env:OX_MONGO_PROOF_PASSWORD -ErrorAction SilentlyContinue
     if ($container -match '^[a-f0-9]{64}$') {

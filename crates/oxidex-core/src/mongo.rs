@@ -13,7 +13,7 @@ use mongodb::{
 };
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -74,9 +74,9 @@ impl MongoConfig {
         {
             return Err(ConnectionError::Tls);
         }
-        let der = hex
-            .as_bytes()
-            .chunks_exact(2)
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        let der = pairs
+            .iter()
             .map(|pair| {
                 let pair = std::str::from_utf8(pair).map_err(|_| ConnectionError::Tls)?;
                 u8::from_str_radix(pair, 16).map_err(|_| ConnectionError::Tls)
@@ -360,7 +360,7 @@ impl MongoStream {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
@@ -382,6 +382,58 @@ pub enum MongoRequest {
         sort: Vec<(String, i32)>,
         limit: usize,
     },
+}
+
+impl MongoRequest {
+    pub fn is_catalog(&self) -> bool {
+        matches!(self, Self::Databases | Self::Collections { .. })
+    }
+}
+
+/// Render bounded BSON as inert text. Preserve ambiguous data in the raw encoding.
+pub fn display_document(bytes: &[u8]) -> Vec<u8> {
+    if let Ok(document) = RawDocument::from_bytes(bytes)
+        && safe_extended_json(document, 0)
+        && let Ok(document) = Document::try_from(document)
+        && let Ok(json) = serde_json::to_vec(&Bson::Document(document).into_canonical_extjson())
+        && json.len() <= MAX_DOCUMENT_BYTES * 2
+    {
+        return json;
+    }
+    use std::fmt::Write;
+    let mut text = String::with_capacity(11 + bytes.len() * 2);
+    text.push_str("BSON (hex)\n");
+    for byte in bytes {
+        write!(&mut text, "{byte:02x}").expect("format into String");
+    }
+    text.into_bytes()
+}
+
+fn safe_extended_json(document: &RawDocument, depth: usize) -> bool {
+    let mut fields = HashSet::new();
+    depth < 32
+        && document.into_iter().all(|field| {
+            field.is_ok_and(|(name, value)| {
+                !name.starts_with('$')
+                    && fields.insert(name)
+                    && safe_extended_value(value, depth + 1)
+            })
+        })
+}
+
+fn safe_extended_value(value: RawBsonRef<'_>, depth: usize) -> bool {
+    match value {
+        RawBsonRef::Document(document) => safe_extended_json(document, depth),
+        RawBsonRef::Array(values) => {
+            depth < 32
+                && values
+                    .into_iter()
+                    .all(|value| value.is_ok_and(|value| safe_extended_value(value, depth + 1)))
+        }
+        RawBsonRef::JavaScriptCodeWithScope(_) => false,
+        RawBsonRef::Double(value) => !value.is_nan(),
+        _ => true,
+    }
 }
 
 enum Query {

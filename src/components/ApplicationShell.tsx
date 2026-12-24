@@ -7,6 +7,7 @@ import type { WorkspaceHandle } from "./EditorWorkspace";
 import { Splitter } from "./Splitter";
 import { DatabaseExplorer } from "./DatabaseExplorer";
 import { MysqlExplorer } from "./MysqlExplorer";
+import { MongoEditor, MongoExplorer } from "./MongoWorkspace";
 import { useCatalog } from "./useCatalog";
 import { QueryHistory } from "./QueryHistory";
 
@@ -53,7 +54,7 @@ function StatusBar({ ready, lost, policy }: { ready: boolean; lost: boolean; pol
     <div className="status-policy">
       {policy?.production && <strong className="production-context">Production</strong>}
       {policy?.readOnly && <span className="read-only-context">Read-only</span>}
-      <span className="adapter">{policy?.mysql ? "MySQL" : "PostgreSQL"}</span>
+      <span className="adapter">{policy?.mongo ? "MongoDB" : policy?.mysql ? "MySQL" : "PostgreSQL"}</span>
     </div>
   </footer>;
 }
@@ -72,6 +73,7 @@ export function ApplicationShell() {
   const [height, setHeight] = useState(278);
   const [size, setSize] = useState({ width: innerWidth, height: innerHeight });
   const [showExplorer, setShowExplorer] = useState(() => innerWidth > 760);
+  const [mongoTarget, setMongoTarget] = useState({ database: "", collection: "" });
   const nextPanel = useRef(1);
   const activePanel = useRef(0);
   const closing = useRef(false);
@@ -161,7 +163,7 @@ export function ApplicationShell() {
     <header className="topbar">
       <div className="identity"><span className="mark"><Database size={16} aria-hidden="true" /></span><h1>Oxidex</h1></div>
       <div className="history-line">
-        <button type="button" className="action" disabled={!ready || lost} onClick={() => setShowHistory(true)}>SQL history</button>
+        {!policy?.mongo && <button type="button" className="action" disabled={!ready || lost} onClick={() => setShowHistory(true)}>SQL history</button>}
         <button id="explorer-toggle" type="button" className="icon" aria-label="Toggle Explorer" aria-controls="explorer"
           aria-expanded={showExplorer} onClick={toggleExplorer}><PanelLeft size={17} aria-hidden="true" /></button>
       </div>
@@ -169,12 +171,15 @@ export function ApplicationShell() {
     <div className="body" data-explorer={showExplorer} onKeyDown={(event) => {
       if (event.key === "Escape" && showExplorer && size.width <= 760) hideExplorer();
     }}>
-      {policy?.mysql
+      {policy?.mongo
+        ? <MongoExplorer open={showExplorer} ready={ready && !lost} onClose={hideExplorer} onSelect={setMongoTarget} />
+        : policy?.mysql
         ? <MysqlExplorer open={showExplorer} ready={ready} onClose={hideExplorer} />
         : <DatabaseExplorer catalog={catalog} open={showExplorer} ready={ready} lost={lost} onClose={hideExplorer} />}
       {showExplorer && size.width > 760 && <Splitter kind="explorer" label="Resize Explorer" controls="explorer"
         value={explorerSize} minimum={184} maximum={explorerMax} onChange={setWidth} />}
-      <main className="work" aria-label="SQL workspace">
+      {policy?.mongo ? <MongoEditor ready={ready && !lost} target={mongoTarget} onTarget={setMongoTarget} />
+        : <main className="work" aria-label="SQL workspace">
         <EditorTabs panels={panels} active={active} select={select} closable={closingTab ? {} : closable} close={(panel) => { void close(panel); }}
           add={ready && !lost && !closingTab && panels.length < (policy?.mysql ? 2 : 4) ? add : undefined} />
         {panels.map((panel) => <EditorWorkspace key={panel} ref={(handle) => {
@@ -182,10 +187,10 @@ export function ApplicationShell() {
           else workspaces.current.delete(panel);
         }} panel={panel} selected={panel === active} ready={ready} production={Boolean(policy?.production)} catalog={catalog.candidates}
           reportClosable={reportClosable} resultsSize={resultsSize} resultsMax={resultsMax} resizeResults={setHeight} />)}
-      </main>
+      </main>}
     </div>
     <StatusBar ready={ready} lost={lost} policy={policy} />
-    {showHistory && !lost && <QueryHistory dismiss={() => setShowHistory(false)}
+    {showHistory && !policy?.mongo && !lost && <QueryHistory dismiss={() => setShowHistory(false)}
       restore={(entry) => workspaces.current.get(activePanel.current)?.restoreSql(entry.sql, entry.mode) ?? false} />}
   </div>;
 }

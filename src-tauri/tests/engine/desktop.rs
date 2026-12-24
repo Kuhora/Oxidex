@@ -19,6 +19,7 @@ enum Exit {
     BrowserLoss,
     Renderer,
     Mysql,
+    Mongo,
     Catalog(bool),
     CatalogCycles,
     Narrator,
@@ -131,6 +132,13 @@ fn postgres_17_desktop_renderer() {
 fn mysql_84_desktop() {
     assert!(!tauri::is_dev());
     run(Exit::Mysql, 23);
+}
+
+#[test]
+#[ignore = "requires mapped WebView2 and the disposable MongoDB TLS fixture"]
+fn mongodb_desktop() {
+    assert!(!tauri::is_dev());
+    run(Exit::Mongo, 23);
 }
 
 #[test]
@@ -287,6 +295,14 @@ fn run(exit: Exit, expected: i32) {
                 ).into_bytes());
                 app.manage(desktop::RendererGrant::new(config).expect("valid native MySQL profile"));
             }
+            if matches!(exit, Exit::Mongo) {
+                let mut config = zeroize::Zeroizing::new(Vec::with_capacity(1024 + fixture.ca.len()));
+                serde_json::to_writer(&mut *config, &serde_json::json!({
+                    "host": "127.0.0.1", "port": fixture.port, "authDatabase": "admin",
+                    "username": "fixture_read", "password": &*fixture.password, "privateCaHex": fixture.ca,
+                })).unwrap();
+                app.manage(desktop::RendererGrant::new_mongo(config).expect("valid native MongoDB profile"));
+            }
             if !tauri::is_dev()
                 && matches!(
                     exit,
@@ -417,6 +433,25 @@ fn exercise(app: &AppHandle, fixture: &PostgresFixture, exit: Exit) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "MySQL WebView2 fixture did not report"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        app.exit(23);
+        return;
+    }
+    if matches!(exit, Exit::Mongo) {
+        view.eval(include_str!("renderer-mongo.js")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if let Some(marker) = view.url().unwrap().fragment() {
+                assert!(!marker.starts_with("mongo-failed-"), "{marker}");
+                if marker == "mongo-passed" {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MongoDB WebView2 fixture did not report"
             );
             std::thread::sleep(Duration::from_millis(15));
         }

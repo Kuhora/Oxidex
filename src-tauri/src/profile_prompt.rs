@@ -82,6 +82,7 @@ fn select(app: &AppHandle) -> Option<RendererGrant> {
         }
         let result = match ui::start() {
             ui::Choice::Temporary => temporary(),
+            ui::Choice::Mongo => temporary_mongo(),
             ui::Choice::Browse => match app.try_state::<Storage>() {
                 Some(store) => browse(&store),
                 None => Err(Error::Unavailable),
@@ -151,6 +152,13 @@ fn temporary() -> Selection {
     build(&p, &password, ca.as_ref().map(|s| s.as_str()))
         .map(Some)
         .map_err(|_| Error::Invalid)
+}
+
+fn temporary_mongo() -> Selection {
+    let Some((endpoint, password)) = ui::mongo_credentials() else {
+        return Ok(None);
+    };
+    authorize(&endpoint, &password, select_ca).map_err(|_| Error::Invalid)
 }
 
 fn record(response: Response) -> Result<Record, Error> {
@@ -518,6 +526,48 @@ fn grant(
     password: &str,
     private_ca: Option<&str>,
 ) -> Result<RendererGrant, PublicError> {
+    let mongo = connection
+        .strip_prefix("mongo:")
+        .map(|endpoint| (endpoint, false))
+        .or_else(|| {
+            connection
+                .strip_prefix("prod:mongo:")
+                .map(|endpoint| (endpoint, true))
+        });
+    if let Some((endpoint, production)) = mongo {
+        let profile = parse_endpoint(endpoint, 27017, false, true, production)?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Config<'a> {
+            host: &'a str,
+            port: u16,
+            auth_database: &'a str,
+            username: &'a str,
+            password: &'a str,
+            private_ca_hex: Option<&'a str>,
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            512 + 6
+                * (profile.host.len()
+                    + profile.database.len()
+                    + profile.username.len()
+                    + password.len())
+                + private_ca.map_or(0, str::len),
+        ));
+        serde_json::to_writer(
+            &mut *bytes,
+            &Config {
+                host: &profile.host,
+                port: profile.port,
+                auth_database: &profile.database,
+                username: &profile.username,
+                password,
+                private_ca_hex: private_ca,
+            },
+        )
+        .map_err(|_| PublicError::InvalidInput)?;
+        return RendererGrant::new_mongo(bytes).map(|grant| grant.for_production(production));
+    }
     build(&parse(connection)?, password, private_ca)
 }
 
@@ -536,6 +586,22 @@ fn parse(connection: &str) -> Result<Profile, PublicError> {
         Some(endpoint) => (true, endpoint),
         None => (false, connection),
     };
+    parse_endpoint(
+        connection,
+        if mysql { 3306 } else { 5432 },
+        mysql,
+        read_only,
+        production,
+    )
+}
+
+fn parse_endpoint(
+    connection: &str,
+    default_port: u16,
+    mysql: bool,
+    read_only: bool,
+    production: bool,
+) -> Result<Profile, PublicError> {
     let (user, address) = connection
         .split_once('@')
         .ok_or(PublicError::InvalidInput)?;
@@ -554,7 +620,7 @@ fn parse(connection: &str) -> Result<Profile, PublicError> {
     let profile = Profile {
         mysql,
         host: host.into(),
-        port: url.port().unwrap_or(if mysql { 3306 } else { 5432 }),
+        port: url.port().unwrap_or(default_port),
         database: database.into(),
         username: user.into(),
         read_only,
@@ -629,6 +695,29 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_mongo_issues_a_native_read_only_grant() {
+        use ui::DialogInput;
+        let result = ui::script(
+            vec![DialogInput(
+                1,
+                vec![
+                    (20, Zeroizing::new("reader@localhost/admin".to_string())),
+                    (21, Zeroizing::new("fixture".to_string())),
+                ],
+                false,
+            )],
+            temporary_mongo,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(result.is_mongo());
+        assert!(matches!(
+            grant("mongo:reader@localhost/admin", "fixture", Some("00")),
+            Err(PublicError::InvalidInput)
+        ));
+    }
 
     #[test]
     fn shutdown_cancels_native_picker_and_password_dialog() {

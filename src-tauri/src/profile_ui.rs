@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 pub(super) enum Choice {
     Browse,
     Temporary,
+    Mongo,
     Create,
     Select(Uuid),
     Cancel,
@@ -46,12 +47,8 @@ const STATIC: u16 = 0x82;
 const LIST_BOX: u16 = 0x83;
 
 pub(super) fn start() -> Choice {
-    let mut dialog = Dialog::new("Oxidex PostgreSQL connections", 69);
-    dialog.label(
-        "Choose how to connect to PostgreSQL.",
-        [12, 12, CONTENT, 12],
-        false,
-    );
+    let mut dialog = Dialog::new("Oxidex connections", 93);
+    dialog.label("Choose a connection.", [12, 12, CONTENT, 12], false);
     dialog.button(OK, "&Saved connections", [12, 40, 98, 17], true);
     dialog.button(
         FIRST_ACTION,
@@ -60,9 +57,16 @@ pub(super) fn start() -> Choice {
         false,
     );
     dialog.button(CANCEL, "Cancel", [238, 40, 74, 17], false);
+    dialog.button(
+        FIRST_ACTION + 1,
+        "Temporary &MongoDB connection",
+        [12, 64, 158, 17],
+        false,
+    );
     match dialog.show(|_, _| true) {
         OK => Choice::Browse,
         FIRST_ACTION => Choice::Temporary,
+        action if action == FIRST_ACTION + 1 => Choice::Mongo,
         _ => Choice::Cancel,
     }
 }
@@ -309,6 +313,67 @@ fn decode_secret(units: &[u16]) -> Option<Zeroizing<String>> {
         password.push(scalar.ok()?);
     }
     Some(password)
+}
+
+pub(super) fn mongo_credentials() -> Option<(String, Zeroizing<String>)> {
+    const ENDPOINT: u16 = 20;
+    const SECRET: u16 = 21;
+    const PRIVATE_CA: u16 = 22;
+    const PRODUCTION: u16 = 23;
+    const LIMIT: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize / 2;
+    let mut dialog = Dialog::new("Oxidex temporary MongoDB connection", 132);
+    dialog.label(
+        "Read-only MongoDB access for this run.",
+        [12, 10, CONTENT, 12],
+        false,
+    );
+    dialog.label(
+        "&User@host[:port]/authDatabase",
+        [12, 26, CONTENT, 12],
+        true,
+    );
+    dialog.edit(ENDPOINT, "", [12, 39, CONTENT, 14], ES_AUTOHSCROLL as u32);
+    dialog.label("&Password", [12, 59, 60, 12], true);
+    dialog.edit(
+        SECRET,
+        "",
+        [76, 57, 236, 14],
+        (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+    );
+    dialog.checkbox(PRIVATE_CA, "Use a pri&vate certificate authority (DER)", 76);
+    dialog.checkbox(PRODUCTION, "Pr&oduction", 90);
+    dialog.button(OK, "&Authorize", [156, 106, 74, 17], true);
+    dialog.button(CANCEL, "Cancel", [238, 106, 74, 17], false);
+    let saved = RefCell::new(None);
+    let result = dialog.show(|hwnd, event| {
+        match event {
+            Event::Submit(OK) => {
+                let mut endpoint = [0; 513];
+                let mut buffer = Zeroizing::new([0; LIMIT + 2]);
+                let endpoint = read_text(hwnd, ENDPOINT, &mut endpoint)
+                    .and_then(|value| String::from_utf16(value).ok());
+                let password = read_text(hwnd, SECRET, &mut buffer[..]).and_then(decode_secret);
+                let (Some(endpoint), Some(password)) = (endpoint, password) else {
+                    message(hwnd, "Enter a valid MongoDB endpoint and password.");
+                    return false;
+                };
+                let ca = if checked(hwnd, PRIVATE_CA) { "ca:" } else { "" };
+                let policy = if checked(hwnd, PRODUCTION) {
+                    "prod:"
+                } else {
+                    ""
+                };
+                saved.replace(Some((format!("{ca}{policy}mongo:{endpoint}"), password)));
+            }
+            Event::Close => unsafe {
+                SetDlgItemTextW(hwnd, i32::from(SECRET), w!("").as_ptr());
+                SendDlgItemMessageW(hwnd, i32::from(SECRET), EM_EMPTYUNDOBUFFER, 0, 0);
+            },
+            Event::Init | Event::Submit(_) => {}
+        }
+        true
+    });
+    (result == OK).then(|| saved.into_inner()).flatten()
 }
 
 pub(super) fn confirm(profile: &Profile, message: &str) -> bool {
