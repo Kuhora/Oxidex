@@ -17,7 +17,7 @@ export async function readErPage(id: bigint, opcode: number, scope: number, afte
   let terminal: TerminalReport | undefined;
   let budgetExceeded = false, invalid = false;
   const rows: Field[][] = [];
-  const valid = (event: ExecutionEvent) => event.queryId === query.toString() && event.requestId === "1";
+  const valid = (event: ExecutionEvent | undefined) => event?.queryId === query.toString() && event.requestId === "1";
   const admit = (bytes: number) => {
     if (!charge(bytes)) budgetExceeded = true;
     return !budgetExceeded;
@@ -45,14 +45,14 @@ export async function readErPage(id: bigint, opcode: number, scope: number, afte
     transport.loseTransport();
     throw error;
   }
-  const status = terminal?.event.kind;
-  if (!terminal || !valid(terminal.event) || typeof status !== "object" || !("terminal" in status))
+  const status = terminal?.event?.kind;
+  if (!terminal || !valid(terminal.event) || !status || typeof status !== "object" || !("terminal" in status) || !status.terminal?.report)
     throw new Error("catalogProtocol");
   const { outcome, report } = status.terminal;
   if (report.session !== "reusable" || report.transaction !== "idle") throw new Error("catalogRetired");
   if (invalid) throw new Error("catalogProtocol");
   if (stale() || budgetExceeded) return [];
-  if (!terminal.deliveryComplete || terminal.transportOutputOmitted || !report.outputComplete || outcome !== "succeeded")
+  if (terminal.deliveryComplete !== true || terminal.transportOutputOmitted !== false || report.outputComplete !== true || outcome !== "succeeded")
     throw new Error("graphUnavailable");
   return rows;
 }

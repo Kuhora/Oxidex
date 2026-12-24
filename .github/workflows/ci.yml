@@ -46,6 +46,9 @@ jobs:
       - name: Lint frontend
         if: matrix.desktop
         run: npm run lint
+      - name: Test frontend
+        if: matrix.desktop
+        run: node --test "tests/*.test.mjs"
       - name: Build frontend
         if: matrix.desktop
         run: npm run build

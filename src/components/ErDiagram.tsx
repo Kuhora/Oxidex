@@ -26,7 +26,7 @@ export function ErDiagram({ graph, layout: suppliedLayout }: { graph: Relational
   const selectedEdge = selection?.kind === "edge" ? layout.edges.find(edge => edge.key === selection.key) : undefined;
   const related = selectedNode ? graph.constraints.filter(c => relationKey(c.source) === selectedNode.key
     || (c.kind === "foreign" && relationKey(c.target) === selectedNode.key)) : [];
-  const clampZoom = (value: number) => Math.max(.05, Math.min(2, value));
+  const clampZoom = (value: number) => Math.max(.005, Math.min(2, value));
   function fit() {
     const el = canvas.current;
     if (!el) return;
@@ -83,8 +83,8 @@ export function ErDiagram({ graph, layout: suppliedLayout }: { graph: Relational
       Some metadata could not be included. This can be caused by visibility, concurrent catalog changes or resource limits. Refresh to retry.
     </p>}
     <div className="er-controls">
-      <button type="button" className="action" onClick={() => setZoom(z => clampZoom(z - .1))} disabled={zoom <= .05}>−</button>
-      <label>Zoom <input type="range" aria-label="Diagram zoom" min=".05" max="2" step=".05" value={zoom}
+      <button type="button" className="action" onClick={() => setZoom(z => clampZoom(z - .1))} disabled={zoom <= .005}>−</button>
+      <label>Zoom <input type="range" aria-label="Diagram zoom" min=".005" max="2" step="any" value={zoom}
         onChange={event => setZoom(Number(event.target.value))}/></label>
       <span>{Math.round(zoom * 100)}%</span>
       <button type="button" className="action" onClick={() => setZoom(z => clampZoom(z + .1))} disabled={zoom >= 2}>+</button>
@@ -94,7 +94,7 @@ export function ErDiagram({ graph, layout: suppliedLayout }: { graph: Relational
         <option value="">All tables</option>{layout.nodes.map(n => <option key={n.key} value={n.key}>{n.entity.schema}.{n.entity.name}</option>)}
       </select></label>
       <label>Relationship <select value={selectedEdge?.key ?? ""} onChange={event => setSelection(event.target.value ? { kind: "edge", key: event.target.value } : undefined)}>
-        <option value="">All relationships</option>{layout.edges.map(e => <option key={e.key} value={e.key}>{nodes.get(e.source)?.entity.name}: {e.constraint.name}</option>)}
+        <option value="">All relationships</option>{layout.edges.map(e => <option key={e.key} value={e.key}>{nodes.get(e.source)?.entity.schema}.{nodes.get(e.source)?.entity.name}: {e.constraint.name}</option>)}
       </select></label>
     </div>
     {layout.nodes.length === 0 ? <p className="result-empty">No visible tables in this diagram.</p> :
@@ -116,7 +116,7 @@ export function ErDiagram({ graph, layout: suppliedLayout }: { graph: Relational
             return <g className="er-edge" data-highlighted={highlighted} key={edge.key} role="group"
               onPointerDown={event => { event.stopPropagation(); setSelection({ kind: "edge", key: edge.key }); }}
               aria-label={`${edge.constraint.name}: ${source.entity.name} to ${target.entity.name}; ${detail}`}>
-              <title>{edge.constraint.name}: {source.entity.schema}.{source.entity.name} → {target.entity.schema}.{target.entity.name}; {detail}</title>
+              <title>{`${edge.constraint.name}: ${source.entity.schema}.${source.entity.name} → ${target.entity.schema}.${target.entity.name}; ${detail}`}</title>
               <path d={path} className="er-edge-hit"/>
               <path d={path} className="er-edge-line" markerEnd={`url(#${arrow})`}/>
             </g>;
@@ -125,7 +125,7 @@ export function ErDiagram({ graph, layout: suppliedLayout }: { graph: Relational
             <g key={node.key} transform={`translate(${node.x} ${node.y})`} className="er-node" data-highlighted={selectedNode?.key === node.key || selectedEdge?.source === node.key || selectedEdge?.target === node.key}
               onPointerDown={event => begin(event, node)} onPointerMove={move} onPointerUp={stop} onPointerCancel={stop} onLostPointerCapture={stop}
               role="group" aria-label={`${node.entity.schema}.${node.entity.name}${node.entity.external ? ", external table" : ""}`}>
-              <title>{node.entity.schema}.{node.entity.name}</title>
+              <title>{`${node.entity.schema}.${node.entity.name}`}</title>
               <rect width={node.width} height={node.height} rx="5" className="er-node-body"/>
               <path d={`M0 5 Q0 0 5 0 H${node.width - 5} Q${node.width} 0 ${node.width} 5 V${erGeometry.header} H0 Z`} className="er-node-header er-node-header-hit"/>
               <svg className="er-node-header-label" x="12" y="5" width={node.width - 24} height="39" overflow="hidden">
@@ -139,7 +139,7 @@ export function ErDiagram({ graph, layout: suppliedLayout }: { graph: Relational
                 const labels = (["PK", "FK", "UQ"] as const).filter(mark => flags?.has(mark));
                 const type = column.type + (column.typeShortened ? "…" : "");
                 return <g key={column.position} transform={`translate(0 ${y})`} className="er-attribute">
-                  <title>{column.name}: {type}; {column.nullable ? "nullable" : "not null"}{labels.length ? "; " + labels.join(", ") : ""}</title>
+                  <title>{`${column.name}: ${type}; ${column.nullable ? "nullable" : "not null"}${labels.length ? "; " + labels.join(", ") : ""}`}</title>
                   <line x1="0" x2={node.width} y1="0" y2="0" className="er-row-divider"/>
                   <text x="9" y="16" className="er-key-mark">{labels.join("·")}</text>
                   <svg x="76" y="0" width="136" height={erGeometry.row} overflow="hidden">
