@@ -169,7 +169,10 @@ export function ApplicationShell() {
       </div>
     </header>
     <div className="body" data-explorer={showExplorer} onKeyDown={(event) => {
-      if (event.key === "Escape" && showExplorer && size.width <= 760) hideExplorer();
+      // Portaled dialogs still bubble through their React ancestors.
+      // Let the active native modal handle Escape before hiding the drawer.
+      if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector("dialog[open]")
+        && showExplorer && size.width <= 760) hideExplorer();
     }}>
       {policy?.mongo
         ? <MongoExplorer open={showExplorer} ready={ready && !lost} onClose={hideExplorer} onSelect={setMongoTarget} />

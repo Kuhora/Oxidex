@@ -22,6 +22,29 @@ void (async () => {
     stage = "columns";
     (await wait(() => button(explorer, "contract_rows"))).click();
     await wait(() => explorer().querySelector('[aria-label="columns"] li')?.textContent.startsWith("id"));
+    stage = "er-open";
+    const diagram = () => document.querySelector("dialog.er-dialog[open]");
+    (await wait(() => button(explorer, "ER diagram"))).click();
+    await wait(() => diagram()?.querySelector(".er-graph"));
+    if (diagram().parentElement !== document.body) throw new Error("diagram is nested in Explorer");
+    stage = "er-metadata";
+    const labels = [...diagram().querySelectorAll(".er-node > title")].map(node => node.textContent);
+    if (!labels.includes("probe.er_child") || !labels.includes("erexternal.er_parent"))
+      throw new Error("qualified endpoints missing");
+    const edges = [...diagram().querySelectorAll(".er-edge")];
+    if (edges.length !== 1 || !edges[0].querySelector("title")?.textContent.includes("parent_b → b; parent_a → a"))
+      throw new Error("composite FK missing or unordered");
+    stage = "er-selection";
+    const relationship = diagram().querySelectorAll(".er-controls select")[1];
+    relationship.value = relationship.options[1].value;
+    relationship.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(() => diagram().querySelectorAll('.er-node[data-highlighted="true"]').length === 2);
+    const pairs = [...diagram().querySelectorAll(".er-details li")].map(node => node.textContent);
+    if (pairs.join("; ") !== "parent_b → b; parent_a → a") throw new Error("FK detail mismatch");
+    stage = "er-close";
+    (await wait(() => button(diagram, "Close"))).click();
+    await wait(() => !diagram());
+    await wait(() => button(explorer, "ER diagram"));
     stage = "editor";
     const sql = await wait(() => editor()?.querySelector("textarea"));
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(sql,

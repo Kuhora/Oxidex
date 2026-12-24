@@ -22,6 +22,10 @@ void (async () => {
     (await wait(() => button(explorer, "Open Explorer"))).click();
     stage = "collections";
     (await wait(() => button(explorer, "probe"))).click();
+    stage = "no-er";
+    await wait(() => button(explorer, "typed"));
+    if ([...explorer().querySelectorAll("button")].some(item => item.textContent.trim() === "ER diagram"))
+      throw new Error("ER action exposed for MongoDB");
     stage = "editor";
     (await wait(() => button(explorer, "typed"))).click();
     await wait(() => editor()?.querySelectorAll("input")[1]?.value === "typed");

@@ -64,7 +64,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $mysqlProofTemp 'probe-pass'), $password)
     $init = "ALTER USER 'probe'@'%' IDENTIFIED WITH caching_sha2_password BY '$password';" +
         [Environment]::NewLine + "CREATE USER 'probe_read'@'%' IDENTIFIED WITH caching_sha2_password BY '$password';" +
-        [Environment]::NewLine + "GRANT SELECT ON probe.* TO 'probe_read'@'%';"
+        [Environment]::NewLine + "GRANT SELECT ON probe.* TO 'probe_read'@'%';" +
+        [Environment]::NewLine + "CREATE DATABASE erexternal;" +
+        [Environment]::NewLine + "CREATE TABLE erexternal.er_parent (a INT, b INT, PRIMARY KEY (b,a)) ENGINE=InnoDB;" +
+        [Environment]::NewLine + "CREATE TABLE probe.er_child (id INT PRIMARY KEY, parent_a INT, parent_b INT, CONSTRAINT fk_er_fixture FOREIGN KEY (parent_b,parent_a) REFERENCES erexternal.er_parent(b,a)) ENGINE=InnoDB;" +
+        [Environment]::NewLine + "GRANT SELECT ON erexternal.* TO 'probe'@'%';"
     Set-Content -LiteralPath (Join-Path $mysqlProofTemp 'init.sql') -Value $init -Encoding ascii
     $ca = Join-Path $mysqlProofTemp 'ca.pem'
     $key = Join-Path $mysqlProofTemp 'ca-key.pem'

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { ErDiagram } from "./ErDiagram";
 import type { ErView } from "./useErDiagram";
 
@@ -12,10 +13,13 @@ export function ErDialog({ view, busy, close, refresh }: {
     modal?.showModal();
     return () => {
       modal?.close();
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+      if (previous instanceof HTMLElement && previous.isConnected && previous.getClientRects().length) previous.focus();
+      if (document.activeElement !== previous) document.getElementById("explorer-toggle")?.focus();
     };
   }, []);
-  return <dialog ref={dialog} className="sql-warning er-dialog" aria-labelledby="er-dialog-title"
+  // A responsive Explorer may become display:none while the modal is open.
+  // Keep the native dialog independent of that DOM ancestor.
+  return createPortal(<dialog ref={dialog} className="sql-warning er-dialog" aria-labelledby="er-dialog-title"
     onCancel={event => { event.preventDefault(); close(); }}>
     <header className="er-dialog-header">
       <h2 id="er-dialog-title">ER diagram · {view.scope.schema}</h2>
@@ -25,5 +29,5 @@ export function ErDialog({ view, busy, close, refresh }: {
     </header>
     {view.graph ? <ErDiagram graph={view.graph}/> :
       <p role="status" className="er-load-status">{view.problem ?? "Loading declared relationships…"}</p>}
-  </dialog>;
+  </dialog>, document.body);
 }

@@ -68,3 +68,11 @@ Remaining acceptance gates must be reported against this commit in the local Win
 - Check existing Explorer and SQL editor smoke flows for regressions only where shared transport or UI changed. Do not rerun unrelated historical acceptance cases without a reason.
 
 Report each gate PASS, FAIL or BLOCKED with command/output summary, driver versions, and specific defects/reproduction steps. If any gate fails or is blocked, keep Sprint 11 open; fix and retest the affected gate. Ship only after the user approves acceptance.
+
+### Windows review follow-up (11.6)
+
+The initial Windows review at `e7f1ae8` passed the locked frontend and Rust checks (44 Node and 202 Rust tests; 34 conditional Rust tests ignored by the default suite), real PostgreSQL 17.12/MySQL 8.4.13 catalog SQL, both drivers' TLS regressions and the PostgreSQL diagram's actual IPC. PostgreSQL composite selection, highlighting, fit, dragging, reset, refresh, cancel/reopen, empty and 100-entity partial diagrams passed. Reconnection and controlled engine-loss cleanup passed.
+
+Two compact-window failures were reported: Escape also hid the Explorer; crossing the 760px breakpoint hid the still-modal ER dialog and left the application inert. The candidate now portals the ER dialog directly to the document body, prevents the shell from handling Escape while any native dialog is open, and restores focus to the Explorer toggle if the original trigger is no longer focusable. This correction requires WebView2 retest; the desktop browser was not available in the development environment.
+
+The disposable MySQL TLS fixture now includes an ordered two-column FK from `probe.er_child` to `erexternal.er_parent`; its mapped renderer probe opens ER, verifies qualified endpoints and exactly one ordered relationship, selects it, checks both endpoint highlights and full pair details, closes it, then continues the existing SQL smoke test. The MongoDB mapped probe now asserts the absence of the ER action. Both new fixture assertions require local Windows execution. Outstanding gates: the two responsive regression cases (including focus/fallback), MySQL ER end-to-end, transaction/DDL/editor-concurrency invalidation, DPI/dense diagrams and runtime MongoDB exclusion. Retain earlier passes unless a changed path warrants targeted retest. No release yet.
