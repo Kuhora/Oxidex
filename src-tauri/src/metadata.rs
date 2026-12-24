@@ -4,6 +4,16 @@ use serde_json::json;
 
 const PAGE_LIMIT: u32 = 33;
 pub(super) const OPEN: u8 = 9;
+pub(super) const ER_ENTITIES: u8 = 30;
+pub(super) const ER_COLUMNS: u8 = 31;
+pub(super) const ER_CONSTRAINTS: u8 = 32;
+
+const ER_ENTITY_SQL: &str = concat!(include_str!("er/scope.sql"), include_str!("er/entities.sql"));
+const ER_COLUMN_SQL: &str = include_str!("er/columns.sql");
+const ER_CONSTRAINT_SQL: &str = concat!(
+    include_str!("er/scope.sql"),
+    include_str!("er/constraints.sql"),
+);
 
 const DATABASE: &str = "SELECT pg_catalog.current_database()::text, pg_catalog.current_setting('transaction_read_only') = 'on'";
 const SCHEMAS: &str = r#"
@@ -102,6 +112,17 @@ pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, 
         13 if scope != 0 && after <= i16::MAX as u32 => {
             (COLUMNS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)])
         }
+        ER_ENTITIES if scope != 0 => (
+            ER_ENTITY_SQL,
+            vec![bind(scope), bind(after), bind(PAGE_LIMIT)],
+        ),
+        ER_COLUMNS if scope != 0 && after <= i16::MAX as u32 => {
+            (ER_COLUMN_SQL, vec![bind(scope), bind(after), bind(PAGE_LIMIT)])
+        }
+        ER_CONSTRAINTS if scope != 0 => (
+            ER_CONSTRAINT_SQL,
+            vec![bind(scope), bind(after), bind(PAGE_LIMIT)],
+        ),
         19 if scope != 0 => (INDEXES, vec![bind(scope), bind(after), bind(PAGE_LIMIT)]),
         14 if scope != 0 => (KEYS, vec![bind(scope), bind(after), bind(PAGE_LIMIT)]),
         _ => return Err(PublicError::InvalidInput),
@@ -174,6 +195,26 @@ pub(super) fn mysql_request(session: u64, bytes: &[u8]) -> Result<Vec<u8>, Publi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn er_requests_bind_only_valid_scopes_and_cursors() {
+        for (opcode, sql) in [
+            (ER_ENTITIES, ER_ENTITY_SQL),
+            (ER_COLUMNS, ER_COLUMN_SQL),
+            (ER_CONSTRAINTS, ER_CONSTRAINT_SQL),
+        ] {
+            assert!(request(opcode, 1, 0).is_err());
+            let body = request(opcode, 1, (42 << 32) | 12).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["execute"]["sql"]["statement"]["text"], sql);
+            assert_eq!(
+                value["execute"]["sql"]["statement"]["parameters"],
+                json!([{"bigInt":"42"}, {"bigInt":"12"}, {"bigInt":"33"}])
+            );
+        }
+        assert!(request(ER_COLUMNS, 1, (42 << 32) | 32768).is_err());
+        assert!(request(33, 1, 42 << 32).is_err());
+    }
 
     #[test]
     fn accepts_only_fixed_queries_and_binds_scope_and_cursor() {

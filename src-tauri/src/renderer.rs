@@ -337,7 +337,10 @@ fn dispatch(
             Err(error) => Error(error),
         };
     }
-    if matches!(request.first(), Some(10..=14 | 19)) {
+    if matches!(
+        request.first().copied(),
+        Some(10..=14 | 19 | metadata::ER_ENTITIES..=metadata::ER_CONSTRAINTS)
+    ) {
         if app.state::<RendererGrant>().policy & 4 != 0 {
             return Error(PublicError::Unsupported);
         }
@@ -778,6 +781,18 @@ mod tests {
             Err(PublicError::Unauthorized)
         ));
         assert_eq!(metadata_execution(&wire, Some(7)).unwrap().0, 7);
+        for opcode in [
+            metadata::ER_ENTITIES,
+            metadata::ER_COLUMNS,
+            metadata::ER_CONSTRAINTS,
+        ] {
+            wire[0] = opcode;
+            assert!(matches!(
+                metadata_execution(&wire, Some(8)),
+                Err(PublicError::Unauthorized)
+            ));
+            assert_eq!(metadata_execution(&wire, Some(7)).unwrap().0, 7);
+        }
         wire[16] = 1;
         assert!(matches!(
             metadata_execution(&wire, Some(7)),
