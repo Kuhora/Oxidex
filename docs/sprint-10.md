@@ -6,7 +6,7 @@ A MongoDB session reserves two connections in the shared five-per-profile and tw
 
 The engine stops delivering new documents after cancellation or expiry. A submitted driver future keeps running until the driver completes it. Cursor exhaustion or a matching `killCursors` acknowledgement confirms server cleanup. Lost acknowledgement, invalid cursor evidence or expiry of the cleanup wait retires the session and reports unconfirmed cleanup. Background work can continue holding capacity until it exits. Queries do not replay.
 
-The driver retains its own SCRAM password in the isolated engine client until shutdown. The experimental native connection accepts a local PEM CA path. A production profile grant and its CA handling still need review before renderer exposure. The desktop UI does not issue these operations.
+The host grants a temporary, read-only MongoDB connection. It reads an optional private DER CA once and sends the validated bytes over the authenticated native link. The engine independently validates the same bytes and installs them as the sole private trust anchor without opening a certificate path. The pinned driver consumes the password once across all client clones. It clears unused credentials when the connection attempt returns and keeps no global SCRAM cache. A lost data connection requires a new explicit connection.
 
 Run `experiments/mongo-validation.ps1` from the repository root on Windows with Docker Desktop using Linux containers. The fixture enables failpoints only on a disposable loopback instance and exercises the real authenticated engine link.
 

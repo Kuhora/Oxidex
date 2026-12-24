@@ -36,6 +36,8 @@ try {
     Invoke-OpenSsl req -new -x509 -nodes -newkey rsa:2048 -days 1 -subj '/CN=Oxidex Mongo Fixture CA' -addext 'basicConstraints=critical,CA:TRUE' -keyout $caKey -out $ca
     Invoke-OpenSsl req -new -nodes -newkey rsa:2048 -subj '/CN=fixture.invalid' -keyout $serverKey -out $serverReq
     Invoke-OpenSsl x509 -req -in $serverReq -CA $ca -CAkey $caKey -CAcreateserial -days 1 -extfile $extension -out $serverCert
+    $der = Join-Path $fixture 'ca.der'
+    Invoke-OpenSsl x509 -in $ca -outform DER -out $der
     [IO.File]::WriteAllText($serverPem, [IO.File]::ReadAllText($serverCert) + [IO.File]::ReadAllText($serverKey))
 
     $rootSecret = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
@@ -84,6 +86,7 @@ db.getSiblingDB('invisible').items.insertOne({fixture: true});
     if ($LASTEXITCODE -ne 0 -or $endpoint -notmatch '^127\.0\.0\.1:(\d+)$') { throw 'The fixture is not bound to loopback.' }
     $env:OX_MONGO_PROOF_PORT = $Matches[1]
     $env:OX_MONGO_PROOF_CA = $ca
+    $env:OX_MONGO_PROOF_CA_DER = $der
     $env:OX_MONGO_PROOF_ROOT = $rootSecret
     $env:OX_MONGO_PROOF_PASSWORD = $readSecret
     docker image inspect $image --format '{{index .RepoDigests 0}}'
@@ -97,7 +100,7 @@ db.getSiblingDB('invisible').items.insertOne({fixture: true});
     Get-Content -LiteralPath $stdout, $stderr
     if ($probe.ExitCode -ne 0) { throw "MongoDB probe exited with code $($probe.ExitCode)." }
 } finally {
-    Remove-Item Env:OX_MONGO_PROOF_PORT,Env:OX_MONGO_PROOF_CA,Env:OX_MONGO_PROOF_ROOT,Env:OX_MONGO_PROOF_PASSWORD -ErrorAction SilentlyContinue
+    Remove-Item Env:OX_MONGO_PROOF_PORT,Env:OX_MONGO_PROOF_CA,Env:OX_MONGO_PROOF_CA_DER,Env:OX_MONGO_PROOF_ROOT,Env:OX_MONGO_PROOF_PASSWORD -ErrorAction SilentlyContinue
     if ($container -match '^[a-f0-9]{64}$') {
         $owner = docker inspect --format '{{index .Config.Labels "oxidex.mongo-proof"}}' $container
         if ($LASTEXITCODE -ne 0 -or $owner -ne $label) { throw 'Fixture container ownership could not be confirmed.' }

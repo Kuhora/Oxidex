@@ -493,7 +493,7 @@ impl<'a> MongoOp<'a> {
         }
         match self {
             Self::Open { profile, config }
-                if profile != 0 && (1..=32768).contains(&config.len()) =>
+                if profile != 0 && (1..=MAX_REQUEST - 33).contains(&config.len()) =>
             {
                 crate::ipc::check_native_config(config)
             }
@@ -535,7 +535,7 @@ impl<'a> MongoOp<'a> {
         let query = word(&bytes[25..33]);
         let payload = &bytes[33..];
         let op = match bytes[0] {
-            24 if query == 0 && (1..=32768).contains(&payload.len()) => Self::Open {
+            24 if query == 0 && (1..=MAX_REQUEST - 33).contains(&payload.len()) => Self::Open {
                 profile: target,
                 config: payload,
             },

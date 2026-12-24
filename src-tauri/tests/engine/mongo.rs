@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 struct Fixture {
     port: u16,
     ca_file: PathBuf,
+    ca_der: Vec<u8>,
     password: Zeroizing<String>,
     root_password: Zeroizing<String>,
 }
@@ -31,23 +32,34 @@ impl Fixture {
         Self {
             port: env::var("OX_MONGO_PROOF_PORT").unwrap().parse().unwrap(),
             ca_file: PathBuf::from(env::var_os("OX_MONGO_PROOF_CA").unwrap()),
+            ca_der: std::fs::read(PathBuf::from(env::var_os("OX_MONGO_PROOF_CA_DER").unwrap()))
+                .unwrap(),
             password: Zeroizing::new(env::var("OX_MONGO_PROOF_PASSWORD").unwrap()),
             root_password: Zeroizing::new(env::var("OX_MONGO_PROOF_ROOT").unwrap()),
         }
     }
 
-    fn config(&self, host: &str, ca_file: Option<&Path>, password: &str) -> Zeroizing<Vec<u8>> {
+    fn config(&self, host: &str, ca_der: Option<&[u8]>, password: &str) -> Zeroizing<Vec<u8>> {
+        use std::fmt::Write;
+        let ca_hex = ca_der.map(|der| {
+            let mut hex = String::with_capacity(der.len() * 2);
+            for byte in der {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            hex
+        });
         Zeroizing::new(
             serde_json::to_vec(&json!({
                 "host": host, "port": self.port, "authDatabase": "admin",
-                "caFile": ca_file, "username": "fixture_read", "password": password,
+                "privateCaHex": ca_hex,
+                "username": "fixture_read", "password": password,
             }))
             .unwrap(),
         )
     }
 
     fn connect(&self, engine: &Engine, profile: u64) -> u64 {
-        let config = self.config("127.0.0.1", Some(&self.ca_file), &self.password);
+        let config = self.config("127.0.0.1", Some(&self.ca_der), &self.password);
         let session = open(engine, profile, &config);
         assert_eq!(
             opening(engine, session),
@@ -204,6 +216,35 @@ fn mongodb_engine_sessions() {
     let engine = Engine::launch(Path::new(EXE)).unwrap();
     assert_eq!(engine.control(Control::Document(1)), Ok(Reply::Ok));
 
+    // The native grant keeps approved bytes even if the selected source is replaced.
+    std::fs::write(
+        env::var_os("OX_MONGO_PROOF_CA_DER").unwrap(),
+        b"replacement",
+    )
+    .unwrap();
+    let path_config = br#"{"host":"127.0.0.1","port":27017,"authDatabase":"admin","username":"fixture","password":"fixture","caFile":"fixture.pem"}"#;
+    assert_eq!(
+        engine.mongo(
+            1,
+            MongoOp::Open {
+                profile: 1,
+                config: path_config
+            }
+        ),
+        Ok(SessionReply::Error(PublicError::InvalidInput))
+    );
+    let invalid_ca = fixture.config("127.0.0.1", Some(b"replacement"), &fixture.password);
+    assert_eq!(
+        engine.mongo(
+            1,
+            MongoOp::Open {
+                profile: 1,
+                config: &invalid_ca
+            }
+        ),
+        Ok(SessionReply::Error(PublicError::InvalidInput))
+    );
+
     for (host, ca, pass, expected) in [
         (
             "127.0.0.1",
@@ -213,13 +254,13 @@ fn mongodb_engine_sessions() {
         ),
         (
             "localhost",
-            Some(fixture.ca_file.as_path()),
+            Some(fixture.ca_der.as_slice()),
             fixture.password.as_str(),
             PublicError::Transport,
         ),
         (
             "127.0.0.1",
-            Some(fixture.ca_file.as_path()),
+            Some(fixture.ca_der.as_slice()),
             "invalid",
             PublicError::Authentication,
         ),
@@ -232,10 +273,28 @@ fn mongodb_engine_sessions() {
         );
     }
 
+    let spent = fixture.connect(&engine, 1);
+    runtime.block_on(fail_command(&admin, "listDatabases"));
+    assert_eq!(
+        fetch(&engine, spent, br#""databases""#).1,
+        MongoOutcome::Rejected
+    );
+    assert_eq!(
+        fetch(&engine, spent, br#""databases""#).1,
+        MongoOutcome::Rejected
+    );
+    assert_eq!(
+        close(&engine, spent),
+        SessionReply::State(SessionState::Closed)
+    );
+    println!(
+        "The authorized CA bytes survived source replacement; a spent password could not reopen a socket"
+    );
+
     let sessions: Vec<_> = [1, 1, 2, 2, 3, 3, 4, 4]
         .map(|profile| fixture.connect(&engine, profile))
         .into();
-    let config = fixture.config("127.0.0.1", Some(&fixture.ca_file), &fixture.password);
+    let config = fixture.config("127.0.0.1", Some(&fixture.ca_der), &fixture.password);
     assert_eq!(
         engine.mongo(
             1,

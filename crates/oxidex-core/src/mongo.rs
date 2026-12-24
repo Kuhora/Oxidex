@@ -14,7 +14,6 @@ use mongodb::{
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
-    path::{Component, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -37,7 +36,7 @@ pub const SOCKETS_PER_SESSION: usize = 2;
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_DOCUMENTS: usize = 1000;
-const MAX_CA_FILE_BYTES: u64 = 64 * 1024;
+const MAX_CA_BYTES: usize = 16 * 1024;
 const QUERY_TIME: Duration = Duration::from_secs(5);
 const CURSOR_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 const CONNECT_TIME: Duration = Duration::from_secs(3);
@@ -50,7 +49,7 @@ pub struct MongoConfig {
     auth_database: String,
     username: String,
     password: Zeroizing<String>,
-    ca_file: Option<PathBuf>,
+    private_ca_hex: Option<String>,
 }
 
 impl MongoConfig {
@@ -61,22 +60,32 @@ impl MongoConfig {
             && database_name(&self.auth_database)
             && valid_name(&self.username, 256)
             && valid_name(&self.password, 1024)
-            && self.ca_file.as_ref().is_none_or(|path| {
-                let mut parts = path.components();
-                let local = match parts.next() {
-                    #[cfg(windows)]
-                    Some(Component::Prefix(prefix)) => {
-                        matches!(prefix.kind(), std::path::Prefix::Disk(_))
-                            && parts.next() == Some(Component::RootDir)
-                    }
-                    #[cfg(not(windows))]
-                    Some(Component::RootDir) => true,
-                    _ => false,
-                };
-                local && path.as_os_str().len() <= 1024 && parts.all(|part| {
-                    matches!(part, Component::Normal(name) if name.to_str().is_some_and(|name| !name.contains(':')))
-                })
+            && self.private_ca_der().is_ok()
+    }
+
+    fn private_ca_der(&self) -> Result<Option<Vec<u8>>, ConnectionError> {
+        let Some(hex) = &self.private_ca_hex else {
+            return Ok(None);
+        };
+        if hex.is_empty()
+            || hex.len() > MAX_CA_BYTES * 2
+            || !hex.len().is_multiple_of(2)
+            || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(ConnectionError::Tls);
+        }
+        let der = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).map_err(|_| ConnectionError::Tls)?;
+                u8::from_str_radix(pair, 16).map_err(|_| ConnectionError::Tls)
             })
+            .collect::<Result<Vec<_>, _>>()?;
+        rustls::RootCertStore::empty()
+            .add(der.as_slice().into())
+            .map_err(|_| ConnectionError::Tls)?;
+        Ok(Some(der))
     }
 }
 
@@ -202,15 +211,16 @@ impl SessionLifecycle for MongoSessions {
         if !config.valid() {
             return Err(ConnectionError::Connection.into());
         }
-        if let Some(path) = &config.ca_file {
-            let metadata = tokio::fs::metadata(path)
-                .await
-                .map_err(|_| ConnectionError::Tls)?;
-            if !metadata.is_file() || !(1..=MAX_CA_FILE_BYTES).contains(&metadata.len()) {
-                return Err(ConnectionError::Tls.into());
-            }
-        }
-        // The driver keeps its own SCRAM credential for the life of this isolated client.
+        let tls = TlsOptions::builder()
+            .oxidex_ca_der(config.private_ca_der()?)
+            .build();
+        let credential = Credential::builder()
+            .mechanism(AuthMechanism::ScramSha256)
+            .source(config.auth_database)
+            .username(config.username)
+            .build()
+            .oxidex_with_password_once(config.password)
+            .map_err(|_| ConnectionError::Authentication)?;
         let options = ClientOptions::builder()
             .hosts(vec![ServerAddress::Tcp {
                 host: config.host,
@@ -226,25 +236,20 @@ impl SessionLifecycle for MongoSessions {
             .retry_writes(false)
             .connect_timeout(CONNECT_TIME)
             .server_selection_timeout(CONNECT_TIME)
-            .tls(Tls::Enabled(
-                TlsOptions::builder().ca_file_path(config.ca_file).build(),
-            ))
-            .credential(
-                Credential::builder()
-                    .mechanism(AuthMechanism::ScramSha256)
-                    .source(config.auth_database)
-                    .username(config.username)
-                    .password(config.password.to_string())
-                    .build(),
-            )
+            .tls(Tls::Enabled(tls))
+            .credential(credential.clone())
             .build();
-        let client = Client::with_options(options).map_err(|_| ConnectionError::Connection)?;
-        if let Err(error) = client
+        let client = Client::with_options(options).map_err(|_| {
+            credential.oxidex_forget_password();
+            ConnectionError::Connection
+        })?;
+        let opened = client
             .database("admin")
             .run_command(doc! { "ping": 1 })
             .as_raw()
-            .await
-        {
+            .await;
+        credential.oxidex_forget_password();
+        if let Err(error) = opened {
             let kind = match error.kind.as_ref() {
                 ErrorKind::Authentication { .. } => ConnectionError::Authentication,
                 ErrorKind::Io(_) | ErrorKind::ServerSelection { .. } => ConnectionError::Transport,
