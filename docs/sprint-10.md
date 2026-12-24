@@ -13,3 +13,9 @@ The MongoDB Explorer lists authorized databases and collections using its own se
 Run `experiments/mongo-validation.ps1` from the repository root on Windows with Docker Desktop using Linux containers. The fixture enables failpoints only on a disposable loopback instance and exercises the real authenticated engine link. Build the frontend and run the fixture with `-Desktop` to exercise the mapped WebView2 Explorer and editor.
 
 The Windows engine fixture passed with MongoDB 8.0.40 and driver 3.11.0. It exercised TLS rejection, document and query ownership, mixed backend admission at twenty reserved connections, the four-query limit, output budgets and four concurrent 12 MiB document responses. Normal cancellation released the cursor. A lost `getMore` or `killCursors` reply produced unconfirmed cleanup. A delayed `killCursors` acknowledgement also produced unconfirmed cleanup at the native deadline, then closed the session when the worker finished.
+
+## Windows installer validation
+
+The local v0.4.0 candidate is an unsigned x64 per-user NSIS installer. Its SHA-256 is `441E99BBDF6C60D9156E87281B1FA46CED0A64423A744144D8C03E8DDB951980`.
+
+The installed v0.3.0 fixture was updated in place. The installer left the SQLite file byte-for-byte unchanged. The same storage code verified both disposable PostgreSQL and MySQL profiles, including their UUIDs, revisions and settings, and retrieved the matching secrets from Windows Credential Manager. A separate clean install began with an empty destination and no profile data. Its host, engine and notices matched the upgrade installation. Both installed hosts started their bundled engines. The startup smoke test then stopped the hidden hosts and observed engine exit. The disposable profiles and vault entries were removed, and the original v0.3.0 fixture installation was restored.

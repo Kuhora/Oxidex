@@ -36,6 +36,7 @@ for (const crate of metadata.packages) {
   const files = crate.license_file ? [join(directory, crate.license_file)] : [];
   if (`${crate.name}@${crate.version}` === "selectors@0.41.0") files.push("licenses/MPL-2.0.txt");
   if (`${crate.name}@${crate.version}` === "keyed_priority_queue@0.4.2") files.push("licenses/keyed-priority-queue-MIT.txt");
+  if (`${crate.name}@${crate.version}` === "mongodb-internal-macros@3.11.0") files.push("vendor/mongodb/LICENSE");
   if (["webview2-com@0.39.1", "webview2-com-sys@0.39.1", "webview2-com-macros@0.8.1"]
     .includes(`${crate.name}@${crate.version}`)) files.push("licenses/webview2-rs-MIT.txt");
   if (`${crate.name}@${crate.version}` === "webview2-com-sys@0.39.1") {
