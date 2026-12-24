@@ -22,3 +22,13 @@ The implementation passed local Windows type checking, lint, the production buil
 The PostgreSQL 17.12 regressions passed Core, Engine including CSV, and the production WebView2 Workspace and Explorer profiles. The desktop runs were repeated sequentially after concurrent fixture attempts hit the exclusive WebView2 profile lock. The MySQL Explorer initially collided with the reserved history opcode. It now uses a dedicated opcode, and the mapped Explorer regression passed following the fix.
 
 The mysql_async dependency emits two Rustls deprecation warnings. The integrated cancellation test confirms the cancellation-wins case. The completion-wins ordering was previously confirmed in the isolated driver proof. Interactive Windows credential dialogs and installation were outside this automated verification.
+
+## Windows installer validation (9.3)
+
+Candidate `b7da39a9e1136b4f76fee90155ff73d4dbe4cad8` passed a clean current-user NSIS install and an in-place upgrade from the released v0.2.0 installer on Windows x64. The registry reported 0.3.0. The upgraded host and sidecar opened and their hashes matched the clean install. Installer SHA-256 was `005FC8A4AEB01631F3171027BAA81019837D667A1952B0556239F633113807D9`.
+
+The operator confirmed cancellation and invalid-password rejection, then ran successful queries with a private DER CA from the installed application on PostgreSQL 17.12 and MySQL 8.4.13. PostgreSQL returned 903 and an active SSL flag. MySQL returned 903 and a session TLS cipher. Independent server checks found two connections for each fixture account with TLS 1.3 and `TLS_AES_256_GCM_SHA384`. PostgreSQL also logged the invalid-password rejection. Password saving was disabled during the manual tests.
+
+PostgreSQL Core, Engine, CSV, Workspace, Explorer and DialogProbe passed on the candidate. MySQL engine and WebView2 passed. The lost COMMIT reply left the row persisted and the session retired with an Unknown outcome.
+
+The package upgrade used a fresh local app profile. Preservation of pre-existing profiles and stored credentials during the upgrade still needs a separate run. The initial connection picker still names PostgreSQL. The installer is unsigned and remote CI on the candidate is pending.
