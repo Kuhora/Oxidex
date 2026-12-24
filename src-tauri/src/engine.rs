@@ -190,7 +190,11 @@ fn read_frames(mut input: impl Read, frames: &async_channel::Sender<Frame>) -> i
             (protocol::DATABASE, n) => {
                 let mut bytes = Zeroizing::new(vec![0; n]);
                 input.read_exact(&mut bytes)?;
-                protocol::SessionOp::decode(&bytes)?;
+                if protocol::MongoOp::recognizes(&bytes) {
+                    protocol::MongoOp::decode(&bytes)?;
+                } else {
+                    protocol::SessionOp::decode(&bytes)?;
+                }
                 Frame::Session(bytes)
             }
             _ => return Err(ErrorKind::InvalidData.into()),
@@ -259,18 +263,21 @@ async fn serve(
                 (protocol::RESPONSE, reply.encode(serial).to_vec())
             }
             Frame::Session(bytes) => {
-                let (serial, document, operation) = protocol::SessionOp::decode(&bytes)?;
-                if serial <= last_serial {
-                    return Err(ErrorKind::InvalidData.into());
-                }
+                let (serial, reply) = if protocol::MongoOp::recognizes(&bytes) {
+                    let (serial, document, operation) = protocol::MongoOp::decode(&bytes)?;
+                    if serial <= last_serial {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    (serial, sessions.dispatch_mongo(serial, document, operation))
+                } else {
+                    let (serial, document, operation) = protocol::SessionOp::decode(&bytes)?;
+                    if serial <= last_serial {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    (serial, sessions.dispatch(serial, document, operation).await)
+                };
                 last_serial = serial;
-                (
-                    protocol::DATABASE_REPLY,
-                    sessions
-                        .dispatch(serial, document, operation)
-                        .await
-                        .encode(serial),
-                )
+                (protocol::DATABASE_REPLY, reply.encode(serial))
             }
         };
         permit.send(reply);

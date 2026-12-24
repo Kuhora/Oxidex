@@ -7,6 +7,7 @@ mod connection;
 pub mod driver;
 mod error;
 pub mod execution;
+pub mod mongo;
 mod session;
 
 pub use config::{PostgresConfig, TlsPolicy};

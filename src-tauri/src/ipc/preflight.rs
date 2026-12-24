@@ -14,12 +14,21 @@ type Result<T> = std::result::Result<T, PublicError>;
 // No tree, unescaping or input-sized scratch buffer. Serde checks the JSON grammar
 // after this pass, including escapes, scalar syntax and duplicate struct fields.
 pub(super) fn check(bytes: &[u8]) -> Result<()> {
+    bounded(bytes, false)
+}
+
+pub(super) fn check_document(bytes: &[u8]) -> Result<()> {
+    bounded(bytes, true)
+}
+
+fn bounded(bytes: &[u8], document: bool) -> Result<()> {
     if bytes.len() > MESSAGE {
         return Err(LimitExceeded);
     }
     let mut scan = Scan {
         rest: bytes,
         slots: SLOTS,
+        document,
     };
     scan.value(0, b"")?;
     scan.whitespace();
@@ -32,6 +41,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<()> {
 struct Scan<'a> {
     rest: &'a [u8],
     slots: usize,
+    document: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -79,11 +89,12 @@ impl<'a> Scan<'a> {
                 }
                 let object = self.take(b'{');
                 let (end, mut left) = if object {
-                    (b'}', MEMBERS)
+                    (b'}', if self.document { 32 } else { MEMBERS })
                 } else {
                     self.take(b'[');
                     // Reject positional forms of named structs, including escaped aliases.
                     let limit = match key {
+                        _ if self.document => 128,
                         b"columns" if depth == 1 => 64,
                         b"columns" if matches!(depth, 3 | 4) => 32,
                         b"parameters" => PARAMETERS,
@@ -102,9 +113,9 @@ impl<'a> Scan<'a> {
                     self.whitespace();
                     let field = if object {
                         self.slots = self.slots.checked_sub(1).ok_or(LimitExceeded)?;
-                        let name = self.string(32)?;
+                        let name = self.string(if self.document { 256 } else { 32 })?;
                         self.whitespace();
-                        if !self.take(b':') || name.contains(&b'\\') {
+                        if !self.take(b':') || (!self.document && name.contains(&b'\\')) {
                             return Err(InvalidInput);
                         }
                         name

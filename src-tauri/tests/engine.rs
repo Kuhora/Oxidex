@@ -5,6 +5,8 @@
 mod csv;
 #[path = "engine/desktop.rs"]
 mod desktop;
+#[path = "engine/mongo.rs"]
+mod mongo;
 #[path = "engine/mysql.rs"]
 mod mysql;
 

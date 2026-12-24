@@ -1,7 +1,7 @@
 //! Private, one-child Windows transport. No command registration.
 use crate::{
     ipc,
-    protocol::{self, Control, Reply, SessionOp, SessionReply},
+    protocol::{self, Control, MongoOp, Reply, SessionOp, SessionReply},
 };
 use std::{
     io::{self, ErrorKind},
@@ -270,6 +270,21 @@ impl Engine {
                 | SessionOp::Report { .. }
         );
         match self.exchange(priority, || {
+            operation.validate(document)?;
+            Ok(Request::Session(operation.encode(0, document)))
+        })? {
+            Some(Response::Session(reply)) => Ok(reply),
+            _ => Err(ipc::PublicError::Protocol),
+        }
+    }
+
+    /// Native-only document query operations.
+    pub fn mongo(
+        &self,
+        document: u64,
+        operation: MongoOp<'_>,
+    ) -> Result<SessionReply, ipc::PublicError> {
+        match self.exchange(matches!(operation, MongoOp::Cancel { .. }), || {
             operation.validate(document)?;
             Ok(Request::Session(operation.encode(0, document)))
         })? {

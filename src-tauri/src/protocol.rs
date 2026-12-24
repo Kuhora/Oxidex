@@ -473,6 +473,90 @@ impl<'a> SessionOp<'a> {
     }
 }
 
+/// Native-only operations. The renderer decoder accepts only SessionOp.
+#[derive(Clone, Copy)]
+pub enum MongoOp<'a> {
+    Open { profile: u64, config: &'a [u8] },
+    Start { session: u64, request: &'a [u8] },
+    Poll { session: u64, query: u64 },
+    Cancel { session: u64, query: u64 },
+}
+
+impl<'a> MongoOp<'a> {
+    pub fn recognizes(bytes: &[u8]) -> bool {
+        matches!(bytes.first(), Some(24..=27))
+    }
+
+    pub fn validate(self, document: u64) -> Result<(), PublicError> {
+        if document == 0 {
+            return Err(PublicError::Unauthorized);
+        }
+        match self {
+            Self::Open { profile, config }
+                if profile != 0 && (1..=32768).contains(&config.len()) =>
+            {
+                crate::ipc::check_native_config(config)
+            }
+            Self::Start { session, request }
+                if session != 0 && (1..=32768).contains(&request.len()) =>
+            {
+                crate::ipc::check_native_document(request)
+            }
+            Self::Poll { session, query } | Self::Cancel { session, query }
+                if session != 0 && query != 0 =>
+            {
+                Ok(())
+            }
+            _ => Err(PublicError::InvalidInput),
+        }
+    }
+
+    pub fn encode(self, serial: u64, document: u64) -> zeroize::Zeroizing<Vec<u8>> {
+        let (kind, target, query, payload) = match self {
+            Self::Open { profile, config } => (24, profile, 0, config),
+            Self::Start { session, request } => (25, session, 0, request),
+            Self::Poll { session, query } => (26, session, query, &[][..]),
+            Self::Cancel { session, query } => (27, session, query, &[][..]),
+        };
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33 + payload.len()));
+        bytes.push(kind);
+        for value in [serial, document, target, query] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> io::Result<(u64, u64, Self)> {
+        if bytes.len() < 33 {
+            return Err(INVALID.into());
+        }
+        let target = word(&bytes[17..25]);
+        let query = word(&bytes[25..33]);
+        let payload = &bytes[33..];
+        let op = match bytes[0] {
+            24 if query == 0 && (1..=32768).contains(&payload.len()) => Self::Open {
+                profile: target,
+                config: payload,
+            },
+            25 if query == 0 && (1..=32768).contains(&payload.len()) => Self::Start {
+                session: target,
+                request: payload,
+            },
+            26 if payload.is_empty() && query != 0 => Self::Poll {
+                session: target,
+                query,
+            },
+            27 if payload.is_empty() && query != 0 => Self::Cancel {
+                session: target,
+                query,
+            },
+            _ => return Err(INVALID.into()),
+        };
+        Ok((word(&bytes[1..9]), word(&bytes[9..17]), op))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CsvResult {
@@ -627,10 +711,13 @@ pub fn session_response(
     if tag == 18 && len > 128 {
         return Err(INVALID.into());
     }
+    if operation == 26 && tag == 8 && !(5..=oxidex_core::mongo::MAX_DOCUMENT_BYTES).contains(&len) {
+        return Err(INVALID.into());
+    }
     if len > 64
         && !matches!(
             (tag, operation),
-            (8 | 11, 4) | (10, 5) | (15, 18) | (17 | 18, 23)
+            (8 | 11, 4) | (8, 26) | (10, 5) | (15, 18) | (17 | 18, 23)
         )
     {
         return Err(INVALID.into());
@@ -641,7 +728,7 @@ pub fn session_response(
     let mut body = vec![0; len];
     input.read_exact(&mut body)?;
     Ok(match (tag, body.as_slice(), operation) {
-        (1, bytes, 1 | 9) if bytes.len() == 8 && word(bytes) == serial => {
+        (1, bytes, 1 | 9 | 24) if bytes.len() == 8 && word(bytes) == serial => {
             SessionReply::Opening(serial)
         }
         (2, &[code], 2) => SessionReply::State(match code {
@@ -654,10 +741,10 @@ pub fn session_response(
         }),
         (5, [], 7) => SessionReply::Closing,
         (15, data, 18) if (1..=MAX_PREVIEW).contains(&data.len()) => SessionReply::Preview(body),
-        (3, bytes, 3 | 15..=18 | 21) if bytes.len() == 8 && word(bytes) != 0 => {
+        (3, bytes, 3 | 15..=18 | 21 | 25) if bytes.len() == 8 && word(bytes) != 0 => {
             SessionReply::Started(word(bytes))
         }
-        (4, [], 4 | 5 | 22 | 23) => SessionReply::Pending,
+        (4, [], 4 | 5 | 22 | 23 | 26) => SessionReply::Pending,
         (16, [], 22) => SessionReply::CsvAccepted,
         (17, _, 23) => SessionReply::CsvChunk(body),
         (18, _, 23) => {
@@ -665,8 +752,13 @@ pub fn session_response(
         }
         (6, [], 4) => SessionReply::Omitted,
         (7, [], 4) => SessionReply::End,
-        (8, data, 4) if !data.is_empty() => SessionReply::Event(body),
+        (8, data, 4 | 26) if !data.is_empty() => SessionReply::Event(body),
         (10, data, 5) if !data.is_empty() => SessionReply::Terminal(body),
+        (10, _, 26)
+            if serde_json::from_slice::<oxidex_core::mongo::MongoOutcome>(&body).is_ok() =>
+        {
+            SessionReply::Terminal(body)
+        }
         (11, data, 4) if data.len() > 16 => {
             let event = word(&data[..8]);
             let offset = u32::from_be_bytes(data[8..12].try_into().unwrap());
@@ -686,7 +778,7 @@ pub fn session_response(
                 bytes: body.split_off(16),
             }
         }
-        (12, &[status], 6) => SessionReply::Cancellation(match status {
+        (12, &[status], 6 | 27) => SessionReply::Cancellation(match status {
             0 => CancelStatus::NotActive,
             1 => CancelStatus::Requested(CancelOrigin::User),
             2 => CancelStatus::Requested(CancelOrigin::Timeout),

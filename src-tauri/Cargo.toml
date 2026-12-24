@@ -2,7 +2,7 @@
 name = "oxidex-desktop"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.94.1"
 publish = false
 default-run = "oxidex"
 
@@ -46,4 +46,5 @@ custom-protocol = ["tauri/custom-protocol"]
 profile-review = ["custom-protocol"]
 
 [target.'cfg(windows)'.dev-dependencies]
+mongodb = { version = "=3.11.0", default-features = false, features = ["compat-3-0-0", "rustls-tls"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp"] }

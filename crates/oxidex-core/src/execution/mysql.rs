@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     ConnectionError, PostgresConfig, ProfileId, SessionError, SessionId, SessionState, TlsPolicy,
-    driver::SessionDriver, session::next_id,
+    driver::{SessionDriver, SessionLifecycle},
+    session::next_id,
 };
 use mysql_async::{Conn, OptsBuilder, SslOpts, prelude::Queryable};
 use std::{
@@ -66,7 +67,7 @@ impl MysqlSessions {
     }
 }
 
-impl SessionDriver for MysqlSessions {
+impl SessionLifecycle for MysqlSessions {
     type Config = MysqlConfig;
 
     fn create_session(&self, profile: ProfileId) -> Result<SessionId, SessionError> {
@@ -135,6 +136,43 @@ impl SessionDriver for MysqlSessions {
         })
     }
 
+    async fn close(&self, id: SessionId) -> Result<(), SessionError> {
+        let Some(entry) = self.entry(id) else {
+            return Ok(());
+        };
+        {
+            let mut state = entry.state.lock().unwrap();
+            entry.stop.send_replace(true);
+            if state.phase == SessionState::Disconnected {
+                state.phase = SessionState::Closed;
+                entry.done.send_replace(Some(true));
+            }
+        }
+        let mut done = entry.done.subscribe();
+        if !matches!(timeout(Duration::from_secs(7), done.wait_for(Option::is_some)).await,
+            Ok(Ok(result)) if *result == Some(true))
+        {
+            return Err(ConnectionError::Shutdown.into());
+        }
+        self.0.lock().unwrap().sessions.remove(&id);
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), SessionError> {
+        let ids: Vec<_> = {
+            let mut registry = self.0.lock().unwrap();
+            registry.stopped = true;
+            registry.sessions.keys().copied().collect()
+        };
+        for result in futures_util::future::join_all(ids.into_iter().map(|id| self.close(id))).await
+        {
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl SessionDriver for MysqlSessions {
     fn transaction_state(&self, id: SessionId) -> TransactionState {
         self.entry(id).map_or(TransactionState::Unknown, |entry| {
             let state = entry.state.lock().unwrap();
@@ -214,41 +252,6 @@ impl SessionDriver for MysqlSessions {
                     CancelStatus::Requested(control.request())
                 })
         })
-    }
-
-    async fn close(&self, id: SessionId) -> Result<(), SessionError> {
-        let Some(entry) = self.entry(id) else {
-            return Ok(());
-        };
-        {
-            let mut state = entry.state.lock().unwrap();
-            entry.stop.send_replace(true);
-            if state.phase == SessionState::Disconnected {
-                state.phase = SessionState::Closed;
-                entry.done.send_replace(Some(true));
-            }
-        }
-        let mut done = entry.done.subscribe();
-        if !matches!(timeout(Duration::from_secs(7), done.wait_for(Option::is_some)).await,
-            Ok(Ok(result)) if *result == Some(true))
-        {
-            return Err(ConnectionError::Shutdown.into());
-        }
-        self.0.lock().unwrap().sessions.remove(&id);
-        Ok(())
-    }
-
-    async fn shutdown(&self) -> Result<(), SessionError> {
-        let ids: Vec<_> = {
-            let mut registry = self.0.lock().unwrap();
-            registry.stopped = true;
-            registry.sessions.keys().copied().collect()
-        };
-        for result in futures_util::future::join_all(ids.into_iter().map(|id| self.close(id))).await
-        {
-            result?;
-        }
-        Ok(())
     }
 }
 

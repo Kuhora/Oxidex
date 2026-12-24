@@ -14,6 +14,10 @@ pub fn check_native_config(bytes: &[u8]) -> Result<(), PublicError> {
     preflight::check(bytes)
 }
 
+pub(crate) fn check_native_document(bytes: &[u8]) -> Result<(), PublicError> {
+    preflight::check_document(bytes)
+}
+
 pub fn native_config(
     bytes: &[u8],
     profile: u64,

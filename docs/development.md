@@ -735,7 +735,7 @@ Five connections per profile and twenty globally remain provisional. The 256 MiB
 
 ## Windows desktop (3.1 and 3.2)
 
-Install the MSVC tools and Windows SDK from [Rust and the Windows toolchain](#rust-and-the-windows-toolchain), Rust stable with target `x86_64-pc-windows-msvc`, the Microsoft Edge WebView2 Evergreen Runtime, and Node.js 26 LTS with npm 11. The frontend also accepts Node.js 24 with npm 11. The Tauri dependencies require at least Rust 1.92. The desktop build uses the pinned npm CLI and needs no global Tauri install, database server or Docker service. See [Tauri prerequisites](https://tauri.app/start/prerequisites/) and [Node.js releases](https://nodejs.org/en/about/previous-releases).
+Install the MSVC tools and Windows SDK from [Rust and the Windows toolchain](#rust-and-the-windows-toolchain), Rust stable with target `x86_64-pc-windows-msvc`, the Microsoft Edge WebView2 Evergreen Runtime, and Node.js 26 LTS with npm 11. The frontend also accepts Node.js 24 with npm 11. The MongoDB driver requires at least Rust 1.94.1. The desktop build uses the pinned npm CLI and needs no global Tauri install, database server or Docker service. See [Tauri prerequisites](https://tauri.app/start/prerequisites/) and [Node.js releases](https://nodejs.org/en/about/previous-releases).
 
 | Area | Version |
 | --- | --- |

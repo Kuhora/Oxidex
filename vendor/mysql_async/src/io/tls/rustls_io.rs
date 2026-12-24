@@ -43,6 +43,15 @@ impl SslOpts {
             root_store.add(cert)?;
         }
 
+        // MongoDB also enables AWS-LC in this workspace. MySQL keeps its own ring provider.
+        #[cfg(feature = "ring")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        #[cfg(feature = "ring")]
+        let config_builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(TlsError::from)?
+            .with_root_certificates(root_store.clone());
+        #[cfg(not(feature = "ring"))]
         let config_builder = ClientConfig::builder().with_root_certificates(root_store.clone());
 
         let mut config = if let Some(identity) = self.client_identity() {
@@ -53,9 +62,11 @@ impl SslOpts {
         };
 
         let mut dangerous = config.dangerous();
-        let web_pki_verifier = WebPkiServerVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(TlsError::from)?;
+        #[cfg(feature = "ring")]
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider);
+        #[cfg(not(feature = "ring"))]
+        let verifier = WebPkiServerVerifier::builder(Arc::new(root_store));
+        let web_pki_verifier = verifier.build().map_err(TlsError::from)?;
         let dangerous_verifier = DangerousVerifier::new(
             self.accept_invalid_certs(),
             self.skip_domain_validation(),
