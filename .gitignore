@@ -45,11 +45,6 @@ Thumbs.db
 .vscode/
 
 # Local development files and tool state
-/.agents/
-/.ai/
-/.claude/
-/.codex/
-/.cursor/
-/.weave/
-/CLAUDE.local.md
-/AGENTS.local.md
+/.*/
+!/.github/
+/*.local.md
