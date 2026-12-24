@@ -158,6 +158,7 @@ export async function observeTransaction(session: bigint) {
 export async function consume(
   session: bigint, query: bigint, paused: () => boolean, abandoned: () => boolean,
   event: (text: string | undefined, bytes: number) => void, terminal: (text: string) => void,
+  charge?: (bytes: number) => boolean,
 ) {
   let staged: Uint8Array | undefined;
   let nextOffset = 0;
@@ -166,6 +167,7 @@ export async function consume(
   const report = async () => {
     const frame = requireReply(await exchange(5, session, query));
     if (frame.tag === 10) {
+      charge?.(frame.body.byteLength);
       terminal(decoder.decode(frame.body));
       return true;
     }
@@ -181,7 +183,10 @@ export async function consume(
     const { tag, body } = requireReply(await exchange(4, session, query));
     if (tag === 7 && !staged) break;
     if (tag === 4) { await delay(15); continue; }
-    if (tag === 8 && !staged) { event(decoder.decode(body), body.byteLength); continue; }
+    if (tag === 8 && !staged) {
+      if (!charge || charge(body.byteLength)) event(decoder.decode(body), body.byteLength);
+      continue;
+    }
     if (tag === 6 && !staged) { event(undefined, 0); continue; }
     if (tag !== 11 || body.length <= 16) throw new Error("protocol");
     const fields = new DataView(body.buffer, body.byteOffset, body.byteLength);
@@ -190,6 +195,7 @@ export async function consume(
     const total = fields.getUint32(12);
     if (!staged) {
       if (offset !== 0 || id <= eventId || total === 0 || total > eventLimit) throw new Error("protocol");
+      if (charge && !charge(total)) continue;
       staged = new Uint8Array(total);
       eventId = id;
       nextOffset = 0;

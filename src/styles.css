@@ -243,3 +243,26 @@ tbody th button { font: inherit; width: 100%; }
 .er-edge-hit { fill: none; stroke: transparent; stroke-width: 12; }
 .er-edge:hover .er-edge-line { stroke: var(--color-ink); stroke-width: 2; }
 .er-legend { padding: 6px 14px; border-top: 1px solid var(--color-line); background: var(--color-pane); }
+.er-dialog { width: min(1400px, calc(100vw - 32px)); height: min(900px, calc(100dvh - 32px)); max-height: calc(100dvh - 32px); padding: 0; }
+.er-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.er-dialog-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--color-divider); }
+.er-dialog-header h2 { margin: 0; flex: 1; overflow-wrap: anywhere; }
+.er-readonly { color: var(--color-muted); }
+.er-load-status { padding: 14px; }
+.er-controls { display: flex; gap: 6px 10px; flex-wrap: wrap; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--color-line); background: var(--color-pane); }
+.er-controls label { display: flex; gap: 5px; align-items: center; }
+.er-controls input { width: 100px; accent-color: var(--color-accent); }
+.er-controls select { max-width: 180px; min-width: 0; background: var(--color-raised); color: var(--color-ink); border: 1px solid var(--color-divider); }
+.er-controls button { border: 1px solid var(--color-line); }
+.er-graph { touch-action: none; cursor: grab; user-select: none; }
+.er-graph:active { cursor: grabbing; }
+.er-node { cursor: pointer; }
+.er-node-header-hit { cursor: grab; }
+.er-node-header-label { pointer-events: none; }
+.er-node[data-highlighted="true"] .er-node-body { stroke: var(--color-accent); stroke-width: 2; }
+.er-edge[data-highlighted="true"] .er-edge-line { stroke: var(--color-ink); stroke-width: 2.5; }
+.er-edge-hit { cursor: pointer; }
+.er-details { flex: none; max-height: 24%; overflow: auto; border-top: 1px solid var(--color-divider); padding: 5px 14px; overflow-wrap: anywhere; }
+.er-details p { margin: 4px 0; }
+.er-details ul, .er-details ol { padding-left: 20px; list-style: revert; }
+.er-partial-notice { flex: none; padding: 5px 14px; color: var(--color-warning); font-size: 11px; border-bottom: 1px solid var(--color-line); margin: 0; }

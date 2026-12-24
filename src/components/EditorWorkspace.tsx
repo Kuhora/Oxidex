@@ -123,6 +123,7 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
     setTerminal(report);
   }
   async function execute(id: bigint, submission: Submission | TransactionCommand) {
+    window.dispatchEvent(new Event("oxidex-schema-activity"));
     buffer.current = emptyResults();
     publishResults();
     setExecution((current) => current + 1);
@@ -162,6 +163,7 @@ export function EditorWorkspace({ ref, panel, selected, ready, production, catal
       }
       throw error;
     } finally {
+      window.dispatchEvent(new Event("oxidex-schema-activity"));
       publishResults();
       setCancelling(false);
       setActive(undefined);

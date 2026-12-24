@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { catalogText, catalogLimits } from "../catalog-model";
-import { exchange, rendererReady, requireReply } from "../renderer-transport";
+import { exchange, observeTransaction, rendererReady, requireReply } from "../renderer-transport";
+import { useErDiagram } from "./useErDiagram";
+import { loadMysqlGraph, mysqlGraphOpcode } from "../er-mysql";
+import { readErPage } from "../er-transport";
+import { ErDialog } from "./ErDialog";
 import { closeSession, identity, readPage, waitForState } from "./useCatalog";
 
 type Scope = { kind: "databases" } | { kind: "tables"; database: string }
@@ -8,6 +12,7 @@ type Scope = { kind: "databases" } | { kind: "tables"; database: string }
 type Item = { name: string; type?: string };
 
 export function MysqlExplorer({ open, ready, onClose }: { open: boolean; ready: boolean; onClose: () => void }) {
+  const er = useErDiagram();
   const [scope, setScope] = useState<Scope>({ kind: "databases" });
   const [items, setItems] = useState<Item[]>([]);
   const [more, setMore] = useState(false);
@@ -38,13 +43,16 @@ export function MysqlExplorer({ open, ready, onClose }: { open: boolean; ready: 
       if (stale()) return;
       const code = error instanceof Error ? error.message : "";
       setErrorCode(/^[a-zA-Z]{1,32}$/.test(code) ? code : "metadataError");
-      if (code === "catalogRetired" || code === "cleanupUnconfirmed") needsClose.current = true;
+      if (["catalogRetired", "catalogProtocol", "graphProtocol", "cleanupUnconfirmed", "unauthorized"].includes(code)) {
+        needsClose.current = true;
+        er.close();
+      }
       setProblem(code === "limitExceeded" ? "The connection limit was reached. Disconnect an editor before opening the Explorer."
         : needsClose.current ? "Disconnect the Explorer before loading metadata again."
           : "MySQL metadata could not be loaded.");
     }).finally(() => {
       active.current = false;
-      if (!stale()) setBusy(false);
+      setBusy(false);
     });
   }
 
@@ -83,7 +91,22 @@ export function MysqlExplorer({ open, ready, onClose }: { open: boolean; ready: 
     });
   }
 
+  function loadEr(database: string) {
+    const id = session.current;
+    if (!id || needsClose.current || active.current) return;
+    run(async parentStale => er.load({ backend: "mysql", database, schema: database }, parentStale, async stale => {
+      if (await observeTransaction(id) !== "idle") throw new Error("catalogRetired");
+      return loadMysqlGraph({ backend: "mysql", database, schema: database }, async (page, charge) => {
+        if (stale()) throw new Error("graphCancelled");
+        const rows = await readErPage(id, mysqlGraphOpcode, 0, 0, stale, charge, page);
+        if (stale()) throw new Error("graphCancelled");
+        return rows;
+      });
+    }));
+  }
+
   function disconnect() {
+    er.close();
     run(async (stale) => {
       if (session.current !== undefined) await closeSession(session.current);
       session.current = undefined;
@@ -112,6 +135,8 @@ export function MysqlExplorer({ open, ready, onClose }: { open: boolean; ready: 
         {scope.database}{scope.kind === "columns" && <> / {scope.table} <button type="button" className="catalog-more"
           disabled={!ready || busy || needsClose.current} onClick={() => load({ kind: "tables", database: scope.database })}>Back to tables</button></>}
       </p>}
+      {scope.kind !== "databases" && connected && <button type="button" className="action"
+        disabled={!ready || busy || needsClose.current} onClick={() => loadEr(scope.database)}>ER diagram</button>}
       <ul className="catalog-tree" aria-label={scope.kind}>
         {items.map((item) => <li key={item.name}>
           {scope.kind === "columns" ? <>{item.name} <span className="catalog-type">{item.type}</span></>
@@ -123,5 +148,6 @@ export function MysqlExplorer({ open, ready, onClose }: { open: boolean; ready: 
       {more && <button className="catalog-more" type="button" disabled={!ready || busy || needsClose.current}
         onClick={() => load(scope, true)}>Load more</button>}
     </div>
+    {er.view && <ErDialog view={er.view} busy={busy} close={er.close} refresh={() => loadEr(er.view!.scope.schema)} />}
   </aside>;
 }

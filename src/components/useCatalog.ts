@@ -4,6 +4,9 @@ import type { CatalogAddress, CatalogCache, CatalogPage } from "../catalog-model
 import type { Column, ExecutionEvent, Field, TerminalReport, TransactionState } from "../ipc/results";
 import { consume, exchange, observeTransaction, rendererPolicy, rendererReady, requireReply, transactionCodes, TransportLost } from "../renderer-transport";
 import type { TransactionCommand } from "../renderer-transport";
+import { useErDiagram } from "./useErDiagram";
+import { loadPostgresGraph } from "../er-postgres";
+import { readErPage } from "../er-transport";
 import { emptyResults, receiveResult } from "../result-model";
 import type { ResultSet } from "../result-model";
 
@@ -170,6 +173,7 @@ async function readRecords(id: bigint, relation: number, index: number, stale: (
 }
 
 export function useCatalog() {
+  const er = useErDiagram();
   const [database, setDatabase] = useState<string>();
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState<string>();
@@ -194,6 +198,7 @@ export function useCatalog() {
   const active = useRef(false);
 
   function invalidate() {
+    er.close();
     generation.current++;
     pages.current = {};
     setCache(pages.current);
@@ -225,7 +230,7 @@ export function useCatalog() {
     void operation(epoch).catch((error: unknown) => {
       if (epoch !== generation.current) return;
       const code = error instanceof Error ? error.message : "unavailable";
-      if (["unauthorized", "catalogRetired", "catalogProtocol", "cleanupUnconfirmed"].includes(code)) invalidate();
+      if (["unauthorized", "catalogRetired", "catalogProtocol", "graphProtocol", "cleanupUnconfirmed"].includes(code)) invalidate();
       if (label === "disconnect" && csvCleanupPending) {
         setProblem("Explorer cleanup could not be confirmed. Restart Oxidex before reconnecting.");
         return;
@@ -304,6 +309,23 @@ export function useCatalog() {
       setCsvCleanupPending(false);
       session.current = undefined;
       setConnected(false);
+    });
+  }
+
+  function loadEr(schema: string, oid: number) {
+    const id = session.current;
+    if (!id || !database || outcomeUnknown || csvCleanupPending || active.current || records
+      || recordsTransaction === "inTransaction" || recordsTransaction === "failedTransaction") return;
+    run("er", async epoch => {
+      await er.load({ backend: "postgresql", database, schema }, () => epoch !== generation.current, async stale => {
+        if (await observeTransaction(id) !== "idle") throw new Error("designBusy");
+        return loadPostgresGraph({ backend: "postgresql", database, schema }, oid, async (opcode, scope, after, charge) => {
+          if (stale()) throw new Error("graphCancelled");
+          const rows = await readErPage(id, opcode, scope, after, stale, charge);
+          if (stale()) throw new Error("graphCancelled");
+          return rows;
+        });
+      });
     });
   }
 
@@ -496,6 +518,7 @@ export function useCatalog() {
         if (epoch !== generation.current) return;
         const code = error instanceof Error ? error.message : "";
         if (accepted || error instanceof TransportLost || ["unavailable", "shutdown", "transport", "timeout", "protocol"].includes(code)) {
+          er.close();
           setUnknownNotice(messages.editUnknown);
           setRecordsTransaction("unknown");
           setRecordsNotice(messages.editUnknown);
@@ -521,6 +544,7 @@ export function useCatalog() {
         preview(new TextDecoder("utf-8", { fatal: true }).decode(frame.body));
         return;
       }
+      er.close();
       const altering = "change" in plan;
       pendingDesign.current = altering ? messages.alterUnknown : messages.designUnknown;
       let accepted = false;
@@ -616,7 +640,7 @@ export function useCatalog() {
   }
 
   const candidates = useMemo(() => catalogCandidates(cache), [cache]);
-  return { database, connected, loading, loadOptions, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
+  return { er, loadEr, database, connected, loading, loadOptions, design, designNotice, problem: unknownNotice || problem, outcomeUnknown,
     cache, candidates, refresh, disconnect, load, records, browse, closeRecords, transferCsv, transferNotice, csvCleanupPending,
     recordsTransaction, recordsNotice, editPending, changeRecords };
 }

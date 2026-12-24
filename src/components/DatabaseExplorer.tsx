@@ -9,6 +9,7 @@ import { emptyKey, KeyFields, keyPlan } from "./KeyFields";
 import { Grid } from "./ResultsPanel";
 import { TransactionControls } from "./QueryControls";
 import { rendererPolicy } from "../renderer-transport";
+import { ErDialog } from "./ErDialog";
 import { valueText } from "../result-model";
 
 type Catalog = ReturnType<typeof useCatalog>;
@@ -352,6 +353,8 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
         const address: CatalogAddress = { kind: "relations", scope: schema.key };
         return <Branch key={schema.key} marker="schema" label={<><Folder size={14} aria-hidden="true" /><span className="catalog-name" title={schema.name}>{schema.name}</span></>}
           load={() => { if (!catalog.cache[catalogKey(address)]) catalog.load(address); }}>
+          <button type="button" className="catalog-more" disabled={Boolean(catalog.loading) || !ready || lost || catalog.outcomeUnknown || catalog.csvCleanupPending || Boolean(catalog.records)}
+            onClick={() => catalog.loadEr(schema.name, schema.key)}>ER diagram</button>
           <button type="button" className="catalog-more" disabled={Boolean(catalog.loading) || rendererPolicy()?.readOnly !== false || catalog.outcomeUnknown}
             onClick={(event) => setDesign({ key: schema.key, name: schema.name, trigger: event.currentTarget })}>Create table</button>
           <Page address={address} catalog={catalog}>{(relations) => relations.map((relation) => (relation.kind === "table" || relation.kind === "view") &&
@@ -360,6 +363,11 @@ export function DatabaseExplorer({ catalog, open, ready, lost, onClose }: {
         </Branch>;
       })}</Page>}
     </div>
+    {catalog.er.view && <ErDialog view={catalog.er.view} busy={Boolean(catalog.loading)} close={catalog.er.close} refresh={() => {
+      const schema = catalog.cache[catalogKey(roots)]?.items.find(item => item.name === catalog.er.view?.scope.schema);
+      if (schema) catalog.loadEr(schema.name, schema.key);
+      else catalog.er.close();
+    }} />}
     {design && catalog.database && design.trigger.isConnected && <TableDesigner schema={design} catalog={catalog} close={closeDesign} />}
     {catalog.records && <TableRecords catalog={catalog} records={catalog.records} />}
   </aside>;
