@@ -8,7 +8,10 @@ pub(super) const ER_ENTITIES: u8 = 30;
 pub(super) const ER_COLUMNS: u8 = 31;
 pub(super) const ER_CONSTRAINTS: u8 = 32;
 
-const ER_ENTITY_SQL: &str = concat!(include_str!("er/scope.sql"), include_str!("er/entities.sql"));
+const ER_ENTITY_SQL: &str = concat!(
+    include_str!("er/scope.sql"),
+    include_str!("er/entities.sql")
+);
 const ER_COLUMN_SQL: &str = include_str!("er/columns.sql");
 const ER_CONSTRAINT_SQL: &str = concat!(
     include_str!("er/scope.sql"),
@@ -116,9 +119,10 @@ pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, 
             ER_ENTITY_SQL,
             vec![bind(scope), bind(after), bind(PAGE_LIMIT)],
         ),
-        ER_COLUMNS if scope != 0 && after <= i16::MAX as u32 => {
-            (ER_COLUMN_SQL, vec![bind(scope), bind(after), bind(PAGE_LIMIT)])
-        }
+        ER_COLUMNS if scope != 0 && after <= i16::MAX as u32 => (
+            ER_COLUMN_SQL,
+            vec![bind(scope), bind(after), bind(PAGE_LIMIT)],
+        ),
         ER_CONSTRAINTS if scope != 0 => (
             ER_CONSTRAINT_SQL,
             vec![bind(scope), bind(after), bind(PAGE_LIMIT)],
@@ -136,6 +140,107 @@ pub(super) fn request(opcode: u8, session: u64, cursor: u64) -> Result<Vec<u8>, 
 }
 
 pub(super) const MYSQL: u8 = 24;
+pub(super) const MYSQL_ER: u8 = 33;
+
+const MYSQL_ER_ENTITIES: &str = concat!(
+    include_str!("er/mysql/entities-head.sql"),
+    include_str!("er/mysql/scope.sql"),
+    include_str!("er/mysql/entities.sql"),
+);
+const MYSQL_ER_COLUMNS: &str = include_str!("er/mysql/columns.sql");
+const MYSQL_ER_CONSTRAINTS: &str = concat!(
+    include_str!("er/mysql/constraints-head.sql"),
+    include_str!("er/mysql/scope.sql"),
+    include_str!("er/mysql/constraints.sql"),
+);
+
+pub(super) fn mysql_er_request(session: u64, bytes: &[u8]) -> Result<Vec<u8>, PublicError> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+    enum Page {
+        Entities {
+            database: String,
+            after_schema: String,
+            after_table: String,
+        },
+        Columns {
+            database: String,
+            table: String,
+            after: u32,
+        },
+        Constraints {
+            database: String,
+            after_schema: String,
+            after_table: String,
+            after_kind: String,
+            after_name: String,
+        },
+    }
+    if bytes.len() > 4096 {
+        return Err(PublicError::LimitExceeded);
+    }
+    let page = serde_json::from_slice(bytes).map_err(|_| PublicError::InvalidInput)?;
+    let identifier = |name: &str| {
+        !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
+    };
+    let cursor = |schema: &str, table: &str| {
+        (schema.is_empty() && table.is_empty()) || (identifier(schema) && identifier(table))
+    };
+    let bind = |value: String| json!({"text": value});
+    let (sql, parameters) = match page {
+        Page::Entities {
+            database,
+            after_schema,
+            after_table,
+        } if identifier(&database) && cursor(&after_schema, &after_table) => (
+            MYSQL_ER_ENTITIES,
+            vec![bind(database), bind(after_schema), bind(after_table)],
+        ),
+        Page::Columns {
+            database,
+            table,
+            after,
+        } if identifier(&database) && identifier(&table) && after <= u32::from(u16::MAX) => (
+            MYSQL_ER_COLUMNS,
+            vec![
+                bind(database),
+                bind(table),
+                json!({"bigInt": after.to_string()}),
+            ],
+        ),
+        Page::Constraints {
+            database,
+            after_schema,
+            after_table,
+            after_kind,
+            after_name,
+        } if identifier(&database)
+            && cursor(&after_schema, &after_table)
+            && ((after_schema.is_empty() && after_kind.is_empty() && after_name.is_empty())
+                || (!after_schema.is_empty()
+                    && matches!(after_kind.as_str(), "p" | "u" | "f")
+                    && identifier(&after_name))) =>
+        {
+            (
+                MYSQL_ER_CONSTRAINTS,
+                vec![
+                    bind(database),
+                    bind(after_schema),
+                    bind(after_table),
+                    bind(after_kind),
+                    bind(after_name),
+                ],
+            )
+        }
+        _ => return Err(PublicError::InvalidInput),
+    };
+    serde_json::to_vec(&json!({"execute": {
+        "sessionId": session.to_string(), "requestId": "1",
+        "sql": {"statement": {"text": sql, "parameters": parameters}},
+        "options": {"timeoutMs": 5000, "maxRows": PAGE_LIMIT, "maxBytes": 262144, "batchRows": 16},
+    }}))
+    .map_err(|_| PublicError::Protocol)
+}
 
 pub(super) fn mysql_request(session: u64, bytes: &[u8]) -> Result<Vec<u8>, PublicError> {
     #[derive(serde::Deserialize)]
@@ -195,6 +300,42 @@ pub(super) fn mysql_request(session: u64, bytes: &[u8]) -> Result<Vec<u8>, Publi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_er_requests_validate_cursor_and_use_fixed_selects() {
+        for (payload, sql, count) in [
+            (
+                json!({"kind":"entities","database":"probe","after_schema":"","after_table":""}),
+                MYSQL_ER_ENTITIES,
+                3,
+            ),
+            (
+                json!({"kind":"columns","database":"probe","table":"orders","after":1}),
+                MYSQL_ER_COLUMNS,
+                3,
+            ),
+            (
+                json!({"kind":"constraints","database":"probe","after_schema":"probe","after_table":"orders","after_kind":"f","after_name":"fk"}),
+                MYSQL_ER_CONSTRAINTS,
+                5,
+            ),
+        ] {
+            let body = mysql_er_request(7, &serde_json::to_vec(&payload).unwrap()).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let statement = &value["execute"]["sql"]["statement"];
+            assert_eq!(statement["text"], sql);
+            assert!(sql.starts_with("SELECT "));
+            assert_eq!(statement["parameters"].as_array().unwrap().len(), count);
+        }
+        for payload in [
+            json!({"kind":"entities","database":"probe","after_schema":"","after_table":"t"}),
+            json!({"kind":"columns","database":"probe","table":"orders","after":65536}),
+            json!({"kind":"constraints","database":"probe","after_schema":"","after_table":"","after_kind":"f","after_name":"fk"}),
+            json!({"kind":"entities","database":"probe","after_schema":"","after_table":"","sql":"SELECT 1"}),
+        ] {
+            assert!(mysql_er_request(7, &serde_json::to_vec(&payload).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn er_requests_bind_only_valid_scopes_and_cursors() {

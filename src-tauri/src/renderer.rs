@@ -309,7 +309,10 @@ fn dispatch(
         }
         return reply;
     }
-    if request.first() == Some(&metadata::MYSQL) {
+    if matches!(
+        request.first().copied(),
+        Some(metadata::MYSQL | metadata::MYSQL_ER)
+    ) {
         if app.state::<RendererGrant>().policy & 4 == 0 {
             return Error(PublicError::Unauthorized);
         }
@@ -323,7 +326,12 @@ fn dispatch(
         if *catalog != Some(session) {
             return Error(PublicError::Unauthorized);
         }
-        return match metadata::mysql_request(session, &request[33..]) {
+        let payload = if request[0] == metadata::MYSQL_ER {
+            metadata::mysql_er_request(session, &request[33..])
+        } else {
+            metadata::mysql_request(session, &request[33..])
+        };
+        return match payload {
             Ok(payload) => app
                 .state::<Engine>()
                 .session(
