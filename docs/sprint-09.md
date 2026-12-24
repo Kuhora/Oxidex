@@ -31,4 +31,4 @@ The operator confirmed cancellation and invalid-password rejection, then ran suc
 
 PostgreSQL Core, Engine, CSV, Workspace, Explorer and DialogProbe passed on the candidate. MySQL engine and WebView2 passed. The lost COMMIT reply left the row persisted and the session retired with an Unknown outcome.
 
-The package upgrade used a fresh local app profile. Preservation of pre-existing profiles and stored credentials during the upgrade still needs a separate run. The initial connection picker still names PostgreSQL. The installer is unsigned and remote CI on the candidate is pending.
+In a separate manual run, the operator confirmed that the in-place upgrade from v0.2.0 to v0.3.0 preserved existing profiles and stored credentials. The initial connection picker still names PostgreSQL. The installer is unsigned and remote CI on the candidate is pending.
